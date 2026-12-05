@@ -95,7 +95,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
     accepts_arbitrary_models: false,
     catalog_is_authoritative: false,
     fallback_max_output: Some(128_000),
-    fallback_context_window: 200_000,
+    fallback_context_window: shared::BASE_CONTEXT_WINDOW,
     models_toml: include_str!("../../../models/anthropic.toml"),
     pricing_schedule: None,
     build: Build::Native(Native {
@@ -1339,6 +1339,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
             thinking: thinking.into(),
             signature: Some(THINKING_SIGNATURE.into()),
             reasoning_id: None,
+            reasoning_opaque: None,
             progress_update: false,
         }
     }
@@ -1348,6 +1349,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
             thinking: thinking.into(),
             signature: Some(THINKING_SIGNATURE.into()),
             reasoning_id: None,
+            reasoning_opaque: None,
             progress_update: true,
         }
     }
@@ -1358,6 +1360,7 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
             signature: None,
             reasoning_id: None,
             progress_update: false,
+            reasoning_opaque: None,
         }
     }
 

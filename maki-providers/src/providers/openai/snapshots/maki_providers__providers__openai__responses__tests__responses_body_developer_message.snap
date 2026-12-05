@@ -46,6 +46,7 @@ expression: body
       "type": "function_call_output"
     }
   ],
+  "max_output_tokens": 128000,
   "model": "gpt-5.5",
   "store": false,
   "stream": true,

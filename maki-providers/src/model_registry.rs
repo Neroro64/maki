@@ -267,17 +267,14 @@ impl ModelRegistry {
     }
 
     fn positional_candidate(&self, provider: &str, tier: ModelTier) -> Option<String> {
-        let models = self.known_models.get(provider).filter(|m| !m.is_empty())?;
+        let models = self.known_models.get(provider)?;
         let slot = match tier {
             ModelTier::Strong => 0,
             ModelTier::Medium => 1,
             ModelTier::Weak => 2,
             ModelTier::Compaction => return None,
         };
-        Some(format!(
-            "{provider}/{}",
-            models[slot.min(models.len() - 1)].id
-        ))
+        Some(format!("{provider}/{}", models.get(slot)?.id))
     }
 
     fn claimed_elsewhere(&self, spec: &str, tier: ModelTier) -> bool {
@@ -484,11 +481,23 @@ mod tests {
     }
 
     #[test]
-    fn tier_default_stays_in_an_answered_authoritative_catalog() {
+    fn tier_default_never_reuses_a_listed_model_for_a_missing_tier() {
         let reg = make_tiered(&[("alpha", ModelTier::Strong)]);
+        assert_eq!(reg.spec_for_tier("copilot", ModelTier::Weak), None);
+    }
+
+    #[test_case(&["big"], ModelTier::Weak, None ; "one_listed_model_has_no_weak_slot")]
+    #[test_case(&["big", "mid"], ModelTier::Weak, None ; "two_listed_models_have_no_weak_slot")]
+    #[test_case(&["big", "mid", "small"], ModelTier::Weak, Some("ollama/small") ; "third_listed_model_is_weak")]
+    fn positional_tier_needs_its_own_slot(
+        listed: &[&str],
+        tier: ModelTier,
+        expected: Option<&str>,
+    ) {
+        let reg = make_map(&[], listed);
         assert_eq!(
-            reg.spec_for_tier("copilot", ModelTier::Weak),
-            Some("copilot/alpha".into())
+            reg.spec_for_tier("ollama", tier),
+            expected.map(String::from)
         );
     }
 

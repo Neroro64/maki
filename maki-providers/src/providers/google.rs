@@ -576,6 +576,7 @@ fn push_or_extend_thinking(
             signature,
             reasoning_id: None,
             progress_update: false,
+            reasoning_opaque: None,
         });
     }
 }
@@ -910,6 +911,7 @@ mod tests {
                 signature: Some("sig123".into()),
                 reasoning_id: None,
                 progress_update: false,
+                reasoning_opaque: None,
             }],
             ..Default::default()
         }];
