@@ -868,12 +868,8 @@ maki.api.register_tool({
         local raw = collected:result()
         local output = input.tail and output_limits.tail(raw, input.tail) or raw
         local reduced = collected:truncated() or output ~= raw
-        if (reduced or (interrupted and raw ~= "")) and not log then
-          open_log()
-          if log then
-            pcall(log.drain, log)
-          end
-        end
+        -- `capture` opens the log before the collector drops a line, so
+        -- this only runs where none could be opened.
         local retained_path
         if (reduced or (interrupted and raw ~= "")) and not log then
           retained_path = maki.fn.retain_output(raw)
@@ -888,8 +884,8 @@ maki.api.register_tool({
       return earlier_note(log, dropped) .. "\n" .. text, true, nil
     end
 
-    -- The view ends on the log line the reply ends on: the UI repeats an
-    -- error reply under a view that lacks the reply's last line.
+    -- The view ends on the reply's last line: the UI repeats an error reply
+    -- under a view that lacks it.
     local function reply_text(llm_output, retained_path)
       local path = (log and log.path) or retained_path
       if path then
@@ -972,16 +968,16 @@ maki.api.register_tool({
     end)
 
     -- Esc or deadline: hand back the lines streamed so far, so the model
-    -- keeps what the user just watched instead of a bare error.
+    -- keeps what the user just watched instead of a bare error. The host
+    -- takes only a reply queued before the hook returns, so nothing here may
+    -- yield: no log opens and nothing waits on the disk.
     maki.async.on_cancel(function(reason)
       if finished then
         return
       end
       finished = true
       local out, _, retained_path = final_output(true)
-      local cut = partial.cut(view, out, reason, timeout_secs, started_at)
-      cut.llm_output = reply_text(cut.llm_output, retained_path)
-      ctx:finish(cut)
+      ctx:finish(partial.cut(view, reply_text(out, retained_path), reason, timeout_secs, started_at))
     end)
 
     -- Fails where background work is off (a zero --background-timeout), and
