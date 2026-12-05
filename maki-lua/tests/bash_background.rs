@@ -587,8 +587,9 @@ fn the_timeout_annotates_the_header_and_stays_out_of_the_summary() {
 }
 
 /// The UI repeats an error reply under a view that lacks the reply's last
-/// line, so the view of a moved command must end on the log line its final
-/// reply ends on, or a stopped or failed command shows its output twice.
+/// line, so the view of a moved command must end on the line its final
+/// reply ends on: the status after the log line, the exit code or the
+/// partial marker of a stopped command.
 #[test_case(false ; "failed")]
 #[test_case(true ; "stopped")]
 fn the_view_ends_on_the_line_the_final_reply_ends_on(stop: bool) {
@@ -604,7 +605,9 @@ fn the_view_ends_on_the_line_the_final_reply_ends_on(stop: bool) {
     let notice = run.final_notice();
 
     let log_line = progress_line(&run);
-    assert_eq!(notice.lines().last(), Some(log_line.as_str()), "{notice}");
+    let status = notice.lines().last().expect("the reply ends on a status");
+    assert!(notice.contains(&log_line), "{notice}");
+    assert_ne!(status, log_line.as_str(), "{notice}");
     let view = run.live.as_ref().expect("the live buf").take().text();
-    assert_eq!(view.lines().last(), Some(log_line.as_str()), "{view}");
+    assert_eq!(view.lines().last(), Some(status), "{view}");
 }
