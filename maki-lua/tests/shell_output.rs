@@ -88,9 +88,11 @@ fn failing_shell_keeps_original_diagnostics_readable(tool: &str, command: &str) 
     assert!(diagnostic.contains(DIAGNOSTIC), "{diagnostic}");
     drop(host);
     let capture = fs::read_to_string(&path).unwrap();
-    assert!(capture.starts_with("first\n"), "{capture}");
-    assert!(capture.contains(DIAGNOSTIC), "{capture}");
-    assert!(capture.ends_with("last"), "{capture}");
+    // bash's log ends every line with a newline, pwsh's capture joins them.
+    let lines: Vec<&str> = capture.lines().collect();
+    assert_eq!(lines.first(), Some(&"first"), "{capture}");
+    assert!(lines.contains(&DIAGNOSTIC), "{capture}");
+    assert_eq!(lines.last(), Some(&"last"), "{capture}");
     fs::remove_file(path).unwrap();
 }
 
@@ -108,7 +110,11 @@ fn shell_tail_preserves_the_earlier_output(tool: &str, command: &str) {
     assert!(output.starts_with("5\n6\n"), "{output}");
     assert!(output.ends_with(EXIT_SUCCESS), "{output}");
     let path = log_path(&output);
-    assert_eq!(fs::read_to_string(&path).unwrap(), "1\n2\n3\n4\n5\n6");
+    let capture = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        capture.lines().collect::<Vec<_>>(),
+        ["1", "2", "3", "4", "5", "6"]
+    );
     fs::remove_file(path).unwrap();
 }
 
