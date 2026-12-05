@@ -759,6 +759,8 @@ fn programmatic_bash_skips_automatic_rtk_rewriting() {
                 .trim(),
             "explicit"
         );
+        // Nothing past the explicit `rtk emit` may call rtk.
+        let before = fs::read_to_string(&log_path).unwrap();
         assert_eq!(
             run(&ctx, "bash", json!({ "command": RTK_COMMAND, "tail": 1 })).unwrap(),
             "original"
@@ -767,6 +769,7 @@ fn programmatic_bash_skips_automatic_rtk_rewriting() {
             "cargo test",
             "printf prefix && cargo test",
             "env cargo test",
+            "\"cargo\" test",
         ] {
             let output = run(&ctx, "bash", json!({ "command": command })).unwrap_err();
             assert!(output.ends_with("Exit code: 7"), "{output}");

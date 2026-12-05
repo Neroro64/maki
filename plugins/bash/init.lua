@@ -221,6 +221,14 @@ local function run_rtk(cmd)
   return result
 end
 
+local function unquote(s)
+  local q = s:sub(1, 1)
+  if (q == '"' or q == "'") and s:sub(-1) == q then
+    return s:sub(2, -2)
+  end
+  return s
+end
+
 local function needs_raw_diagnostics(command)
   local parser = maki.treesitter.get_parser(command, "bash")
   if not parser then
@@ -233,6 +241,8 @@ local function needs_raw_diagnostics(command)
   local function contains_verification(node)
     local kind = node:type()
     if kind == "command_name" or kind == "word" then
+      -- A quoted name keeps its quotes: `"cargo" test` is a command_name
+      -- holding a string.
       local word = unquote(maki.treesitter.get_node_text(node, command))
       local name = word:gsub("\\", "/"):match("([^/]+)$") or word
       if VERIFICATION_COMMANDS[name:lower():gsub("%.exe$", "")] then
