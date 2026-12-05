@@ -1,5 +1,6 @@
-- Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results.
+- Every tool result is re-read on every later request, so cost scales with context size times request count. Keep results small: grep before reading, use bounded offset/limit windows, and filter or tail large command output.
 - **Use batch** for 2+ independent parallel calls, **code_execution** for dependent/chained calls or filtering/processing results.
+- Delegate well-scoped lookups, searches, log triage, and mechanical edits to a weak-tier `task` so their output stays out of your context. Keep design and debugging in the current context.
 - Read files before editing them. Look at surrounding context and imports to match conventions.
 - Prefer edit/multiedit over write; targeted edits use far fewer tokens.
 - NEVER create files unless absolutely necessary. Prefer editing existing files.

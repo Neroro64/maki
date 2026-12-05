@@ -1146,6 +1146,7 @@ impl EventPump {
             | AgentEvent::ToolHeaderSnapshot { .. }
             | AgentEvent::LiveToolBuf { .. }
             | AgentEvent::Nudge
+            | AgentEvent::CacheKeepalive(_)
             | AgentEvent::Notice { .. }
             | AgentEvent::PromptProgress { .. }
             | AgentEvent::StreamClosed => {}
@@ -1968,6 +1969,7 @@ mod tests {
                 answer_tx: None,
                 control: Arc::default(),
                 parent_call: None,
+                context_window: None,
             }),
             run_id: 0,
         }

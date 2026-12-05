@@ -14,12 +14,13 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::checkpoint::StoredCheckpoint;
 use crate::frame::StoredFrame;
 use crate::id::{MakiId, MakiIdParseError};
 use crate::paths::{canonical_key, session_task_logs_dir};
@@ -49,6 +50,9 @@ const SCAN_CACHE_FILE: &str = "scan_cache.json";
 pub const SAVE_FAILED: &str = "maki: failed to save session ";
 const DEFAULT_TITLE: &str = "New session";
 const MAX_TITLE_LEN: usize = 60;
+/// The whole notebook is re-injected after every compaction, so its size is
+/// paid for on every request that follows.
+pub const MAX_CONTEXT_NOTES_BYTES: usize = 16 * 1024;
 const EPOCH_CHANGED: &str = "messages were rewritten";
 const FILE_CHANGED_UNDERNEATH: &str = "file changed underneath";
 const CURSOR_AHEAD: &str = "cursor ahead of session";
@@ -441,6 +445,24 @@ pub struct SessionMeta {
     /// ran it, and the model is told so instead of waiting forever.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_background: Vec<String>,
+    /// Working-tree commits, one per turn end, so a rewind can put the files
+    /// back the way they were at the point it truncates to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<StoredCheckpoint>,
+    /// `None` when the user never set it for this session, which leaves the
+    /// config default in charge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<bool>,
+    /// The agent's durable notebook, kept under [`MAX_CONTEXT_NOTES_BYTES`] so
+    /// re-injecting it after a compaction cannot cost more than it saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_notes: Option<String>,
+}
+
+/// Whether `text` fits the notebook cap, counted in bytes the writer will pay
+/// for, not in chars the model may spend more of.
+pub fn context_notes_fits(text: &str) -> bool {
+    text.len() <= MAX_CONTEXT_NOTES_BYTES
 }
 
 /// Messages plus the token of the run they belong to. Comparing tokens tells
@@ -560,6 +582,81 @@ pub struct SessionSummary {
     pub title: String,
     pub cwd: String,
     pub updated_at: u64,
+}
+
+/// A stored session and the file metadata that invalidates a read-only index.
+/// Enumerating these never creates directories, migrates logs or writes caches.
+pub struct SessionFile {
+    pub summary: SessionSummary,
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified: SystemTime,
+}
+
+impl SessionFile {
+    pub fn read<M, U, T>(&self) -> Result<Session<M, U, T>, SessionError>
+    where
+        M: DeserializeOwned,
+        U: DeserializeOwned + Default,
+        T: DeserializeOwned,
+    {
+        load_session_at(&self.path)
+    }
+}
+
+/// Current logs only. Archives and subagent histories are not separate sessions.
+pub fn session_files(storage: &StateDir) -> Result<Vec<SessionFile>, StorageError> {
+    let dir = storage.path().join(SESSIONS_DIR);
+    let entries = match session_entries(&dir) {
+        Ok(entries) => entries,
+        Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for entry in entries {
+        let Some(id) = entry
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse().ok())
+        else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(path) = locate_session_file(&dir, id) else {
+            continue;
+        };
+        let Some(header) = scan_jsonl_header(&path).filter(|header| header.id == id) else {
+            continue;
+        };
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        files.push(SessionFile {
+            summary: SessionSummary {
+                id,
+                title: normalize_title(&header.title),
+                cwd: header.cwd,
+                updated_at: header.updated_at,
+            },
+            path,
+            size: metadata.len(),
+            modified,
+        });
+    }
+    files.sort_unstable_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.summary.id.cmp(&b.summary.id))
+    });
+    Ok(files)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -854,7 +951,7 @@ enum LogRecord<M, U, T> {
         #[serde(default, skip_serializing)]
         usage_by_model: HashMap<String, StoredTokenUsage>,
         #[serde(flatten)]
-        meta: SessionMeta,
+        meta: Box<SessionMeta>,
     },
 }
 
@@ -1407,7 +1504,7 @@ where
             subagents: session.subagents.clone(),
             usage_by_spec: session.usage_by_spec.clone(),
             usage_by_model: HashMap::new(),
-            meta: session.meta.clone(),
+            meta: Box::new(session.meta.clone()),
         },
     )?;
     Ok(buf)
@@ -1608,7 +1705,7 @@ where
                 subagents = m_subagents;
                 usage_by_spec = m_usage_by_spec;
                 usage_by_model = m_usage_by_model;
-                meta = m_meta;
+                meta = *m_meta;
             }
         }
     }
@@ -2665,9 +2762,10 @@ mod tests {
     use super::canonical_key;
     use super::{
         ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
-        MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR, SealedBy, StoredSubagent,
-        TAIL_BUF, generate_title, is_jsonl, jsonl_path, load_cwd_index, lock_path, locks_dir,
-        next_epoch, update_cwd_index, write_full_session,
+        MAX_CONTEXT_NOTES_BYTES, MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR,
+        SealedBy, StoredSubagent, TAIL_BUF, context_notes_fits, generate_title, is_jsonl,
+        jsonl_path, load_cwd_index, lock_path, locks_dir, next_epoch, update_cwd_index,
+        write_full_session,
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
@@ -5310,5 +5408,14 @@ mod tests {
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_same_session(&loaded, &session);
+    }
+
+    #[test_case(String::new() => true; "empty")]
+    #[test_case("a".repeat(MAX_CONTEXT_NOTES_BYTES) => true; "at_the_cap")]
+    #[test_case("a".repeat(MAX_CONTEXT_NOTES_BYTES + 1) => false; "one_byte_over")]
+    #[test_case("é".repeat(MAX_CONTEXT_NOTES_BYTES / 2) => true; "multibyte_at_the_cap")]
+    #[test_case("é".repeat(MAX_CONTEXT_NOTES_BYTES / 2 + 1) => false; "multibyte_over")]
+    fn the_notebook_cap_counts_utf8_bytes(text: String) -> bool {
+        context_notes_fits(&text)
     }
 }

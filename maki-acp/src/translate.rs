@@ -588,6 +588,7 @@ mod tests {
                     signature: None,
                     reasoning_id: None,
                     progress_update: false,
+                    reasoning_opaque: None,
                 },
                 MsgBlock::Text {
                     text: "let me check".into(),

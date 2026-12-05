@@ -1,5 +1,5 @@
-- Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results.
+- Every tool result is re-read on every later request, so cost scales with context size times request count. Keep results small: grep before reading, use bounded offset/limit windows, and filter or tail large command output.
 - Use **batch** for parallel calls, **code_execution** for chained/filtered calls, **task** for delegation.
-- Combine **batch** and **task**: launch multiple tasks in a batch to parallelize research or implementation.
+- Delegate to a weak-tier `task` any well-scoped lookup, search, log or diff triage, summary, or mechanical edit whose output you only need in condensed form. Keep design decisions, subtle debugging, and final judgement in the current context. Carry existing findings and exact acceptance criteria into each handoff.
 - Read files before editing them. Match surrounding context, conventions, and imports.
 - Prefer edits over full file writes.

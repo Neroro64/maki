@@ -61,6 +61,10 @@ pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percen
 /// An answer allowance, not a ceiling on the request: a turn asks for more
 /// where an effort level needs the room.
 pub const DEFAULT_MAX_TURN_OUTPUT: u32 = 32_768;
+/// Prompt-cache TTL on Anthropic, Gemini and OpenAI sticky slots is ~5 minutes
+/// (300s). Pinging every 240s while waiting on non-sleep tools or background
+/// tasks refreshes the prefix before expiry; `0` disables keepalive pings.
+pub const DEFAULT_CACHE_KEEPALIVE_SECS: u64 = 240;
 
 pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_LOW_SPEED_TIMEOUT_SECS: u64 = 120;
@@ -103,24 +107,35 @@ pub const MIN_RETRY_MAX_MS: u64 = 1;
 pub const DEFAULT_BUILTINS: &[&str] = &[
     "bash",
     "batch",
+    "browser",
     "code_execution",
     "completion",
+    "computer",
+    "context_notes",
     "deepseek",
+    "design",
     "edit",
     "glob",
     "grep",
     "index",
     "list",
+    "lsp_speculate",
     "memory",
     "mistral",
     "openrouter",
+    "pwsh",
     "question",
     "read",
+    "reflect",
     "regolo",
     "requesty",
+    "review",
+    "review_diff",
+    "session_index",
     "sessions",
     "skill",
     "synthetic",
+    "tabcomplete",
     "task",
     "tensorx",
     "thinking",
@@ -145,12 +160,29 @@ pub const PROVIDER_BUILTINS: &[&str] = &[
 
 /// The [`DEFAULT_BUILTINS`] that only add UI or commands and register no tool,
 /// so their names stay free for MCP servers and are not valid tool names.
-pub const NON_TOOL_BUILTINS: &[&str] = &["completion", "sessions", "thinking"];
+pub const NON_TOOL_BUILTINS: &[&str] = &[
+    "completion",
+    "sessions",
+    "thinking",
+    // --- fork ---
+    "reflect",
+    "review",
+    "tabcomplete",
+];
 
 /// Tools the edit plugin provides alongside `edit`, toggled through its options.
 pub const EDIT_SUB_TOOLS: &[&str] = &["edit_lines", "insert_lines", "multiedit"];
 
-pub const FILE_WRITE_TOOLS: &[&str] = &["write", "edit", "multiedit", "edit_lines", "insert_lines"];
+pub const FILE_WRITE_TOOLS: &[&str] = &[
+    "write",
+    "edit",
+    "multiedit",
+    "edit_lines",
+    "insert_lines",
+    // --- fork ---
+    "design_note",
+    "design_viewports",
+];
 
 const WILDCARD_LABEL: &str = "*.";
 const WILDCARD_TABLE: &str = "*";
@@ -816,10 +848,14 @@ pub struct AgentFileConfig {
     pub max_continuation_turns: Option<u32>,
     pub max_turn_output: Option<u32>,
     pub compaction_buffer: Option<CompactionBuffer>,
+    pub compaction_strategy: Option<CompactionStrategy>,
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
     pub stale_read_check: Option<bool>,
     pub rtk: Option<bool>,
+    pub checkpoint: Option<bool>,
+    pub context_notes: Option<bool>,
+    pub cache_keepalive_secs: Option<u64>,
     pub shell: Option<ShellPreference>,
     pub thinking_display: Option<ThinkingDisplay>,
 }
@@ -1374,6 +1410,7 @@ macro_rules! tool_output_lines {
 
 tool_output_lines! {
     bash = 3,
+    pwsh = 3,
     code_execution = 3,
     task = 3,
     index = 0,
@@ -1388,6 +1425,7 @@ impl ToolOutputLines {
     pub fn field_for(tool: &str) -> &'static str {
         match tool {
             "bash" => "bash",
+            "pwsh" => "pwsh",
             "code_execution" => "code_execution",
             "task" => "task",
             "index" => "index",
@@ -1418,6 +1456,20 @@ pub enum ShellPreference {
     Program(PathBuf),
 }
 
+/// How a compaction rewrites the transcript. `auto` picks snapcompact (history
+/// archived as bitmap frames a vision model reads) when the current model has
+/// vision, else LLM summarization; `summarize` always summarizes; `snapcompact`
+/// always archives as frames, falling back to summarization when the model has
+/// no vision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompactionStrategy {
+    #[default]
+    Auto,
+    Summarize,
+    Snapcompact,
+}
+
 #[derive(Debug, Clone, ConfigSection, Serialize)]
 #[config(section = "agent")]
 pub struct AgentConfig {
@@ -1435,6 +1487,14 @@ pub struct AgentConfig {
 
     #[config(default = DEFAULT_COMPACTION_BUFFER, ty = "u32 | string", default_doc = "20%", desc = "Context reserved for compaction: token count or percent of the context window (e.g. \"20%\")")]
     pub compaction_buffer: CompactionBuffer,
+
+    #[config(
+        default = CompactionStrategy::Auto,
+        ty = "string",
+        default_doc = "auto",
+        desc = "Compaction strategy: `auto` (snapcompact bitmap frames on vision models, LLM summary otherwise), `summarize`, or `snapcompact`"
+    )]
+    pub compaction_strategy: CompactionStrategy,
 
     #[config(
         ty = "String",
@@ -1461,6 +1521,24 @@ pub struct AgentConfig {
         desc = "Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed"
     )]
     pub rtk: bool,
+
+    #[config(
+        default = false,
+        desc = "Save turn-end filesystem checkpoints outside Git repositories; Git projects use hidden per-turn snapshot refs automatically"
+    )]
+    pub checkpoint: bool,
+
+    #[config(
+        default = false,
+        desc = "Give the agent a context_notes notebook that survives compaction, with reminders near the compaction threshold"
+    )]
+    pub context_notes: bool,
+
+    #[config(
+        default = DEFAULT_CACHE_KEEPALIVE_SECS,
+        desc = "Seconds between lightweight prompt-cache keepalive pings while waiting on non-sleep tools or background tasks (0 to disable)"
+    )]
+    pub cache_keepalive_secs: u64,
 
     #[config(
         default = ShellPreference::Auto,
@@ -1512,10 +1590,16 @@ impl AgentConfig {
                 .unwrap_or(DEFAULT_MAX_CONTINUATION_TURNS),
             max_turn_output: file.max_turn_output.unwrap_or(DEFAULT_MAX_TURN_OUTPUT),
             compaction_buffer: file.compaction_buffer.unwrap_or(DEFAULT_COMPACTION_BUFFER),
+            compaction_strategy: file.compaction_strategy.unwrap_or_default(),
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
             rtk: file.rtk.unwrap_or(true),
+            checkpoint: file.checkpoint.unwrap_or(false),
+            context_notes: file.context_notes.unwrap_or(false),
+            cache_keepalive_secs: file
+                .cache_keepalive_secs
+                .unwrap_or(DEFAULT_CACHE_KEEPALIVE_SECS),
             shell: file.shell.unwrap_or_default(),
             thinking_display: file.thinking_display.unwrap_or_default(),
             max_turns: None,

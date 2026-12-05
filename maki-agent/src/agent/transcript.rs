@@ -385,6 +385,7 @@ mod tests {
             signature: Some(SIGNATURE.into()),
             reasoning_id: None,
             progress_update: false,
+            reasoning_opaque: None,
         }
     }
 

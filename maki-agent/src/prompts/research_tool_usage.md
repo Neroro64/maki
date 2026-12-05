@@ -1,3 +1,4 @@
-- Every tool result grows your context. Minimize use of verbose tool calls, prefer compact results.
+- Every tool result is re-read on every later request, so cost scales with context size times request count. Keep results small: grep before reading and use bounded offset/limit windows.
 - **Use batch** for 2+ independent reads, greps, or globs. Never call them one at a time sequentially.
 - **Use code_execution** for dependent/chained calls (e.g. glob then read matches) or filtering large tool outputs.
+- Delegate broad multi-file exploration to a weak-tier `task` and work from its condensed handoff.

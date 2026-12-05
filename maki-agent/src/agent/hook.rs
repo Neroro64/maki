@@ -2,7 +2,7 @@
 //! message arriving, a run about to stop, a compaction about to start. They
 //! keep the contract of [`crate::tools::hook`], so a plugin author only learns
 //! one: a table replaces the value, nothing leaves it alone, and `nil, reason`
-//! stops where stopping makes sense.
+//! stops where stopping makes sense. Stop alone fails closed on hook errors.
 
 use std::time::{Duration, Instant};
 
@@ -12,17 +12,18 @@ use serde_json::Value;
 
 use crate::cancel::CancelToken;
 use crate::tools::ToolRegistry;
-use crate::tools::hook::{Verdict, bounded};
+use crate::tools::hook::{ChainCut, Verdict, bounded};
 use crate::tools::registry::BoxFuture;
 
 /// A layer may shell out before it decides, but the user is waiting on every
-/// one of these. Past this the loop moves on without it.
+/// one of these. Past this other slots pass through; Stop blocks completion.
 const AGENT_CHAIN_MAX: Duration = Duration::from_secs(30);
+const STOP_DEADLINE_EXCEEDED: &str = "agent.stop deadline exceeded";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum AgentSlot {
     UserMessage,
-    /// The model ended its turn without calling a tool.
+    /// Before completion, including exits caused by the turn budget.
     Stop,
     CompactBefore,
     /// Picks which tool results the summarizer reads collapsed.
@@ -84,9 +85,8 @@ impl AgentHooks<'_> {
         self.registry.agent_hook().is_some_and(|h| h.wraps(slot))
     }
 
-    /// `value` is only built when a layer is there to read it. A cancelled,
-    /// lapsed or absent chain answers [`Verdict::Unchanged`], because a layer
-    /// is an opinion about the run and never a precondition for it.
+    /// `value` is only built when a layer is there to read it. Cancellation
+    /// answers unchanged here; the loop preserves it as cancellation.
     pub async fn fire(&self, slot: AgentSlot, value: impl FnOnce() -> Value) -> Verdict {
         let Some(hook) = self.registry.agent_hook().filter(|h| h.wraps(slot)) else {
             return Verdict::Unchanged;
@@ -101,10 +101,24 @@ impl AgentHooks<'_> {
             cancel: self.cancel,
             deadline: Instant::now() + AGENT_CHAIN_MAX,
         };
-        let chain = hook.run(slot, value(), &call);
-        bounded(self.cancel, call.deadline, hook.answer_grace(), chain)
-            .await
-            .unwrap_or(Verdict::Unchanged)
+        let run = async {
+            let invoke = hook.run(slot, value(), &call);
+            if slot == AgentSlot::Stop {
+                match tokio::time::timeout_at(call.deadline.into(), invoke).await {
+                    Ok(verdict) => verdict,
+                    Err(_) => Verdict::Denied(STOP_DEADLINE_EXCEEDED.into()),
+                }
+            } else {
+                invoke.await
+            }
+        };
+        match bounded(self.cancel, call.deadline, hook.answer_grace(), run).await {
+            Ok(verdict) => verdict,
+            Err(ChainCut::Lapsed) if slot == AgentSlot::Stop => {
+                Verdict::Denied(STOP_DEADLINE_EXCEEDED.into())
+            }
+            Err(_) => Verdict::Unchanged,
+        }
     }
 }
 
