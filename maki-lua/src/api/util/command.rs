@@ -542,6 +542,12 @@ pub enum SessionRequest {
         id: String,
         title: String,
     },
+    /// The session's context notebook. `text` of `None` reads it, `Some`
+    /// replaces it, and an empty string clears it.
+    Notes {
+        id: Option<String>,
+        text: Option<String>,
+    },
 }
 
 pub enum TaskRequest {
@@ -549,6 +555,11 @@ pub enum TaskRequest {
     Focus { id: String },
     Remove { id: String },
     Stop { id: String, session: String },
+}
+
+pub enum McpRequest {
+    /// The configured servers with their status, for completion and pickers.
+    Servers,
 }
 
 pub enum ModelRequest {
@@ -760,6 +771,7 @@ pub enum BuiltinAction {
     Newline,
     /// Moves the main chat's movable running calls to the background.
     Background,
+    ModeToggle,
 }
 
 impl BuiltinAction {
@@ -792,6 +804,7 @@ impl BuiltinAction {
             | Self::ModelPicker
             | Self::InputRaw => &[],
             Self::PopQueue => &[Permission::SessionWrite],
+            Self::ModeToggle => &[Permission::SessionSettings],
             Self::Undo | Self::Redo | Self::HistoryPrev | Self::HistoryNext | Self::Newline => {
                 EDITS_TEXT
             }
@@ -850,6 +863,10 @@ pub enum UiAction {
     },
     Task {
         req: TaskRequest,
+        reply_tx: oneshot::Sender<UiReply>,
+    },
+    Mcp {
+        req: McpRequest,
         reply_tx: oneshot::Sender<UiReply>,
     },
     WinSaveView {

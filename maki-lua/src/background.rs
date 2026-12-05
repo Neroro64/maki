@@ -583,6 +583,7 @@ impl BackgroundTasks {
     /// the call stopped or has its final reply, because that reply will carry
     /// the part and explain the stop. Also `false` when nothing waits on `id`
     /// any more.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn report_part(
         &self,
         id: &str,
@@ -591,6 +592,7 @@ impl BackgroundTasks {
         failed: bool,
         output: &str,
         markdown: bool,
+        wake: bool,
     ) -> bool {
         let Some(mailbox) = self
             .locked()
@@ -607,7 +609,7 @@ impl BackgroundTasks {
             BackgroundNotice {
                 text,
                 display: Some(&display),
-                wake: true,
+                wake,
                 end,
                 markdown,
             },

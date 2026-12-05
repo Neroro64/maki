@@ -139,6 +139,7 @@ fn flashes_until_sentinel(ui: &mut UnboundedReceiver<UiAction>) -> Vec<String> {
 #[test_case("ToolDone" ; "tool_done")]
 #[test_case("CompactionDone" ; "compaction_done")]
 #[test_case("InputChanged" ; "input_changed")]
+#[test_case("Rewind" ; "rewind")]
 fn content_fields_are_left_out_without_session_read(event: &str) {
     let fields = host_event_fields(event).expect("a content event is classified");
     let (_reg, mut host) = host();
@@ -2216,6 +2217,9 @@ fn input_layer_may_ask_the_user(answer: &str, rewritten: Option<&str>) {
 const AGENT_MODEL: &str = "anthropic/claude-sonnet-4";
 const KEEP_GOING: &str = "keep going";
 const CONTINUE_FIELD: &str = "continue";
+const STOP_FAILED: &str = "agent.stop failed: ";
+const INNER_STOP_FAILURE: &str = "inner stop failure";
+const STOP_HITS: &str = "stop_hits";
 
 fn agent_layer(slot: &str) -> String {
     format!(
@@ -2271,6 +2275,110 @@ fn agent_slot_layers_pay_the_prompt_price(
         matches!(verdict, Verdict::Replaced(value) if value == kept_going),
         runs
     );
+}
+
+#[test_case(r#"error('early stop failure')"#, 0 ; "exception_before_prev")]
+#[test_case(r#"prev(value, ctx); error('late stop failure')"#, 1 ; "exception_after_prev")]
+#[test_case(r#"return { continuation = function() end }"#, 0 ; "non_json_table")]
+#[test_case(r#"local cycle = {}; cycle.self = cycle; return cycle"#, 0 ; "recursive_json")]
+#[test_case(r#"return true"#, 0 ; "invalid_value")]
+fn stop_layer_failures_deny_without_replaying_prev(body: &str, expected_hits: usize) {
+    let (reg, host) = host();
+    load_granted(
+        &host,
+        LAYER_PLUGIN,
+        &format!(
+            r#"local hits = 0
+maki.api.set_slot("agent.stop", function(prev, value, ctx)
+    hits += 1
+    return prev(value, ctx)
+end)
+maki.api.set_slot("agent.stop", function(prev, value, ctx)
+    {body}
+end)
+{}"#,
+            probe_tool(STOP_HITS, "return tostring(hits)"),
+        ),
+        PluginPermissions::trusted(),
+    );
+    let hook = reg.agent_hook().unwrap();
+    let cancel = CancelToken::none();
+    let call = AgentCall {
+        session_id: None,
+        task_id: Some("child"),
+        model: AGENT_MODEL,
+        context_size: 0,
+        context_window: 0,
+        cancel: &cancel,
+        deadline: Instant::now() + DISPATCH_TIMEOUT,
+    };
+    let verdict = within(hook.run(AgentSlot::Stop, serde_json::json!({}), &call));
+    assert!(matches!(verdict, Verdict::Denied(warning) if warning.starts_with(STOP_FAILED)));
+    assert_eq!(exec_tool(&reg, STOP_HITS), expected_hits.to_string());
+}
+
+#[test]
+fn an_outer_stop_layer_cannot_catch_a_failing_inner_gate() {
+    let (reg, host) = host();
+    load_granted(
+        &host,
+        LAYER_PLUGIN,
+        &format!(
+            r#"
+maki.api.set_slot("agent.stop", function() error("{INNER_STOP_FAILURE}") end)
+maki.api.set_slot("agent.stop", function(prev, value, ctx)
+    local ok = pcall(prev, value, ctx)
+    assert(not ok)
+    return value
+end)
+"#,
+        ),
+        PluginPermissions::trusted(),
+    );
+    let cancel = CancelToken::none();
+    let call = AgentCall {
+        session_id: None,
+        task_id: None,
+        model: AGENT_MODEL,
+        context_size: 0,
+        context_window: 0,
+        cancel: &cancel,
+        deadline: Instant::now() + DISPATCH_TIMEOUT,
+    };
+    let verdict = within(reg.agent_hook().unwrap().run(
+        AgentSlot::Stop,
+        serde_json::json!({}),
+        &call,
+    ));
+    assert!(
+        matches!(verdict, Verdict::Denied(warning) if warning.starts_with(STOP_FAILED) && warning.contains(INNER_STOP_FAILURE))
+    );
+}
+
+#[test]
+fn a_dropped_host_denies_stop_instead_of_completing() {
+    let (reg, host) = host();
+    load_granted(
+        &host,
+        LAYER_PLUGIN,
+        &agent_layer("agent.stop"),
+        PluginPermissions::trusted(),
+    );
+    let hook = reg.agent_hook().unwrap();
+    assert!(hook.wraps(AgentSlot::Stop));
+    drop(host);
+    let cancel = CancelToken::none();
+    let call = AgentCall {
+        session_id: None,
+        task_id: None,
+        model: AGENT_MODEL,
+        context_size: 0,
+        context_window: 0,
+        cancel: &cancel,
+        deadline: Instant::now() + DISPATCH_TIMEOUT,
+    };
+    let verdict = within(hook.run(AgentSlot::Stop, serde_json::json!({}), &call));
+    assert!(matches!(verdict, Verdict::Denied(warning) if warning.starts_with(STOP_FAILED)));
 }
 
 /// Entitlement is per layer, not per slot. The plugin holding the tool's

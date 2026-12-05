@@ -11,6 +11,7 @@ pub mod key;
 mod key_lint;
 pub mod language;
 mod loader;
+mod lsp;
 mod pack;
 pub(crate) mod plugin_permissions;
 mod runtime;
@@ -35,8 +36,8 @@ pub use api::ui::syntax::{SyntaxDoc, SyntaxEdit, SyntaxIndex, SyntaxInput, Synta
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, Edge, FloatConfig,
     FloatConfigPatch, HintEntry, HintReader, HintSnapshot, InputDecorate, InputEdit, InputMarks,
-    InputRequest, InputSubmit, LuaCommandInfo, LuaCommandReader, ModelRequest, NO_UI_ERR,
-    PlanActionOutcome, PlanFormRow, PlanMenu, PlanRequest, PlanRowAction, SegmentEntry,
+    InputRequest, InputSubmit, LuaCommandInfo, LuaCommandReader, McpRequest, ModelRequest,
+    NO_UI_ERR, PlanActionOutcome, PlanFormRow, PlanMenu, PlanRequest, PlanRowAction, SegmentEntry,
     SessionRequest, Split, TaskRequest, TextEdit, TitlePos, UiAction, UiReply, WinCommand,
     WinEvent, WinView,
 };

@@ -1231,7 +1231,7 @@ fn agent_api_value_failures_return_err_pairs() {
 }
 
 /// `spec` must win over `tier` when both are given, proving the task plugin's
-/// `model` field (forwarded as `spec`) takes precedence over `model_tier`.
+/// `model` field (forwarded as `spec`) takes precedence over the weak tier.
 #[test]
 fn resolve_model_spec_takes_precedence_over_tier() {
     let reg = fresh_registry();
@@ -6057,9 +6057,14 @@ fn cancelled_bash_keeps_streamed_output_as_partial() {
         .recv_timeout(CANCEL_TEST_TIMEOUT)
         .expect("cancelled bash must settle")
         .expect_err("a partial reply is an error reply");
-    let marker = err
-        .strip_prefix(&format!("{BASH_PARTIAL_PROBE}\n"))
-        .expect("streamed output precedes the marker");
+    let retained = err
+        .strip_prefix(&format!("{BASH_PARTIAL_PROBE}\nFull output: "))
+        .expect("streamed output precedes its retained log path");
+    let (path, marker) = retained
+        .split_once('\n')
+        .expect("cancel status follows the log");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), BASH_PARTIAL_PROBE);
+    std::fs::remove_file(path).unwrap();
     assert!(
         marker.starts_with(BASH_PARTIAL_MARKER_HEAD) && marker.ends_with(BASH_PARTIAL_MARKER_TAIL),
         "unexpected marker: {marker}"
@@ -7401,6 +7406,61 @@ fn job_callbacks_fire_while_command_handler_parked() {
     let action = wait_next(&mut rx, Duration::from_secs(5))
         .expect("job callbacks starved while command handler was parked");
     assert!(matches!(action, maki_lua::UiAction::Flash(msg) if msg == "job:hi"));
+}
+
+/// The tab-complete popup opens its window and starts its `win:recv` loop from
+/// inside a keymap callback. The loop must outlive the callback and consume the
+/// keys the window claims, the same as the `@` popup's loop started from an
+/// autocmd.
+#[test]
+fn keymap_callback_recv_loop_consumes_a_claimed_key() {
+    let mut host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_source(
+        "kb",
+        r#"
+        maki.keymap.set("n", "<C-g>", function()
+            local win = maki.ui.open_win(maki.ui.buf(), { focus = false, keys = { "<Tab>" } })
+            maki.async.run(function()
+                local ev = win:recv()
+                if ev and ev.type == "key" then
+                    maki.ui.flash("got:" .. ev.key)
+                end
+            end)
+        end, { desc = "open recv window" })
+        "#,
+    )
+    .unwrap();
+    let reader = host.keymap_reader();
+    let key = reader.load().entries[0].key;
+    let handle = host.event_handle();
+    reader.dispatch(key, maki_lua::InputMode::Normal, None, |ticket| {
+        handle.run_keybind_callback(ticket)
+    });
+
+    let mut rx = host.take_ui_action_rx().unwrap();
+    let event_tx = loop {
+        let action = wait_next(&mut rx, Duration::from_secs(5)).expect("open_win action");
+        if let maki_lua::UiAction::OpenWin { event_tx, .. } = action {
+            break event_tx;
+        }
+    };
+    event_tx
+        .send(maki_lua::WinEvent::Key {
+            key: maki_lua::Key::parse("<Tab>").expect("nameable"),
+        })
+        .expect("send key to window");
+
+    let flash = loop {
+        match wait_next(&mut rx, Duration::from_secs(5)) {
+            Some(maki_lua::UiAction::Flash(msg)) => break msg,
+            Some(_) => continue,
+            None => panic!("recv loop starved after its keymap callback returned"),
+        }
+    };
+    assert_eq!(
+        flash, "got:<Tab>",
+        "the recv loop did not consume the claimed key"
+    );
 }
 
 /// The read tool requires limit. offset defaults to the first line.

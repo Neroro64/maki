@@ -48,6 +48,38 @@ function M.line_bytes(opts, ctx)
   return ctx:output_mode() == "full" and 0 or opts.max_line_bytes
 end
 
+local function split_lines(text)
+  local lines, pos = {}, 1
+  while true do
+    local newline = text:find("\n", pos, true)
+    if not newline then
+      lines[#lines + 1] = text:sub(pos)
+      return lines
+    end
+    lines[#lines + 1] = text:sub(pos, newline - 1)
+    pos = newline + 1
+  end
+end
+
+function M.tail(text, count)
+  if count < 1 then
+    return ""
+  end
+  local starts, slot, pos = {}, 1, 1
+  while true do
+    starts[slot] = pos
+    slot = slot % count + 1
+    local newline = text:find("\n", pos, true)
+    if not newline then
+      break
+    end
+    pos = newline + 1
+  end
+  local start = starts[slot] or 1
+  return start == 1 and text or text:sub(start)
+end
+
+
 local function utf8_prefix(line, max_bytes)
   local cut = max_bytes
   while cut > 0 and line:find(UTF8_CONTINUATION, cut + 1) do

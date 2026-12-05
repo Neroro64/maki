@@ -269,7 +269,7 @@ impl LuaCtx {
     fn config(&self) -> Option<&AgentConfig> {
         match &self.caps {
             Caps::Handler { agent } => Some(&agent.config),
-            Caps::Start { config, .. } => Some(config),
+            Caps::Start { config, .. } => Some(config.as_ref()),
             Caps::Restore { .. } => None,
         }
     }
@@ -548,6 +548,7 @@ impl UserData for LuaCtx {
             let task: Option<String> = part.opt("task")?;
             let output: String = part.opt("output")?.unwrap_or_default();
             let failed = part.opt_bool("is_error").unwrap_or(false);
+            let wake = part.opt_bool("wake").unwrap_or(true);
             let markdown = extract_format(&part) == LuaOutputFormat::Markdown;
             let label = TaskLabel::new(&tool, name.as_deref());
             let reported = BackgroundTasks::of(lua).report_part(
@@ -557,6 +558,7 @@ impl UserData for LuaCtx {
                 failed,
                 &output,
                 markdown,
+                wake,
             );
             if !reported {
                 return Ok(err_pair(NO_PART_NOW_MSG));
@@ -605,6 +607,7 @@ impl UserData for LuaCtx {
                 return Ok(this.cap_err_pair("record_read"));
             };
             let file_access = Arc::clone(&agent.file_access);
+            drop(this);
             spawn_blocking(move || file_access.record_read(&FileKey::new(Path::new(&path))))
                 .await
                 .map_err(mlua::Error::external)?;

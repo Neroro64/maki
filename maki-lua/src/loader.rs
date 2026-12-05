@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use include_dir::{Dir, File, include_dir};
 use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
-use maki_agent::{Cutter, SessionEndReason};
+use maki_agent::{AgentSeed, Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
-use maki_providers::plugin::{DeclAuthority, keep_granted};
+use maki_providers::plugin::{DeclAuthority, begin_load, commit_load, keep_granted};
 use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -44,6 +44,9 @@ use maki_agent::prompt::ResolvedPrompts;
 use maki_storage::id::MakiId;
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Provider registration stages into one process-wide window, so loads that
+/// skip the headless lifecycle must not overlap.
+static STANDALONE_LOAD: Mutex<()> = Mutex::new(());
 /// The runtime a host built outside `main`'s gets, which is every test.
 /// `main` enters its own multi-thread runtime first, so this one is never
 /// built in production.
@@ -72,6 +75,12 @@ pub const TRUST_SCOPE_WARNING: &str =
     "trust is only read from the global init.lua; ignoring the trust table in";
 pub const INSTRUCTIONS_SCOPE_WARNING: &str =
     "instructions is only read from the global init.lua; ignoring the instructions table in";
+
+fn publish_rewind_trajectory(session: MakiId, trajectory: Option<&str>) {
+    if let Some(seed) = AgentSeed::live(session) {
+        seed.file_access.set_rewind_trajectory(trajectory);
+    }
+}
 
 /// How far user `init.lua` may reach. `--no-plugins` turns it off, and a
 /// project folder nobody vouched for stops at the global file.
@@ -165,6 +174,51 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
     BundledPlugin {
         name: "edit",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/edit"),
+    },
+    // --- fork ---
+    BundledPlugin {
+        name: "session_index",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/session_index"),
+    },
+    BundledPlugin {
+        name: "review",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/review"),
+    },
+    BundledPlugin {
+        name: "reflect",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/reflect"),
+    },
+    BundledPlugin {
+        name: "lsp_speculate",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/lsp_speculate"),
+    },
+    BundledPlugin {
+        name: "review_diff",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/review_diff"),
+    },
+    BundledPlugin {
+        name: "pwsh",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/pwsh"),
+    },
+    BundledPlugin {
+        name: "computer",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/computer"),
+    },
+    BundledPlugin {
+        name: "design",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/design"),
+    },
+    BundledPlugin {
+        name: "browser",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/browser"),
+    },
+    BundledPlugin {
+        name: "context_notes",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/context_notes"),
+    },
+    BundledPlugin {
+        name: "tabcomplete",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/tabcomplete"),
     },
     // Below the tools it pre-approves: `memory` allows writes into its own
     // state dir, and a rule can only name a registered tool.
@@ -343,6 +397,16 @@ impl Drop for PluginHost {
     }
 }
 
+fn load_all_builtins_standalone(host: &mut PluginHost) -> Result<(), PluginError> {
+    let _window = STANDALONE_LOAD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    begin_load();
+    let result = host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()));
+    commit_load();
+    result
+}
+
 impl PluginHost {
     /// A TUI host with JIT on, so tests get the whole `maki.ui` surface.
     pub fn new(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
@@ -408,7 +472,7 @@ impl PluginHost {
     /// builtin set without building a config.
     pub fn with_all_builtins(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
         let mut host = Self::new(registry)?;
-        host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))?;
+        load_all_builtins_standalone(&mut host)?;
         Ok(host)
     }
 
@@ -1279,6 +1343,16 @@ impl EventHandle {
     /// [`HostEventKind::fields`](crate::agent_autocmd::HostEventKind::fields)
     /// classifies. {session_id} is the session the event is about.
     pub fn fire(&self, session_id: Option<&dyn Display>, event: HostEvent<'_>) {
+        let trajectory = match &event {
+            HostEvent::Rewind { trajectory, .. } => Some(Some(*trajectory)),
+            HostEvent::SessionEnd { .. } => Some(None),
+            _ => None,
+        };
+        if let (Some(trajectory), Some(session)) = (trajectory, session_id)
+            && let Ok(session) = session.to_string().parse::<MakiId>()
+        {
+            publish_rewind_trajectory(session, trajectory);
+        }
         let _ = self.tx.send(Request::FireAutocmd {
             event: event.name().to_owned(),
             data: event.payload(session_id),
@@ -1302,6 +1376,7 @@ impl EventHandle {
     /// Nothing waits here, so handlers get no deadline and the UI is still
     /// there to answer them.
     pub fn end_session(&self, session: MakiId, reason: SessionEndReason) {
+        publish_rewind_trajectory(session, None);
         let _ = self.tx.send(Request::EndSession(EndSession {
             session,
             reason,
@@ -1343,6 +1418,7 @@ impl EventHandle {
         reason: SessionEndReason,
         deadline: Instant,
     ) -> Option<oneshot::Receiver<()>> {
+        publish_rewind_trajectory(session, None);
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(Request::EndSession(EndSession {
@@ -1416,8 +1492,7 @@ mod tests {
     fn jit_off_loads_builtins_and_registers_tools() {
         let reg = Arc::new(ToolRegistry::new());
         let mut host = PluginHost::start(Arc::clone(&reg), Interaction::Tty, false).unwrap();
-        host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))
-            .unwrap();
+        load_all_builtins_standalone(&mut host).unwrap();
         assert!(reg.has("glob"));
     }
 
@@ -1455,8 +1530,7 @@ mod tests {
                 let _ = &probe;
                 Ok(serde_json::Value::Null)
             }));
-        host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))
-            .unwrap();
+        load_all_builtins_standalone(&mut host).unwrap();
 
         drop(host);
 
@@ -3161,11 +3235,14 @@ mod bundled_manifests {
 
     use include_dir::{Dir, DirEntry, File};
     use maki_agent::tools::{ToolReach, ToolRegistry};
-    use maki_config::{DEFAULT_BUILTINS, PluginsConfig};
+    use maki_config::DEFAULT_BUILTINS;
     use strum::VariantArray;
     use test_case::test_case;
 
-    use super::{Arc, BUNDLED_PLUGINS, HashMap, PluginHost, bundled_permissions, lib_dir};
+    use super::{
+        Arc, BUNDLED_PLUGINS, PluginHost, bundled_permissions, lib_dir,
+        load_all_builtins_standalone,
+    };
     use crate::agent_autocmd::HostEventKind;
     use crate::api::util::command::BuiltinAction;
     use crate::docs::{DocKind, api_docs};
@@ -3216,8 +3293,7 @@ mod bundled_manifests {
     fn bundled_reaches() -> Vec<(String, String, Option<ToolReach>)> {
         let registry = Arc::new(ToolRegistry::new());
         let mut host = PluginHost::new(Arc::clone(&registry)).expect("host starts");
-        host.load_builtins(&PluginsConfig::from_plugins(HashMap::new()))
-            .expect("every bundled plugin loads");
+        load_all_builtins_standalone(&mut host).expect("every bundled plugin loads");
         registry
             .iter()
             .iter()
@@ -3324,18 +3400,24 @@ mod bundled_manifests {
         })
     }
 
+    /// The built-ins `maki.ui.action` names in {source}, with the name lua
+    /// spelled, so a drift report can point at the call.
+    fn builtin_actions(source: &str) -> impl Iterator<Item = (&str, BuiltinAction)> {
+        source
+            .match_indices(UI_ACTION_CALL)
+            .filter_map(|(start, _)| {
+                let rest = &source[start + UI_ACTION_CALL.len()..];
+                let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+                let name = &rest[1..];
+                let end = name.find(quote)?;
+                let builtin = name[..end].parse::<BuiltinAction>().ok()?;
+                Some((&name[..end], builtin))
+            })
+    }
+
     /// A `maki.ui.action` call naming a built-in that changes the input.
     fn runs_an_input_action(source: &str) -> bool {
-        source.match_indices(UI_ACTION_CALL).any(|(at, _)| {
-            let rest = &source[at + UI_ACTION_CALL.len()..];
-            let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-                return false;
-            };
-            let name = &rest[1..];
-            name.find(quote)
-                .and_then(|end| name[..end].parse::<BuiltinAction>().ok())
-                .is_some_and(BuiltinAction::changes_input)
-        })
+        builtin_actions(source).any(|(_, builtin)| builtin.changes_input())
     }
 
     #[test_case(r#"maki.ui.action("undo")"#, true ; "undo")]
@@ -3464,16 +3546,18 @@ mod bundled_manifests {
                         }
                     }
                 }
-                // A built-in action is guarded by its name, and an edit by
-                // whether it changes the text, which the API metadata cannot
-                // see.
-                let edits_by_action = runs_an_input_action(source);
-                if edits_by_action {
-                    needed
-                        .entry(Permission::Input)
-                        .or_insert_with(|| "a built-in action that edits".to_owned());
+                // A built-in action is guarded by its name, so a call spends
+                // what its `needs` lists, which the API metadata cannot see.
+                for (name, builtin) in builtin_actions(source) {
+                    for &permission in builtin.needs() {
+                        needed
+                            .entry(permission)
+                            .or_insert_with(|| format!("{UI_ACTION_CALL}\"{name}\")"));
+                    }
                 }
-                if edits_by_action || calls(source, INPUT_EDIT_CALL) {
+                // `maki.ui.input_edit` sends the text as the user's prompt,
+                // which the API metadata cannot see either.
+                if calls(source, INPUT_EDIT_CALL) {
                     for &permission in SENDS_PROMPT {
                         needed
                             .entry(permission)
@@ -3491,6 +3575,14 @@ mod bundled_manifests {
                                 .entry(permission)
                                 .or_insert_with(|| AGENT_SESSION.to_owned());
                         }
+                    }
+                    // The ctx-less overload (`maki.agent.session({ ... })`)
+                    // spawns a standalone session outside a tool call and
+                    // enforces `Permission::Agent`.
+                    if source.contains("maki.agent.session({") {
+                        needed
+                            .entry(Permission::Agent)
+                            .or_insert_with(|| AGENT_SESSION.to_owned());
                     }
                 }
             }
