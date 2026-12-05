@@ -1310,6 +1310,9 @@ fn start_event_pump(
             if let AgentEvent::TurnComplete(tc) = &event {
                 cost.turn(tc.cost);
             }
+            if let AgentEvent::CacheKeepalive(ka) = &event {
+                cost.turn(ka.cost);
+            }
 
             let update = match event {
                 AgentEvent::PermissionRequest {
@@ -2087,6 +2090,7 @@ mod tests {
             answer_tx,
             control: Arc::default(),
             parent_call: None,
+            context_window: None,
         }
     }
 

@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
 use tracing::{debug, warn};
+
+use super::file_access_symbols::{SnapshotState, SymbolOwner, read_source, store_source};
+pub use super::file_access_symbols::{SymbolLease, SymbolLock, SymbolLockTable};
 
 const STALE_READ_MSG: &str = "file changed since last read";
 
@@ -20,7 +24,7 @@ const DIGEST_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 type ContentDigest = [u8; 32];
 
-/// A path that has been through [`maki_storage::paths::canonical_key`]. Both
+/// A path that has been through [`maki_storage::paths::canonical_key`]. All
 /// maps here are keyed by one, so no caller can key them with a raw path. Two
 /// spellings of one file would get two entries, and for the lock map that
 /// means no mutual exclusion at all.
@@ -41,25 +45,41 @@ type FileLock = Arc<AsyncMutex<()>>;
 pub type FileGuard = OwnedMutexGuard<()>;
 type FileLocks = Mutex<HashMap<FileKey, Weak<AsyncMutex<()>>>>;
 
+#[derive(Default)]
+pub(super) struct ReadState {
+    pub(super) seen: HashMap<FileKey, Seen>,
+    pub(super) sources: HashMap<FileKey, Arc<str>>,
+    pub(super) source_bytes: usize,
+}
+
 /// What one agent read and when, plus the per-file write locks that make one
 /// tool's read-modify-write safe against another's. The locks can be shared
 /// with agents working next to this one, see [`FileAccess::sharing_locks`].
+/// Subagent sessions use [`FileAccess::task_scope`] to retain symbol claims
+/// until the session ends while keeping their read baselines separate.
 #[derive(Default)]
 pub struct FileAccess {
-    seen: Mutex<HashMap<FileKey, Seen>>,
-    locks: Arc<FileLocks>,
+    pub(super) reads: Mutex<ReadState>,
+    pub(super) locks: Arc<FileLocks>,
+    pub(super) snapshots: Arc<Mutex<SnapshotState>>,
+    pub(super) mutation_gate: Arc<RwLock<()>>,
+    pub(super) generation: Arc<AtomicU64>,
+    pub(super) observed_generation: u64,
+    pub(super) symbols: Arc<SymbolLockTable>,
+    pub(super) owner: Option<Arc<SymbolOwner>>,
+    pub(super) rewind_trajectory: Arc<Mutex<Option<Arc<str>>>>,
 }
 
 /// A file as the agent last saw it. The mtime is the cheap answer. The digest
 /// settles the case where only the mtime moved: formatters, git hooks and
 /// stash round trips rewrite files without changing them.
 #[derive(Clone, PartialEq, Eq)]
-struct Seen {
-    mtime: SystemTime,
+pub(super) struct Seen {
+    pub(super) mtime: SystemTime,
     digest: Option<ContentDigest>,
 }
 
-fn get_mtime(path: &Path) -> Option<SystemTime> {
+pub(super) fn get_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
@@ -100,8 +120,15 @@ impl FileAccess {
     /// edits of one file still take turns.
     pub fn sharing_locks(&self) -> Arc<Self> {
         Arc::new(Self {
-            seen: Mutex::default(),
+            reads: Mutex::default(),
             locks: Arc::clone(&self.locks),
+            snapshots: Arc::clone(&self.snapshots),
+            mutation_gate: Arc::clone(&self.mutation_gate),
+            generation: Arc::clone(&self.generation),
+            observed_generation: self.generation.load(Ordering::Acquire),
+            symbols: Arc::clone(&self.symbols),
+            rewind_trajectory: Arc::clone(&self.rewind_trajectory),
+            owner: None,
         })
     }
 
@@ -119,12 +146,16 @@ impl FileAccess {
     /// One path only. A tool mutating several would need a globally sorted
     /// acquire order to avoid lock-order inversion, and none exists yet.
     pub async fn acquire(&self, key: &FileKey) -> FileGuard {
+        self.acquire_checked(key).await.0
+    }
+
+    pub async fn acquire_checked(&self, key: &FileKey) -> (FileGuard, bool) {
         let lock = self.lock_for(key);
         match Arc::clone(&lock).try_lock_owned() {
-            Ok(guard) => guard,
+            Ok(guard) => (guard, false),
             Err(_) => {
                 debug!(path = %key.as_path().display(), "waiting for the file lock");
-                lock.lock_owned().await
+                (lock.lock_owned().await, true)
             }
         }
     }
@@ -145,27 +176,39 @@ impl FileAccess {
     }
 
     pub fn record_read(&self, key: &FileKey) {
-        match Seen::now(key.as_path()) {
-            Some(seen) => {
-                self.seen.lock().unwrap().insert(key.clone(), seen);
-            }
-            None => warn!(
+        let Some(seen) = Seen::now(key.as_path()) else {
+            warn!(
                 path = %key.as_path().display(),
                 "record_read: could not get mtime, file will not be tracked"
-            ),
-        }
+            );
+            return;
+        };
+        let source = self
+            .owner
+            .as_ref()
+            .and_then(|_| read_source(key.as_path(), seen.mtime));
+        let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        reads.seen.insert(key.clone(), seen);
+        store_source(&mut reads, key, source);
     }
 
     pub fn check_before_edit(&self, key: &FileKey) -> Result<(), String> {
-        let Some(recorded) = self.seen.lock().unwrap().get(key).cloned() else {
+        let Some(recorded) = self
+            .reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .seen
+            .get(key)
+            .cloned()
+        else {
             return Ok(());
         };
         let Some(current) = get_mtime(key.as_path()) else {
             // A sibling may have read a recreated file since the copy above,
             // and its record must survive.
-            let mut seen = self.seen.lock().unwrap();
-            if seen.get(key) == Some(&recorded) {
-                seen.remove(key);
+            let mut reads = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+            if reads.seen.get(key) == Some(&recorded) {
+                reads.seen.remove(key);
             }
             return Ok(());
         };
@@ -180,7 +223,7 @@ impl FileAccess {
 }
 
 /// Spelling-independence belongs to [`FileKey`], which is the only way to key
-/// either map, so it is tested once over `canonical_key` in `maki-storage`
+/// every map, so it is tested once over `canonical_key` in `maki-storage`
 /// rather than again for every map.
 #[cfg(test)]
 mod tests {

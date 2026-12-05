@@ -26,6 +26,7 @@ use super::frame::{
 use super::history::{Cutter, History, sanitize_cancelled_history};
 use super::hook::{AgentHooks, AgentSlot};
 use super::instructions::{CallInstructions, LoadedInstructions};
+use super::notes::NotesState;
 use super::streaming::{StreamError, StreamRequest, min_output, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use crate::cancel::{CancelMap, CancelToken};
@@ -39,8 +40,8 @@ use crate::tools::{
 };
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, DoneReason, EventSender,
-    ExtractedCommand, InputSource, InterruptSource, RunLedger, SessionMailbox, SteerKind,
-    TurnCompleteEvent,
+    ExtractedCommand, InputSource, InterruptSource, NotesCell, RunLedger, SessionMailbox,
+    SteerKind, TurnCompleteEvent,
 };
 use maki_config::{ModelPolicy, ToolOutputLines};
 use maki_storage::id::SessionRef;
@@ -67,6 +68,7 @@ const MAX_STOP_CONTINUATIONS: u32 = 3;
 const FIELD_TEXT: &str = "text";
 const STOP_FINISHED: &str = "finished";
 const STOP_MAX_TOKENS: &str = "max_tokens";
+const STOP_BLOCKED: &str = "Completion blocked by agent.stop: ";
 const EMPTIED_MESSAGE: &str = "A plugin emptied the message, so there was nothing to send.";
 const NO_FRAME: &str = "no prompt frame to send the request under";
 /// The reason the API gives when it drops the old model's thinking after a
@@ -125,6 +127,11 @@ pub struct AgentParams {
     pub tool_output_lines: ToolOutputLines,
     pub permissions: Arc<PermissionManager>,
     pub session_id: Option<SessionRef>,
+    /// Cache-affinity key sent to the provider on LLM requests (`None` falls
+    /// back to `session_id`). Subagents set their own stable key here so a
+    /// task child's distinct system prompt and tool set never evict the
+    /// parent's sticky prefix cache while tools still see `session_id`.
+    pub request_session_id: Option<SessionRef>,
     /// The chat session a plugin runs this agent for in the background, `None`
     /// for anything the user watches. Its file writes are denied while the
     /// chat plans, see [`crate::AgentSeed::background_write_block`]. Subagents
@@ -140,6 +147,9 @@ pub struct AgentParams {
     pub ledger: Arc<RunLedger>,
     pub audience: ToolAudience,
     pub model_policy: Arc<ModelPolicy>,
+    /// Shared with the frontend that owns the session, so a plugin's write
+    /// reaches a run already in flight. Subagents get their own cell.
+    pub notes: NotesCell,
 }
 
 pub struct AgentRunParams<'h> {
@@ -190,6 +200,7 @@ pub struct Agent<'h> {
     permissions: Arc<PermissionManager>,
     opts: RequestOptions,
     session_id: Option<SessionRef>,
+    request_session_id: Option<SessionRef>,
     background_for: BackgroundFor,
     /// The task whose tool call opened this run: `Some` only for a task
     /// child, whose hooks see it as `ctx.task_id`.
@@ -209,6 +220,7 @@ pub struct Agent<'h> {
     /// The last tool round moved a call to the background. Its receipt tells
     /// the model to end the turn, so an empty reply after it is no stall.
     moved_last_round: bool,
+    notes: NotesState,
 }
 
 impl<'h> Agent<'h> {
@@ -243,6 +255,9 @@ impl<'h> Agent<'h> {
             reauth_attempts: 0,
             overflow_recoveries: 0,
             opts: RequestOptions::default(),
+            request_session_id: params
+                .request_session_id
+                .or_else(|| params.session_id.clone()),
             session_id: params.session_id,
             background_for: params.background_for,
             task_id: params.task_id,
@@ -258,6 +273,7 @@ impl<'h> Agent<'h> {
             model_sync: None,
             stop_continuations: 0,
             moved_last_round: false,
+            notes: NotesState::new(params.notes),
         }
     }
 
@@ -296,6 +312,11 @@ impl<'h> Agent<'h> {
         self
     }
 
+    pub fn with_registry(mut self, registry: Arc<ToolRegistry>) -> Self {
+        self.registry = registry;
+        self
+    }
+
     pub fn with_local_tools(mut self, local_tools: LocalTools) -> Self {
         self.local_tools = local_tools;
         self
@@ -327,6 +348,13 @@ impl<'h> Agent<'h> {
             source,
         } = input;
         self.begin(RequestOptions { thinking, fast });
+        if self.task_id.is_none()
+            && matches!(self.background_for, BackgroundFor::None)
+            && let Some(session) = &self.session_id
+        {
+            self.file_access
+                .begin_snapshot_turn(session.as_str(), self.rollback_len);
+        }
         self.mode = mode;
         self.workflow = workflow;
         // Each message of a burst is judged on its own, and one kept message is
@@ -545,12 +573,15 @@ impl<'h> Agent<'h> {
             // one.
             self.sync_model().await;
             if self.turns_exhausted() {
+                self.keep_going(DoneReason::MaxTurns).await?;
                 return Ok(DoneReason::MaxTurns);
             }
             if self.ledger.exhausted() {
                 return Ok(DoneReason::MaxBudget);
             }
             self.follow_served_window().await?;
+            self.notes
+                .maybe_reminder(&self.config, &self.model, self.gauge.size(), self.history);
             self.try_auto_compact().await?;
             match self.turn().await? {
                 TurnOutcome::Continue => {}
@@ -692,6 +723,7 @@ impl<'h> Agent<'h> {
             .is_some_and(|m| matches!(m.role, Role::Assistant));
         if !continues_answer {
             self.tell_changes();
+            self.notes.tell_change(&self.config, self.history);
         }
         Ok(())
     }
@@ -713,7 +745,7 @@ impl<'h> Agent<'h> {
                 tools,
                 opts: self.opts,
                 output_budget: self.config.max_turn_output,
-                session_id: self.session_id.as_ref(),
+                session_id: self.request_session_id.as_ref(),
                 retry: self.timeouts.retry,
             },
             Some(self.gauge),
@@ -918,26 +950,26 @@ impl<'h> Agent<'h> {
     }
 
     /// True when a layer kept the run going, with its message now last in
-    /// history. A run out of turns is not asked, because its continuation
-    /// would just sit there unanswered.
+    /// history. Even exhausted runs consult Stop: a required continuation or
+    /// denial must not turn unresolved warnings into a successful completion.
     async fn keep_going(&mut self, reason: DoneReason) -> Result<bool, AgentError> {
-        if self.stop_continuations >= MAX_STOP_CONTINUATIONS || self.turns_exhausted() {
-            return Ok(false);
+        if self.cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
         }
         let reason = match reason {
             DoneReason::MaxTokens => STOP_MAX_TOKENS,
             _ => STOP_FINISHED,
         };
-        let last_message = self
-            .history
-            .as_slice()
-            .last()
-            .filter(|m| matches!(m.role, Role::Assistant))
-            .and_then(Message::first_text_content)
-            .unwrap_or_default();
         let verdict = self
             .hooks()
             .fire(AgentSlot::Stop, || {
+                let last_message = self
+                    .history
+                    .as_slice()
+                    .last()
+                    .filter(|m| matches!(m.role, Role::Assistant))
+                    .and_then(Message::first_text_content)
+                    .unwrap_or_default();
                 json!({
                     "reason": reason,
                     "last_message": last_message,
@@ -948,12 +980,26 @@ impl<'h> Agent<'h> {
         if self.cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
-        let Verdict::Replaced(value) = verdict else {
-            return Ok(false);
+        let value = match verdict {
+            Verdict::Denied(reason) => return Err(self.stop_error(reason)),
+            Verdict::Replaced(value) => value,
+            Verdict::Unchanged | Verdict::Ask { .. } => return Ok(false),
         };
+        let required = value.get("required").and_then(Value::as_bool) == Some(true);
         let Some(message) = compaction::continue_text(&value) else {
-            return Ok(false);
+            return if required {
+                Err(self.stop_error("required continuation has no message".into()))
+            } else {
+                Ok(false)
+            };
         };
+        if self.stop_continuations >= MAX_STOP_CONTINUATIONS || self.turns_exhausted() {
+            return if required {
+                Err(self.stop_error(message.to_owned()))
+            } else {
+                Ok(false)
+            };
+        }
         self.stop_continuations += 1;
         info!(
             continuations = self.stop_continuations,
@@ -962,6 +1008,15 @@ impl<'h> Agent<'h> {
         self.steer(SteerKind::Continued, message.to_owned())?;
         self.history.push(Message::synthetic(message.to_owned()));
         Ok(true)
+    }
+
+    fn stop_error(&self, reason: String) -> AgentError {
+        let warning = format!("{STOP_BLOCKED}{reason}");
+        warn!(warning, "agent.stop blocked completion");
+        AgentError::Tool {
+            tool: AgentSlot::Stop.name().into(),
+            message: warning,
+        }
     }
 
     /// The gauge is a chars/4 floor, so a prompt can overflow with the
@@ -1132,6 +1187,7 @@ impl<'h> Agent<'h> {
             self.history,
             &self.event_tx,
             &ctx,
+            self.request_session_id.as_ref(),
         )
         .await
     }
@@ -1195,7 +1251,13 @@ impl<'h> Agent<'h> {
         {
             return Ok(());
         }
-        info!(context_size, "auto-compacting");
+        info!(
+            context_size,
+            context_window = self.model.context_window,
+            usable = compaction::usable(&self.model, &self.config),
+            model = %self.model.id,
+            "auto-compacting"
+        );
         self.compact_now(CompactReason::Auto).await
     }
 
@@ -1305,6 +1367,7 @@ impl<'h> Agent<'h> {
         self.rollback_len = carry_from;
         self.carry_from = carry_from;
         self.defer_pins = false;
+        self.notes.cycle_done();
         // The old prefix has nothing worth keeping now, so the new prompt picks
         // up every fact told since.
         self.prompt_facts.clone_from(&next.facts);
@@ -1322,6 +1385,7 @@ impl<'h> Agent<'h> {
         } else if let Some(text) = steer.continue_text {
             self.history.push(Message::synthetic(text));
         }
+        self.notes.inject(&self.config, self.history);
         // The measurement the gauge holds describes the transcript that was
         // just summarized away, so what is left is all it may count.
         if let Some((system, tools)) = self.history.request_prefix() {
@@ -1365,6 +1429,13 @@ impl<'h> Agent<'h> {
                         interrupt_message(text, input.images, input.source)
                     });
                     if message.is_some() {
+                        if self.task_id.is_none()
+                            && self.background_for.chat().is_none()
+                            && let Some(session) = &self.session_id
+                        {
+                            self.file_access
+                                .begin_snapshot_turn(session.as_str(), self.history.len());
+                        }
                         self.mode = input.mode;
                         // The user spoke, so `agent.stop` gets its full
                         // allowance back.
@@ -1424,7 +1495,7 @@ pub(crate) mod testing {
     use crate::permissions::PermissionManager;
     use crate::prompt::ResolvedPrompts;
     use crate::tools::{BackgroundFor, FileAccess, RequestTools, ToolAudience};
-    use crate::{AgentConfig, RunLedger, ToolOutputLines};
+    use crate::{AgentConfig, NotesCell, RunLedger, ToolOutputLines};
 
     const TEST_DIR: &str = "/tmp";
     const SYSTEM: &str = "system";
@@ -1447,6 +1518,7 @@ pub(crate) mod testing {
                 Arc::default(),
             )),
             session_id: None,
+            request_session_id: None,
             background_for: BackgroundFor::None,
             task_id: None,
             mailbox: None,
@@ -1457,6 +1529,7 @@ pub(crate) mod testing {
             ledger: Arc::new(RunLedger::default()),
             audience: ToolAudience::MAIN,
             model_policy: Arc::new(ModelPolicy::default()),
+            notes: NotesCell::default(),
         }
     }
 
@@ -1562,6 +1635,7 @@ mod tests {
         tools: Value,
         messages: Vec<Value>,
         opts: RequestOptions,
+        session_id: Option<String>,
     }
 
     impl CapturedRequest {
@@ -1619,7 +1693,7 @@ mod tests {
             tools: &'a Value,
             _: &'a UnboundedSender<ProviderEvent>,
             opts: RequestOptions,
-            _: Option<&'a SessionRef>,
+            session_id: Option<&'a SessionRef>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
                 self.requests.lock().unwrap().push(CapturedRequest {
@@ -1631,6 +1705,7 @@ mod tests {
                         .map(|m| serde_json::to_value(m).unwrap())
                         .collect(),
                     opts,
+                    session_id: session_id.map(|s| s.as_str().to_owned()),
                 });
                 let mut responses = self.responses.lock().unwrap();
                 assert!(!responses.is_empty(), "MockProvider: no more responses");
@@ -1688,7 +1763,11 @@ mod tests {
     }
 
     fn default_model() -> Model {
-        Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()
+        let mut model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
+        // The compaction tests here script summarizer responses; keep them on
+        // the LLM path by marking this model text-only.
+        model.supports_vision_override = Some(false);
+        model
     }
 
     fn tool_search_model() -> Model {
@@ -1719,6 +1798,7 @@ mod tests {
             thinking: "stalled".into(),
             signature: None,
             reasoning_id: None,
+            reasoning_opaque: None,
         }])
     }
 
@@ -1730,6 +1810,7 @@ mod tests {
                 thinking: THOUGHT.into(),
                 signature: Some(THOUGHT_SIGNATURE.into()),
                 reasoning_id: None,
+                reasoning_opaque: None,
             },
         );
         response
@@ -3953,7 +4034,6 @@ mod tests {
             assert!(compaction_events(&events).is_empty());
         }
     }
-
     const OVERFLOW_CHUNK: &str = "restored transcript chunk ";
     const OVERFLOW_CHUNKS: u32 = 400;
     const TINY_CONTEXT_WINDOW: u32 = 1_000;
@@ -4184,6 +4264,7 @@ mod tests {
                     thinking: "hmm".into(),
                     signature: Some("sig".into()),
                     reasoning_id: None,
+                    reasoning_opaque: None,
                 },
                 ContentBlock::Text {
                     text: "done".into(),
@@ -4280,6 +4361,13 @@ mod tests {
             .any(|b| matches!(b, ContentBlock::Image { source } if *source.data == *data))
     }
 
+    fn vision_model() -> Model {
+        Model {
+            supports_vision_override: Some(true),
+            ..default_model()
+        }
+    }
+
     fn image_input(data: &str) -> AgentInput {
         AgentInput {
             images: vec![ImageSource::new(ImageMediaType::Png, data.into())],
@@ -4299,15 +4387,17 @@ mod tests {
         recovers: bool,
         notices: bool,
     ) {
+        let model = vision_model();
         let mut history = History::new(Vec::new());
-        fit_frame(&mut history, fixed_context(), None, &default_model());
+        fit_frame(&mut history, fixed_context(), None, &model);
         let provider = ImageRefusingProvider {
             status,
             always,
             mid_stream,
             ..ImageRefusingProvider::refusing(BAD_PNG)
         };
-        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        let (mut agent, mut event_rx) =
+            make_agent_with(Arc::new(provider), model.clone(), &mut history);
 
         let recovered = agent.run(image_input(BAD_PNG)).await.is_ok();
         drop(agent);
@@ -4324,7 +4414,7 @@ mod tests {
             )),
             notices
         );
-        let next = adapt_images_for_model(&default_model(), history.as_slice()).await;
+        let next = adapt_images_for_model(&model, history.as_slice()).await;
         assert_eq!(
             carries_image(&next, BAD_PNG),
             !recovers,
@@ -4344,7 +4434,7 @@ mod tests {
         };
         let switched = Model {
             id: SWITCHED_MODEL.into(),
-            ..default_model()
+            ..vision_model()
         };
         let mut history = History::new(Vec::new());
         fit_frame(&mut history, fixed_context(), None, &switched);
@@ -4750,6 +4840,41 @@ mod tests {
         assert_eq!(agent.tool_context(Arc::default()).context_size, USED);
     }
 
+    #[tokio::test]
+    async fn request_session_id_overrides_provider_key_without_changing_tool_session() {
+        let mut history = History::new(Vec::new());
+        let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+        let requests = Arc::clone(&provider.requests);
+        let chat_session = SessionRef::generate();
+        let subagent_session = SessionRef::generate();
+        let mut params = agent_params(Arc::new(provider), default_model());
+        params.session_id = Some(chat_session.clone());
+        params.request_session_id = Some(subagent_session.clone());
+
+        let (raw_tx, _rx) = unbounded_channel();
+        let mut gauge = ContextGauge::default();
+        let mut agent = Agent::new(
+            params,
+            AgentRunParams {
+                history: &mut history,
+                gauge: &mut gauge,
+                event_tx: EventSender::new(raw_tx, 0),
+                context: sync_builder(|_, _| fixed_context()),
+            },
+        );
+        assert_eq!(
+            agent.tool_context(Arc::default()).session_id,
+            Some(chat_session)
+        );
+
+        agent.run(default_input()).await.unwrap();
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            captured[0].session_id.as_deref(),
+            Some(subagent_session.as_str())
+        );
+    }
+
     fn answer_only(
         slot: AgentSlot,
         value: Value,
@@ -4998,6 +5123,123 @@ mod tests {
         assert_continued(&drain_events(&mut event_rx), &history, allowed);
     }
 
+    #[test_case(Some(0), 0, StopReason::EndTurn ; "max_turn_fast_exit")]
+    #[test_case(Some(1), 1, StopReason::EndTurn ; "last_allowed_turn")]
+    #[test_case(Some(1), 1, StopReason::MaxTokens ; "truncated_last_turn")]
+    #[test_case(None, MAX_STOP_CONTINUATIONS + 1, StopReason::EndTurn ; "continuation_cap")]
+    #[tokio::test]
+    async fn required_stop_continuations_cannot_be_bypassed(
+        max_turns: Option<u32>,
+        turns: u32,
+        stop_reason: StopReason,
+    ) {
+        let mut history = History::new(Vec::new());
+        let (mut agent, mut event_rx) = make_agent(
+            MockProvider::new((0..turns).map(|_| text_response(stop_reason)).collect()),
+            &mut history,
+        );
+        agent.config.max_turns = max_turns;
+        let seen = script(
+            &agent.registry,
+            answer_only(
+                AgentSlot::Stop,
+                json!({ FIELD_CONTINUE: KEEP_GOING, "required": true }),
+            ),
+        );
+
+        let error = agent.run(default_input()).await.unwrap_err();
+        assert!(
+            matches!(error, AgentError::Tool { message: ref warning, .. }
+            if warning == &format!("{STOP_BLOCKED}{KEEP_GOING}"))
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(slot, _)| *slot == AgentSlot::Stop)
+        );
+        drop(agent);
+        let events = drain_events(&mut event_rx);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.event, AgentEvent::Done { .. }))
+        );
+        assert_continued(&events, &history, turns.saturating_sub(1) as usize);
+    }
+
+    #[test_case(None, 1 ; "normal_finish")]
+    #[test_case(Some(1), 1 ; "last_allowed_turn")]
+    #[test_case(Some(0), 0 ; "max_turn_fast_exit")]
+    #[tokio::test]
+    async fn denied_stop_is_an_error_not_completion(max_turns: Option<u32>, turns: u32) {
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent(
+            MockProvider::new(
+                (0..turns)
+                    .map(|_| text_response(StopReason::EndTurn))
+                    .collect(),
+            ),
+            &mut history,
+        );
+        agent.config.max_turns = max_turns;
+        script(&agent.registry, |slot, _| {
+            if slot == AgentSlot::Stop {
+                Verdict::Denied(KEEP_GOING.into())
+            } else {
+                Verdict::Unchanged
+            }
+        });
+        assert!(
+            matches!(agent.run(default_input()).await, Err(AgentError::Tool { message: warning, .. })
+            if warning.contains(KEEP_GOING))
+        );
+    }
+
+    #[test_case(2 ; "resolved_on_last_turn")]
+    #[test_case(MAX_STOP_CONTINUATIONS + 1 ; "resolved_at_continuation_cap")]
+    #[tokio::test]
+    async fn required_stop_can_finish_when_resolved_without_rewriting_requests(resolved_at: u32) {
+        const REQUEST: &str = "Fix the child task assertion; do not remove it.";
+        let provider = MockProvider::new(
+            (0..resolved_at)
+                .map(|_| text_response(StopReason::EndTurn))
+                .collect(),
+        );
+        let requests = Arc::clone(&provider.requests);
+        let mut history = History::new(vec![Message::user("parent request".into())]);
+        let (mut agent, mut event_rx) = make_agent(provider, &mut history);
+        agent.task_id = Some("child".into());
+        agent.config.max_turns = Some(resolved_at);
+        script(&agent.registry, move |slot, value| {
+            if slot == AgentSlot::Stop
+                && value["num_turns"].as_u64().unwrap() < u64::from(resolved_at)
+            {
+                Verdict::Replaced(json!({ FIELD_CONTINUE: KEEP_GOING, "required": true }))
+            } else {
+                Verdict::Unchanged
+            }
+        });
+        let reason = agent
+            .run(AgentInput {
+                message: REQUEST.into(),
+                ..default_input()
+            })
+            .await
+            .unwrap();
+        assert_eq!(reason, DoneReason::EndTurn);
+        let requests = requests.lock().unwrap();
+        for pair in requests.windows(2) {
+            assert_append_only(&pair[0], &pair[1]);
+        }
+        drop(agent);
+        assert_continued(
+            &drain_events(&mut event_rx),
+            &history,
+            resolved_at as usize - 1,
+        );
+    }
+
     /// The user is told about every continuation and the model reads each one.
     fn assert_continued(events: &[Envelope], history: &History, expected: usize) {
         assert_eq!(steers(events).len(), expected);
@@ -5073,9 +5315,14 @@ mod tests {
 
         let seen = seen.lock().unwrap();
         let (_, stop) = seen.iter().find(|(s, _)| *s == AgentSlot::Stop).unwrap();
-        assert_eq!(stop["reason"], STOP_FINISHED);
-        assert_eq!(stop["last_message"], RESPONSE_TEXT);
-        assert_eq!(stop["num_turns"], 1);
+        assert_eq!(
+            stop,
+            &json!({
+                "reason": STOP_FINISHED,
+                "last_message": RESPONSE_TEXT,
+                "num_turns": 1,
+            })
+        );
     }
 
     #[test_case(drop_blocked, CompactReason::Auto, false ; "auto_is_skipped")]

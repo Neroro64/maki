@@ -3,6 +3,7 @@ use std::iter;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -33,8 +34,9 @@ use crate::tools::{
 use crate::types::EventSender;
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentSeed,
-    DoneReason, EventStreamGuard, McpHandle, McpSession, ModelSlot, PermissionsConfig, RunLedger,
-    RunTotals, SessionEvents, SessionMailbox, ToolDeferral, ToolOutputLines, event_stream,
+    DoneReason, EventStreamGuard, McpHandle, McpSession, ModelSlot, NotesCell, PermissionsConfig,
+    RunLedger, RunTotals, SessionEvents, SessionMailbox, ToolDeferral, ToolOutputLines,
+    event_stream,
 };
 
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -269,6 +271,39 @@ impl Inputs {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn next_headless_input(
+    inputs: &mut Inputs,
+    interval: Duration,
+    provider: &Arc<dyn Provider>,
+    model: &Model,
+    track: &SessionTrack,
+    session_id: &SessionRef,
+    base_tx: &EventSender,
+    stop: &CancelToken,
+) -> Option<Next> {
+    if interval.is_zero() || inputs.keep_alive.mailbox.outstanding() == 0 {
+        return inputs.next().await;
+    }
+    let ping = crate::agent::keepalive_loop(
+        interval,
+        crate::agent::KeepaliveSpec {
+            provider: &**provider,
+            model,
+            history: track.history(),
+            fast: track.fast(),
+            session_id: Some(session_id),
+            event_tx: base_tx,
+            ledger: Some(track.spend()),
+        },
+        stop.clone(),
+    );
+    tokio::select! {
+        biased;
+        next = inputs.next() => next,
+        () = ping => None,
+    }
+}
 /// Nobody prompted this turn: the notices it is woken with are all it says.
 fn woken_input(like: &AgentInput) -> AgentInput {
     AgentInput {
@@ -548,6 +583,11 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
 
     let session_ref_clone = session_ref.clone();
     let task_permissions = Arc::clone(&permissions);
+    let initial_notes = params
+        .resumed
+        .session
+        .as_ref()
+        .and_then(|s| s.meta.context_notes.clone());
     let spend = Arc::new(
         params
             .config
@@ -578,8 +618,19 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                 mcp.clone(),
                 params.timeouts,
                 Arc::clone(&params.model_policy),
+                initial_notes.clone(),
             )
         });
+        let notes = match &seed {
+            Some(seed) => Arc::clone(&seed.notes),
+            None => {
+                let cell = NotesCell::default();
+                if let Some(text) = initial_notes {
+                    *cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(text);
+                }
+                cell
+            }
+        };
         let file_access = seed
             .as_ref()
             .map_or_else(FileAccess::fresh, |seed| Arc::clone(&seed.file_access));
@@ -592,7 +643,19 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let mut run_id: u64 = 0;
         let mut listing = Listing::Due;
 
-        while let Some(next) = inputs.next().await {
+        let keepalive_interval = Duration::from_secs(params.config.cache_keepalive_secs);
+        while let Some(next) = next_headless_input(
+            &mut inputs,
+            keepalive_interval,
+            &provider,
+            &model,
+            &track,
+            &session_ref_clone,
+            &base_tx,
+            &params.stop,
+        )
+        .await
+        {
             let (trigger, cancel) = params.stop.child();
             let cancel_task = relay_cancel(&cancel_rx, trigger);
 
@@ -681,6 +744,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                             tool_output_lines: ToolOutputLines::default(),
                             permissions: Arc::clone(&task_permissions),
                             session_id: Some(session_ref_clone.clone()),
+                            request_session_id: None,
                             background_for: BackgroundFor::None,
                             task_id: None,
                             mailbox: Some(mailbox.clone()),
@@ -691,6 +755,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                             ledger: turn.ledger(),
                             audience: ToolAudience::MAIN,
                             model_policy: Arc::clone(&params.model_policy),
+                            notes: Arc::clone(&notes),
                         },
                         turn.run_params(event_tx, Arc::clone(&context)),
                     )
@@ -1158,6 +1223,7 @@ mod tests {
             model,
             config: AgentConfig {
                 max_turns: Some(0),
+                compaction_strategy: maki_config::CompactionStrategy::Summarize,
                 ..AgentConfig::default()
             },
             permissions_config: PermissionsConfig::default(),

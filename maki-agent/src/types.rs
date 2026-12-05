@@ -762,6 +762,7 @@ pub enum AgentEvent {
         parts: Vec<ToolPart>,
     },
     TurnComplete(Box<TurnCompleteEvent>),
+    CacheKeepalive(Box<CacheKeepaliveEvent>),
     ToolResultsSubmitted {
         message: Box<Message>,
     },
@@ -1228,6 +1229,17 @@ pub struct TurnCompleteEvent {
     pub context_window: u32,
 }
 
+#[derive(Debug, Serialize)]
+pub struct CacheKeepaliveEvent {
+    pub usage: TokenUsage,
+    pub model: String,
+    pub provider: Arc<str>,
+    #[serde(skip)]
+    pub cost: Option<f64>,
+    #[serde(skip)]
+    pub subsidised_list_cost: Option<f64>,
+}
+
 /// What one run spent, itself and everything it spawned.
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct RunTotals {
@@ -1425,6 +1437,8 @@ pub struct SubagentInfo {
     /// `/tasks` lists the session under it.
     #[serde(skip)]
     pub parent_call: Option<String>,
+    #[serde(skip)]
+    pub context_window: Option<u32>,
 }
 
 #[derive(Debug, Clone)]

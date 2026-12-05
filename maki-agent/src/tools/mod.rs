@@ -7,6 +7,7 @@
 
 mod deadline;
 mod file_access;
+mod file_access_symbols;
 pub mod grep;
 pub mod hook;
 pub mod interpreter_bridge;
@@ -15,7 +16,7 @@ pub mod schema;
 
 use crate::Envelope;
 pub use deadline::Deadline;
-pub use file_access::{FileAccess, FileKey};
+pub use file_access::{FileAccess, FileKey, SymbolLease, SymbolLock, SymbolLockTable};
 pub use hook::{Authority, HookCall, HookStage, ToolHook, Verdict};
 pub use registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, MovedCall, MovedLand, ParseError,
@@ -62,6 +63,15 @@ const COMPACT_DURATION_UNITS: [char; 3] = ['h', 'm', 's'];
 const TIMEOUT_SUFFIX: &str = " timeout";
 /// What `maki.task` calls the session's own chat.
 pub const MAIN_TASK_ID: &str = "main";
+const ADDITIONAL_BUILTIN_TOOLS: &[&str] = &[
+    "design_preview",
+    "design_preview_stop",
+    "design_viewports",
+    "design_note",
+    "session_read",
+    "task_message",
+    "task_stop",
+];
 
 /// Who made a tool call. A resumed session rebuilds its state from the `ToolUse`
 /// blocks in history, and those hold the model's own calls only, so a nested
@@ -610,7 +620,9 @@ fn registers_a_tool(name: &str) -> bool {
 }
 
 pub fn is_builtin_tool(name: &str) -> bool {
-    registers_a_tool(name) || maki_config::EDIT_SUB_TOOLS.contains(&name)
+    registers_a_tool(name)
+        || maki_config::EDIT_SUB_TOOLS.contains(&name)
+        || ADDITIONAL_BUILTIN_TOOLS.contains(&name)
 }
 
 pub fn all_builtin_tool_names() -> Vec<&'static str> {
@@ -618,6 +630,7 @@ pub fn all_builtin_tool_names() -> Vec<&'static str> {
         .iter()
         .filter(|name| registers_a_tool(name))
         .chain(maki_config::EDIT_SUB_TOOLS.iter())
+        .chain(ADDITIONAL_BUILTIN_TOOLS.iter())
         .copied()
         .collect()
 }
@@ -899,6 +912,7 @@ pub mod test_support {
             None,
             Timeouts::default(),
             Arc::default(),
+            None,
         )
     }
 

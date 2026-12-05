@@ -954,7 +954,7 @@ mod tests {
     #[test_case(Marker::WorktreeFile ; "a_worktree_git_file_marks_the_root")]
     fn discovery_walks_up_to_the_checkout_root(marker: Marker) {
         let project = tempfile::tempdir().unwrap();
-        let project = project.path().canonicalize().unwrap();
+        let project = canonicalize_clean(project.path());
         let child = project.join("src/child");
         fs::create_dir_all(&child).unwrap();
         let git = project.join(GIT_DIR);
@@ -981,7 +981,7 @@ mod tests {
     #[test_case(None, None ; "a_plain_directory_below_home_is_its_own_root")]
     fn project_discovery_stops_below_home(repo: Option<&str>, expected_root: Option<&str>) {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
+        let home = canonicalize_clean(home.path());
         let cwd = home.join(NESTED_CWD);
         fs::create_dir_all(&cwd).unwrap();
         if let Some(repo) = repo {
@@ -1005,7 +1005,7 @@ mod tests {
     fn a_start_in_the_home_directory_asks_nothing() {
         let state = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
+        let home = canonicalize_clean(home.path());
         fs::create_dir(home.join(PROJECT_DIR)).unwrap();
         fs::write(home.join(INIT_FILE), INIT_SOURCE).unwrap();
         let storage = StateDir::from_path(state.path().to_path_buf());
@@ -1065,7 +1065,7 @@ mod tests {
     #[test]
     fn a_session_grant_still_loads_no_project_in_the_home_directory() {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
+        let home = canonicalize_clean(home.path());
 
         let decision = session_grant(ProjectConfig::rooted(&home, Some(&home)));
 

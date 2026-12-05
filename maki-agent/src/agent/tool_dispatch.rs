@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use serde_json::{Value, json};
+use tokio::task::spawn_blocking;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, warn};
 
@@ -23,7 +24,9 @@ use crate::permissions::{LayerAnswer, PermissionCheck, PromptLayers};
 use crate::tools::hook::{
     Authority, ChainCut, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT, Verdict, bounded,
 };
-use crate::tools::registry::{BoxFuture, InstalledHook, RegisteredTool, Tool, ToolInvocation};
+use crate::tools::registry::{
+    BoxFuture, InstalledHook, RegisteredTool, Tool, ToolInvocation, ToolSource,
+};
 use crate::tools::{
     CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, PermissionScopes,
     ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
@@ -32,7 +35,7 @@ use crate::{
     AgentError, AgentEvent, AgentSeed, CallRecord, TextOutput, ToolDoneEvent, ToolOutput,
     ToolStartEvent,
 };
-use maki_config::ToolKey;
+use maki_config::{Permission, ToolKey};
 use maki_storage::id::SessionRef;
 
 const DOOM_LOOP_THRESHOLD: usize = 3;
@@ -947,6 +950,21 @@ async fn run_native_tool(
         return done_error(e);
     }
 
+    let snapshots = mutated.is_some()
+        || matches!(name, "bash" | "pwsh")
+        || entry
+            .tool
+            .reach()
+            .is_some_and(|reach| reach.permission() == Some(Permission::FsWrite));
+    let _mutation_guard = if snapshots {
+        match ctx.file_access.mutation_guard().await {
+            Ok(guard) => Some(guard),
+            Err(error) => return done_error(error),
+        }
+    } else {
+        None
+    };
+
     // Taken after the permission gate, so a pending approval prompt never
     // holds a file lock, and around the whole handler, so it may `await`
     // freely without a sibling call on the same file interleaving its
@@ -956,18 +974,66 @@ async fn run_native_tool(
     // both pass before either writes.
     let _guard = match &mutated {
         Some(key) => {
-            let guard = ctx.file_access.acquire(key).await;
-            if ctx.config.stale_read_check
-                && let Err(message) = ctx.file_access.check_before_edit(key)
-            {
-                return done_error(message);
+            let (guard, waited) = ctx.file_access.acquire_checked(key).await;
+            if waited && ctx.cancel.is_cancelled() {
+                return done_error(ERROR_CANCELLED.to_owned());
+            }
+            if ctx.config.stale_read_check {
+                let check = match &entry.source {
+                    ToolSource { plugin } if plugin.as_ref() == "edit" => match name {
+                        "edit" | "multiedit" => {
+                            ctx.file_access.check_before_targeted_edit(key, false)
+                        }
+                        "edit_lines" | "insert_lines" => {
+                            ctx.file_access.check_before_targeted_edit(key, true)
+                        }
+                        _ => ctx.file_access.check_before_edit(key),
+                    },
+                    _ => ctx.file_access.check_before_edit(key),
+                };
+                if let Err(message) = check {
+                    return done_error(message);
+                }
             }
             Some(guard)
         }
         None => None,
     };
 
+    if snapshots && ctx.file_access.needs_snapshot() {
+        let access = Arc::clone(&ctx.file_access);
+        match spawn_blocking(move || access.prepare_snapshot()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return done_error(format!("snapshot failed before mutation: {error}"));
+            }
+            Err(error) => {
+                return done_error(format!("snapshot failed before mutation: {error}"));
+            }
+        }
+        if ctx.cancel.is_cancelled() {
+            return done_error(ERROR_CANCELLED.to_owned());
+        }
+    }
+
     let result = invocation.execute(ctx).await;
+
+    if snapshots {
+        let access = Arc::clone(&ctx.file_access);
+        match spawn_blocking(move || access.record_snapshot_creations()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return done_error(format!(
+                    "mutation completed but snapshot metadata failed: {error}"
+                ));
+            }
+            Err(error) => {
+                return done_error(format!(
+                    "mutation completed but snapshot metadata failed: {error}"
+                ));
+            }
+        }
+    }
 
     // Nothing else could have touched the file while the guard was held, so the
     // mtime is refreshed here instead of by each write plugin remembering to.
@@ -978,7 +1044,9 @@ async fn run_native_tool(
         && result.moved.is_none()
         && let Some(key) = &mutated
     {
-        ctx.file_access.record_read(key);
+        let access = Arc::clone(&ctx.file_access);
+        let key = key.clone();
+        let _ = spawn_blocking(move || access.record_read(&key)).await;
     }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1361,6 +1429,7 @@ pub(super) async fn process_tool_calls(
     history: &mut super::history::History,
     event_tx: &crate::EventSender,
     ctx: &ToolContext,
+    request_session_id: Option<&SessionRef>,
 ) -> Result<bool, AgentError> {
     let tool_uses: Vec<(String, String, Value, Option<String>)> = response
         .message
@@ -1411,6 +1480,12 @@ pub(super) async fn process_tool_calls(
         event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
+    let skip_keepalive = super::keepalive::is_explicit_sleep_wait(&runnable);
+    let keepalive_interval = if skip_keepalive {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(ctx.config.cache_keepalive_secs)
+    };
     let mut ids = Vec::with_capacity(runnable.len());
     let mut calls = Vec::with_capacity(runnable.len());
     for (id, name, input) in runnable {
@@ -1435,8 +1510,32 @@ pub(super) async fn process_tool_calls(
     }
 
     // In the order the model issued the calls, whatever order they finished in.
-    let results: Vec<ToolDoneEvent> = join_all(calls)
-        .await
+    let joined_calls = {
+        let wait_calls = join_all(calls);
+        if keepalive_interval.is_zero() {
+            wait_calls.await
+        } else {
+            let ping = super::keepalive::keepalive_loop(
+                keepalive_interval,
+                super::keepalive::KeepaliveSpec {
+                    provider: &*ctx.provider,
+                    model: &ctx.model,
+                    history,
+                    fast: ctx.opts.fast,
+                    session_id: request_session_id,
+                    event_tx,
+                    ledger: Some(&ctx.ledger),
+                },
+                ctx.cancel.clone(),
+            );
+            tokio::select! {
+                biased;
+                res = wait_calls => res,
+                () = ping => unreachable!("keepalive_loop only exits on cancel or zero interval"),
+            }
+        }
+    };
+    let results: Vec<ToolDoneEvent> = joined_calls
         .into_iter()
         .zip(ids)
         .map(|(joined, id)| {
@@ -3644,6 +3743,7 @@ mod tests {
             &mut History::new(Vec::new()),
             &event_tx,
             &ctx,
+            None,
         )
         .await
         .unwrap();
@@ -3686,6 +3786,7 @@ mod tests {
             &mut History::new(Vec::new()),
             &event_tx,
             &ctx,
+            None,
         )
         .await
         .unwrap();
@@ -3720,6 +3821,7 @@ mod tests {
                 &mut history,
                 &event_tx,
                 &ctx,
+                None,
             )
             .await
             .unwrap();
@@ -3789,6 +3891,7 @@ mod tests {
             &mut history,
             &event_tx,
             &ctx,
+            None,
         )
         .await
         .unwrap();

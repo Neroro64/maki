@@ -294,6 +294,7 @@ mod tests {
                 answer_tx: None,
                 control: Arc::clone(control),
                 parent_call: None,
+                context_window: None,
             }),
             run_id: 0,
         }

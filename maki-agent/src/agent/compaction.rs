@@ -9,12 +9,14 @@ use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
     StreamResponse,
 };
+use maki_storage::id::SessionRef;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
 use super::frame::{RunContextBuilder, fit_frame};
 use super::history::{History, remove_orphaned_tool_results, stamp_new, strip_thinking};
 use super::hook::{AgentHooks, AgentSlot};
+use super::snapcompact;
 use super::streaming::{StreamError, StreamRequest, min_output, stream_with_retry};
 use crate::mcp::McpSession;
 use crate::prompt::COMPACTION_USER;
@@ -234,12 +236,40 @@ pub(super) async fn compact_history(
     let summarized = history.len().saturating_sub(carry_len);
     let mut compaction_history: Vec<Message> = history.as_slice()[..summarized].to_vec();
     remove_orphaned_tool_results(&mut compaction_history);
+
+    if snapcompact::strategy_enabled(config, hooks.model) {
+        // Snapcompact bounds every tool result to `TOOL_RESULT_MAX_CHARS` and
+        // every thinking block to `THINKING_MAX_CHARS` during serialization,
+        // and extracts prior snapcompact frames before replacing user/tool
+        // screenshots. Still fire `agent.compact.prepare` with an unbounded
+        // default so plugins that explicitly collapse secrets or noise take
+        // effect without `RECENT_TOOL_RESULT_BUDGET` wiping older tool outputs.
+        prepare_collapse(hooks, &mut compaction_history, usize::MAX).await;
+        let merged_instructions =
+            join_lines([config.compaction_instructions.as_deref(), instructions]);
+        return snapcompact::history(
+            history,
+            compaction_history,
+            summarized,
+            snapcompact::frame_budget(usable(hooks.model, config), hooks.model.max_images()),
+            merged_instructions.as_deref(),
+            config.post_compaction_instructions.as_deref(),
+            compact_start,
+        )
+        .await;
+    }
+
     strip_images(&mut compaction_history);
     strip_thinking(&mut compaction_history);
     prepare_collapse(hooks, &mut compaction_history, RECENT_TOOL_RESULT_BUDGET).await;
     compaction_history.push(Message::user(summary_prompt(config, instructions)));
 
     let empty_tools = serde_json::json!([]);
+    // Distinct per compaction so the summariser's system prompt and empty tool
+    // list never overwrite the live conversation's sticky cache entry, while
+    // gateways that require a session header (e.g. OpenCode Go) still get one,
+    // and retries within the same compaction reuse it.
+    let summary_session = hooks.session_id.map(|_| SessionRef::generate());
     let mut retried_empty = false;
     let mut attempt = 0;
 
@@ -254,7 +284,7 @@ pub(super) async fn compact_history(
                 tools: &empty_tools,
                 opts: RequestOptions::default(),
                 output_budget: SUMMARY_OUTPUT_BUDGET,
-                session_id: hooks.session_id,
+                session_id: summary_session.as_ref(),
                 retry,
             },
             // A stripped, collapsed rewrite of the transcript, far smaller than
@@ -504,6 +534,16 @@ pub async fn compact(
         })?;
         history.push(Message::synthetic(text));
     }
+    if config.context_notes
+        && let Some(session_id) = hooks.session_id
+        && let Some(seed) = crate::AgentSeed::live(session_id.id())
+        && let Some(notes) = seed.notes().filter(|n| !n.is_empty())
+    {
+        history.push(Message::synthetic(format!(
+            "{}\n{notes}",
+            super::notes::INJECTED
+        )));
+    }
     fit_frame(history, next, mcp, hooks.model);
     if let Some((system, tools)) = history.request_prefix() {
         gauge.reset(history.as_slice(), system, tools);
@@ -743,7 +783,7 @@ pub(super) fn auto_compact_enabled() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::future::{pending, ready};
     use std::iter;
     use std::sync::{Arc, Mutex};
@@ -753,7 +793,6 @@ mod tests {
         ContentBlock, Message, Model, ProviderEvent, RequestOptions, Role, StopReason,
         StreamResponse, TokenUsage,
     };
-    use maki_storage::id::SessionRef;
     use serde_json::Value;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
@@ -822,9 +861,9 @@ mod tests {
         }
     }
 
-    const CONFIG_EXTRA: &str = "Record anything that belongs in plan.md";
-    const REQUEST_EXTRA: &str = "Keep the failing test names";
-    const POST: &str = "Re-read plan.md and agent.md";
+    pub(in crate::agent) const CONFIG_EXTRA: &str = "Record anything that belongs in plan.md";
+    pub(in crate::agent) const REQUEST_EXTRA: &str = "Keep the failing test names";
+    pub(in crate::agent) const POST: &str = "Re-read plan.md and agent.md";
     const OVERFLOW_MESSAGE: &str = "prompt is too long";
     const OVERFLOW_STATUS: u16 = 413;
     /// Differs from the session window, so a report that mixes them up shows.
@@ -846,14 +885,14 @@ mod tests {
         })
     }
 
-    struct MockProvider {
+    pub(in crate::agent) struct MockProvider {
         responses: Mutex<Vec<Result<StreamResponse, AgentError>>>,
-        requests: Mutex<Vec<Vec<Message>>>,
+        pub(in crate::agent) requests: Mutex<Vec<Vec<Message>>>,
         sessions: Mutex<Vec<Option<String>>>,
     }
 
     impl MockProvider {
-        fn new(responses: Vec<Result<StreamResponse, AgentError>>) -> Self {
+        pub(in crate::agent) fn new(responses: Vec<Result<StreamResponse, AgentError>>) -> Self {
             Self {
                 responses: Mutex::new(responses),
                 requests: Mutex::new(Vec::new()),
@@ -890,8 +929,12 @@ mod tests {
         }
     }
 
-    fn default_model() -> Model {
-        Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()
+    pub(in crate::agent) fn default_model() -> Model {
+        let mut model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
+        // The summarizer-path tests below script MockProvider responses; keep
+        // them on the LLM path by marking this model text-only.
+        model.supports_vision_override = Some(false);
+        model
     }
 
     fn small_context_model(context_window: u32) -> Model {
@@ -919,7 +962,7 @@ mod tests {
         }
     }
 
-    fn test_hooks<'a>(
+    pub(in crate::agent) fn test_hooks<'a>(
         registry: &'a ToolRegistry,
         session_id: Option<&'a SessionRef>,
         model: &'a Model,
@@ -1063,7 +1106,7 @@ mod tests {
 
     #[test_case(vec![] ; "no_content")]
     #[test_case(vec![ContentBlock::Text { text: " \n".into() }] ; "blank_text")]
-    #[test_case(vec![ContentBlock::Thinking { thinking: KEPT_TEXT.into(), signature: None, reasoning_id: None }] ; "thinking_only")]
+    #[test_case(vec![ContentBlock::Thinking { thinking: KEPT_TEXT.into(), signature: None, reasoning_id: None, reasoning_opaque: None }] ; "thinking_only")]
     #[tokio::test]
     async fn a_failed_compaction_leaves_the_context_alone(content: Vec<ContentBlock>) {
         let empty = || {
@@ -1846,6 +1889,7 @@ mod tests {
                     thinking: "hmm".into(),
                     signature: Some("sig".into()),
                     reasoning_id: None,
+                    reasoning_opaque: None,
                 },
                 ContentBlock::Text {
                     text: "hello".into(),
@@ -2032,20 +2076,40 @@ mod tests {
         assert!(requests[1].len() < requests[0].len(), "{NO_COLLAPSE_MSG}");
     }
 
-    /// OpenCode Go rejects requests without `x-opencode-session`, so the
-    /// summariser must ride the conversation's id like every other turn.
+    /// OpenCode Go rejects requests without `x-opencode-session`, while cache
+    /// routers key sticky prefix slots off `session_id`: compaction sends its
+    /// own fresh `SessionRef` when the conversation has one, keeping `None`
+    /// when it does not.
+    #[test_case(true ; "with_session")]
+    #[test_case(false ; "without_session")]
     #[tokio::test]
-    async fn compact_history_sends_the_conversations_session_id() {
-        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+    async fn compact_history_isolates_summary_session_id(has_session: bool) {
+        let provider = MockProvider::new(vec![
+            Ok(StreamResponse {
+                stop_reason: Some(StopReason::EndTurn),
+                ..Default::default()
+            }),
+            Ok(text_response(StopReason::EndTurn)),
+        ]);
         let mut history = History::new(vec![Message::user("work".into())]);
-        let session = SessionRef::generate();
-        summarize_history(&provider, &mut history, 0, Some(&session)).await;
+        let session = has_session.then(SessionRef::generate);
+        summarize_history(&provider, &mut history, 0, session.as_ref()).await;
 
         let sessions = provider.sessions.lock().unwrap();
-        assert_eq!(sessions[0].as_deref(), Some(session.as_str()));
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0], sessions[1]);
+        match &session {
+            Some(chat) => {
+                let sent = sessions[0]
+                    .as_deref()
+                    .expect("compaction sent a session id");
+                assert_ne!(sent, chat.as_str());
+            }
+            None => assert!(sessions[0].is_none()),
+        }
     }
 
-    const CARRIED: &str = "answer this next";
+    pub(in crate::agent) const CARRIED: &str = "answer this next";
     const CARRY_UNSENT_MSG: &str = "carried input is not the summariser's to read";
     const CARRY_KEPT_MSG: &str = "carried input must outlive the summary verbatim";
 
