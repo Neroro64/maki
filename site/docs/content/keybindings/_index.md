@@ -8,6 +8,9 @@ group = "Reference"
 # Keybindings
 
 On macOS, some bindings use Option or Fn keys instead (run `/help` for exact keybindings).
+On Windows Terminal, Maki enables Win32 input mode so `Ctrl+M` opens the model picker while `Enter` still submits. Multiline paste stays bracketed.
+
+`Ctrl+]` cycles through weak, medium, and strong models and wraps back to weak. `Ctrl+[` cycles in reverse. Both use the tier assignments from `/model`, preferring the current provider for unassigned tiers. Missing tiers and tiers using the current model are skipped. `Ctrl+[` requires a terminal that distinguishes it from `Esc`, such as Windows Terminal or a terminal supporting the Kitty keyboard protocol.
 
 ## General
 
@@ -19,7 +22,9 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `Ctrl+S` | File picker |
 | `Ctrl+O` | Open plan in editor |
 | `Ctrl+T` | Toggle plan panel |
-| `Ctrl+L` | Model picker |
+| `Ctrl+M` | Model picker |
+| `Ctrl+[` | Cycle model tier backward (strong, medium, weak) |
+| `Ctrl+]` | Cycle model tier forward (weak, medium, strong) |
 
 ## Editing
 
@@ -27,7 +32,7 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 |-----|--------|
 | `Enter` | Submit prompt |
 | `Shift+Enter` / `Ctrl+Enter` / `Ctrl+J` / `Alt+Enter` | Newline |
-| `Tab` | Switch between plan and build |
+| `Tab` | Switch between plan and build, complete path |
 | `/command` | Open command palette |
 | `Ctrl+W` | Delete word backward |
 | `Alt+←` / `Alt+→` | Move word left / right |
@@ -40,6 +45,7 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `Ctrl+G` | Scroll to top |
 | `Ctrl+Alt+G` | Scroll to bottom |
 | `Ctrl+Q` | Pop queue |
+| `Ctrl+R` | Reverse search input history |
 | `Esc Esc` | Rewind |
 | `Alt+O` | Edit input in external editor |
 | `Ctrl+V` | Paste clipboard image or text |
@@ -85,6 +91,8 @@ Some pickers add extra bindings on top of the defaults:
 
 | Context | Key | Action |
 |---------|-----|--------|
+| Rewind Picker | `Enter` | Rewind chat and code to the selected prompt |
+| Rewind Picker | `Tab` | Rewind chat only to the selected prompt |
 | Rewind Picker | `Ctrl+F` | Fork up to the selected prompt and switch to it |
 | Queue | `Enter` | Remove item |
 | Commands | `Tab` | Complete command |
@@ -111,6 +119,7 @@ Built-in plugins register these themselves, and your own plugins can add more wi
 | `Alt+T` | Thinking effort |
 | `Alt+,` | Less thinking |
 | `Alt+.` | More thinking |
+| `Alt+G` | Toggle design mode |
 
 ## Context Inheritance
 
