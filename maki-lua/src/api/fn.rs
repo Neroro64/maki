@@ -1,4 +1,5 @@
 use std::env;
+use std::io::Write;
 use std::path::Path;
 use std::pin::pin;
 use std::sync::Arc;
@@ -6,7 +7,8 @@ use std::time::Duration;
 
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_storage::id::MakiId;
-use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
+use mlua::{Function, Lua, LuaString, RegistryKey, Result as LuaResult, Table, Value};
+use tempfile::Builder as TempFileBuilder;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::sleep;
 
@@ -24,6 +26,9 @@ use crate::runtime::{active_task_id, job_task_id, strip_traceback, with_jobs};
 
 const DEFAULT_WAIT_MS: u64 = 30_000;
 
+const OUTPUT_LOG_PREFIX: &str = "maki-command-output-";
+const OUTPUT_LOG_SUFFIX: &str = ".log";
+
 const NO_TASK_SCOPE_ERR: &str =
     "jobstart: no active task; use scope = \"plugin\" or { session = ... }";
 const TABLE_SCOPE_ERR: &str = "jobstart: table scope must be { session = <id> }";
@@ -31,6 +36,7 @@ const SCOPE_TYPE_ERR: &str = "jobstart: scope must be \"task\", \"plugin\", or {
 const JOB_NOT_FOUND_ERR: &str = "job: not found";
 const JOB_UNWAITABLE_ERR: &str = "jobwait: unknown job id or already waited";
 const JOB_WAIT_TIMEOUT_ERR: &str = "jobwait: timed out";
+const JOB_OUTPUT_READ_ERR: &str = "jobwait: output read failed";
 const BLANK_NAME_ERR: &str = "jobstart: name must be non-blank";
 const EMPTY_ARGV_ERR: &str = "jobstart: argv table must not be empty";
 const CMD_TYPE_ERR: &str = "jobstart: cmd must be a shell string or an argv table";
@@ -271,10 +277,11 @@ fn parse_scope(lua: &Lua, plugin: &Arc<str>, scope: Value) -> LuaResult<JobOwner
 
 /// Snapshot a job this plugin can see. Live jobs report tails collected
 /// so far; session-owned jobs still answer after they exit.
+/// `read_error` describes failed output capture, including non-UTF-8 output.
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @return (table|nil, string|nil) `{ id, command, name, pid, session, status,
-///   exit_code, elapsed_secs, stdout_lines, stderr_lines }`, or nil and
+///   exit_code, elapsed_secs, read_error, stdout_lines, stderr_lines }`, or nil and
 ///   an error. `status` is `"running"` or `"exited"`.
 /// @example
 /// local info = maki.fn.jobinfo(id)
@@ -354,7 +361,7 @@ fn callback_update(lua: &Lua, opts: &Table, key: &str) -> LuaResult<CallbackUpda
 ///
 /// @param session string? Session id filter.
 /// @return (table) array of `{ id, command, name, pid, session, status,
-///   exit_code, elapsed_secs }`.
+///   exit_code, elapsed_secs, read_error }`.
 /// @example
 /// local jobs = maki.fn.joblist(maki.session.current())
 #[lua_fn(guard = Run)]
@@ -392,6 +399,7 @@ fn snapshot_table(lua: &Lua, snap: &JobSnapshot, tails: bool) -> LuaResult<Table
         },
     )?;
     row.set("exit_code", snap.exit_code)?;
+    row.set("read_error", snap.read_error.as_deref())?;
     if tails {
         let stdout = lua.create_table()?;
         for (i, line) in snap.stdout_lines.iter().enumerate() {
@@ -470,7 +478,7 @@ fn jobforget(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
 /// @param job_id integer Job id returned by `jobstart`.
 /// @param timeout_ms integer? Maximum wait in milliseconds (default 30000).
 /// @return (table?, string?) `{ stdout, stderr, exit_code, truncated }`, or
-///   nil plus an error on timeout or an unknown job.
+///   nil plus an error on timeout, unreadable/non-UTF-8 output, or an unknown job.
 /// @example
 /// local id = maki.fn.jobstart("echo hello")
 /// local result, err = maki.fn.jobwait(id, 5000)
@@ -489,6 +497,9 @@ async fn jobwait(
         return Ok(err_pair(JOB_UNWAITABLE_ERR));
     };
     if let Some(code) = snap.exit_code {
+        if let Some(error) = snap.read_error {
+            return Ok(err_pair(format!("{JOB_OUTPUT_READ_ERR}: {error}")));
+        }
         return wait_result(
             &lua,
             &snap.stdout_lines,
@@ -533,6 +544,10 @@ async fn jobwait(
         }
     };
 
+    if let Some(error) = lease.read_error() {
+        return Ok(err_pair(format!("{JOB_OUTPUT_READ_ERR}: {error}")));
+    }
+
     wait_result(
         &lua,
         &stdout_lines,
@@ -557,6 +572,32 @@ fn wait_result(
     result.set("exit_code", exit_code)?;
     result.set("truncated", truncated)?;
     Ok((Some(result), None))
+}
+
+/// Retain captured command output in a private, uniquely named OS-temp log.
+/// The file survives this call and plugin/session shutdown; OS temp cleanup
+/// determines its lifetime. Only call when output would otherwise be lost.
+/// This synchronous helper also works from non-yielding cancellation hooks.
+///
+/// @param output string Complete command output captured so far.
+/// @return (string?, string?) Readable absolute log path, or nil plus an error.
+/// @example
+/// local path, err = maki.fn.retain_output(output)
+#[lua_fn(guard = Run)]
+fn retain_output(_lua: &Lua, output: LuaString) -> LuaResult<Pair<String>> {
+    let mut file = try_pair!(
+        TempFileBuilder::new()
+            .prefix(OUTPUT_LOG_PREFIX)
+            .suffix(OUTPUT_LOG_SUFFIX)
+            .tempfile()
+    );
+    try_pair!(file.write_all(output.as_bytes().as_ref()));
+    let path = file.path().to_str().map(str::to_owned);
+    let Some(path) = path else {
+        return Ok(err_pair("command output log path is not UTF-8"));
+    };
+    try_pair!(file.keep());
+    Ok((Some(path), None))
 }
 
 /// Check whether {name} can be found on `$PATH` or is an absolute path
@@ -668,7 +709,7 @@ lua_table! {
         jobstart(perms, plugin, grants), jobstop(perms, plugin), jobforget(perms, plugin),
         jobwait(perms, plugin), jobinfo(perms, plugin), joblist(perms, plugin),
         jobattach(perms, plugin), jobfind(perms, plugin),
-        executable(perms),
+        executable(perms), retain_output(perms),
         winsaveview(tx), winrestview(tx), mode,
     ]
 }
@@ -682,9 +723,54 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     const TEST_PLUGIN: &str = "test-plugin";
+    use std::fs;
+
     /// Can't exit while a test runs, so only the code under test ends it.
     const SLEEPING_JOB: &str = "sleep 600";
     const LONG_WAIT_MS: u64 = 600_000;
+    const RETAINED_OUTPUT: &str = "first diagnostic\n\noriginal failure café\nlast diagnostic\n";
+
+    #[test]
+    fn retained_command_logs_are_unique_and_outlive_lua() {
+        let lua = Lua::new();
+        let capture = || {
+            let (path, error) =
+                retain_output(&lua, lua.create_string(RETAINED_OUTPUT).unwrap()).unwrap();
+            assert!(error.is_none(), "{error:?}");
+            path.unwrap()
+        };
+        let first = capture();
+        let second = capture();
+        assert_ne!(first, second);
+        drop(lua);
+        for path in [first, second] {
+            assert!(Path::new(&path).is_absolute());
+            assert_eq!(fs::read_to_string(&path).unwrap(), RETAINED_OUTPUT);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+            }
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn retaining_output_requires_run_permission() {
+        let lua = Lua::new();
+        let permissions = PluginPermissions::denied();
+        let functions = create_fn_table(
+            &lua,
+            Arc::from(TEST_PLUGIN),
+            &permissions,
+            permissions.clone(),
+            None,
+        )
+        .unwrap();
+        let retain: Function = functions.get("retain_output").unwrap();
+        let error = retain.call::<Pair<String>>(RETAINED_OUTPUT).unwrap_err();
+        assert!(error.to_string().contains("run"));
+    }
 
     fn lua_with_view(tx: Option<UnboundedSender<UiAction>>) -> Lua {
         let lua = Lua::new();

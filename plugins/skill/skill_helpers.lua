@@ -29,22 +29,18 @@ function M.skill_fields(fm, fallback_name)
 end
 
 function M.build_skill_list(skills)
-  local sorted = {}
-  for _, s in pairs(skills) do
-    sorted[#sorted + 1] = s
+  local sorted = M.sorted(skills)
+  local lines = {}
+  for _, s in ipairs(sorted) do
+    if s.enabled ~= false then
+      lines[#lines + 1] = "- " .. s.name .. ": " .. s.description
+    end
   end
-  table.sort(sorted, function(a, b)
-    return a.name < b.name
-  end)
 
-  if #sorted == 0 then
+  if #lines == 0 then
     return "\n\n<available_skills>\nNo skills available.\n</available_skills>"
   end
 
-  local lines = {}
-  for _, s in ipairs(sorted) do
-    lines[#lines + 1] = "- " .. s.name .. ": " .. s.description
-  end
   return "\n\n<available_skills>\n" .. table.concat(lines, "\n") .. "\n</available_skills>"
 end
 
@@ -71,6 +67,30 @@ function M.parse_output(output)
     end
   end
   return location, table.concat(lines, "\n")
+end
+
+-- The skills sorted by name, as a list. The registry and the picker both want
+-- a stable order, and a pairs() walk gives none.
+function M.sorted(skills)
+  local out = {}
+  for _, s in pairs(skills) do
+    out[#out + 1] = s
+  end
+  table.sort(out, function(a, b)
+    return a.name < b.name
+  end)
+  return out
+end
+
+-- Flip {name} in the disabled set in place and return the set, so the picker's
+-- live key handler can rebuild its rows from the same table it toggled.
+function M.toggle_disabled(disabled, name)
+  if disabled[name] then
+    disabled[name] = nil
+  else
+    disabled[name] = true
+  end
+  return disabled
 end
 
 return M

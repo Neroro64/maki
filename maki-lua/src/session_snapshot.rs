@@ -293,6 +293,7 @@ mod tests {
                 name: "sub".to_owned(),
                 prompt: None,
                 model: None,
+                context_window: None,
                 opts: None,
                 answer_tx: None,
                 control: Arc::default(),

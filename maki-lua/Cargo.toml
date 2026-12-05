@@ -9,9 +9,13 @@ rust-version.workspace = true
 
 [dependencies]
 arc-swap = { workspace = true }
+arboard = { workspace = true }
 base64 = { workspace = true }
 image = { workspace = true, features = ["jpeg", "gif", "webp", "bmp"] }
+chromiumoxide = { workspace = true }
 crossterm = { workspace = true }
+tempfile = { workspace = true }
+enigo = { workspace = true }
 maki-agent = { workspace = true }
 maki-config = { workspace = true }
 maki-highlight = { workspace = true }
@@ -39,7 +43,9 @@ tree-sitter = { workspace = true }
 unicode-width = { workspace = true }
 url = { workspace = true }
 regex = { workspace = true }
+similar = { workspace = true }
 include_dir = { workspace = true }
+logidiff = { workspace = true }
 maki-storage = { workspace = true }
 reqwest = { workspace = true, features = ["socks", "gzip", "deflate"] }
 socket2 = { workspace = true }
@@ -76,13 +82,18 @@ tree-sitter-zig = { workspace = true }
 tree-sitter-dart = { workspace = true }
 tree-sitter-yaml = { workspace = true }
 tree-sitter-containerfile = { workspace = true }
+x11rb = { workspace = true }
 tree-sitter-css = { workspace = true }
 tree-sitter-hcl = { workspace = true }
 tree-sitter-json = { workspace = true }
 tree-sitter-make = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+ashpd = { workspace = true }
 rustix = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 insta = { workspace = true }

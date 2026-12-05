@@ -6,6 +6,9 @@
 //! document `maki session export` prints. The one difference is an image
 //! block's `source`, which is a `maki.image.Image` sharing the payload.
 
+#[path = "session_index.rs"]
+mod session_index;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -32,6 +35,9 @@ use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
 use crate::runtime::Lineage;
 use crate::session_snapshot::SessionSnapshot;
+use session_index::{
+    index__doc, index__register, notes__doc, notes__register, recall__doc, recall__register,
+};
 
 /// Answers `maki.session.read` for a driver that has no UI to ask. Takes the
 /// optional session id from Lua and returns a serialized
@@ -194,7 +200,7 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
 ///
 /// Metadata only, so it needs no permission. Not to be confused with the
 /// `session_read` permission, which guards transcript content
-/// (`maki.session.export`, `maki.session.messages`).
+/// (`maki.session.export`, `messages`, `index`, `recall`).
 ///
 /// The returned table:
 /// ```text
@@ -994,7 +1000,7 @@ async fn document_json(lua: &Lua, opts: &Table) -> LuaResult<Result<JsonValue, S
 /// `maki -r` find it there, else where maki runs. ACP holds many sessions, so
 /// it gets the process's directory too, never one of its sessions picked by
 /// how many happen to be open.
-fn headless_cwd(lua: &Lua) -> Result<String, String> {
+pub(crate) fn headless_cwd(lua: &Lua) -> Result<String, String> {
     let driver = lua
         .app_data_ref::<SessionSnapshotSlot>()
         .and_then(|slot| (slot.0)(None).ok())
@@ -1297,9 +1303,9 @@ lua_table! {
     ///
     /// Without a UI, most functions return `nil, "no interactive UI attached"`.
     /// `current`, `read`, `export`, `messages`, `windows`, `subagents`,
-    /// `notify` and `new` without `prompt` or `focus` still work. ACP has no
-    /// focused session, so there `current` fails and the read functions need
-    /// `session`. Hook and event payloads carry it as `session_id`.
+    /// `index`, `recall`, `notify` and `new` without `prompt` or `focus` still
+    /// work. ACP has no focused session, so there `current` fails and the read
+    /// functions need `session`. Hook and event payloads carry it as `session_id`.
     "maki.session" => pub(crate) fn create_session_table(
         tx: Option<UnboundedSender<UiAction>>,
         perms: &PluginPermissions,
@@ -1307,10 +1313,11 @@ lua_table! {
         plugin: Arc<str>,
     ),
     DOCS [
-        list(tx), live(tx), current(tx), read(tx), export(perms, tx), messages(perms, tx),
-        windows(perms, tx), subagents(perms, tx), focus(tx), delete(perms, tx),
-        new(perms, tx, grants), prompt(perms, tx), notify(perms, grants), set_mode(perms, tx),
-        request_compact(perms), set_title(perms, tx), data_dir(plugin, tx),
+        list(tx), index(perms), recall(perms), live(tx), current(tx), read(tx),
+        export(perms, tx), messages(perms, tx), windows(perms, tx), subagents(perms, tx),
+        focus(tx), delete(perms, tx), new(perms, tx, grants), prompt(perms, tx),
+        notify(perms, grants), set_mode(perms, tx), request_compact(perms), set_title(perms, tx),
+        data_dir(plugin, tx), notes(tx),
     ]
 }
 
@@ -1891,11 +1898,11 @@ mod tests {
     }
 
     /// No UI, and stored sessions in a temp dir.
-    fn headless() -> (Lua, TempDir) {
+    pub(super) fn headless() -> (Lua, TempDir) {
         headless_granted(PluginPermissions::trusted())
     }
 
-    fn headless_granted(grants: PluginPermissions) -> (Lua, TempDir) {
+    pub(super) fn headless_granted(grants: PluginPermissions) -> (Lua, TempDir) {
         let dir = TempDir::new().unwrap();
         let lua = with_plugin_globals(lua_granted(None, grants));
         lua.set_app_data(StateDir::from_path(dir.path().to_path_buf()));
@@ -1937,6 +1944,7 @@ mod tests {
                     thinking: THOUGHT.into(),
                     signature: Some(SIGNATURE.into()),
                     reasoning_id: None,
+                    reasoning_opaque: None,
                 },
                 ContentBlock::RedactedThinking {
                     data: SIGNATURE.into(),
@@ -2227,7 +2235,7 @@ mod tests {
             .collect()
     }
 
-    async fn eval<T: mlua::FromLuaMulti>(lua: &Lua, code: &str) -> T {
+    pub(super) async fn eval<T: mlua::FromLuaMulti>(lua: &Lua, code: &str) -> T {
         lua.load(code).eval_async().await.unwrap()
     }
 

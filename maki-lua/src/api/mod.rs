@@ -32,6 +32,15 @@ pub(crate) mod uv;
 pub(crate) mod version;
 pub(crate) mod yaml;
 
+// --- fork ---
+pub(crate) mod browser;
+pub(crate) mod computer;
+pub(crate) mod lsp;
+pub(crate) mod mcp;
+pub(crate) mod pwsh;
+pub(crate) mod regex;
+pub(crate) mod review;
+
 use std::sync::Arc;
 
 use mlua::{Lua, Result as LuaResult, Table, Value};
@@ -92,6 +101,8 @@ pub(crate) fn create_maki_global(
         fs::create_fs_table(lua, permissions, Arc::clone(&plugin))?,
     )?;
     maki.set("log", log::create_log_table(lua, Arc::clone(&plugin))?)?;
+    maki.set("lsp", lsp::create_lsp_table(lua, permissions)?)?;
+    maki.set("review", review::create_review_table(lua, permissions)?)?;
     maki.set("treesitter", treesitter::create_treesitter_table(lua)?)?;
     maki.set("uv", uv::create_uv_table(lua, permissions)?)?;
     maki.set("base64", base64::create_base64_table(lua)?)?;
@@ -135,6 +146,7 @@ pub(crate) fn create_maki_global(
         "task",
         task::create_task_table(lua, ui_action_tx.clone(), permissions)?,
     )?;
+    maki.set("mcp", mcp::create_mcp_table(lua, ui_action_tx.clone())?)?;
     maki.set(
         "ui",
         ui::create_ui_table(
@@ -155,6 +167,7 @@ pub(crate) fn create_maki_global(
         )?,
     )?;
     split::split__register(&maki, lua)?;
+    regex::add_regex(&maki, lua)?;
     top::add_top_methods(&maki, lua, Arc::clone(&plugin))?;
     maki.set("NIL", Value::NULL)?;
     maki.set(
@@ -169,9 +182,15 @@ pub(crate) fn create_maki_global(
             permissions.is_allowed(Permission::FsRead),
         )?,
     )?;
+    maki.set("pwsh", pwsh::create_pwsh_table(lua, permissions)?)?;
+    maki.set("browser", browser::create_browser_table(lua, permissions)?)?;
+    maki.set(
+        "computer",
+        computer::create_computer_table(lua, permissions)?,
+    )?;
     maki.set(
         "agent",
-        agent::create_agent_table(lua, Arc::clone(&plugin), permissions.clone())?,
+        agent::create_agent_table(lua, Arc::clone(&plugin), permissions, permissions.clone())?,
     )?;
     maki.set(
         "keymap",

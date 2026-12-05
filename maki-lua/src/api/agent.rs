@@ -1,6 +1,9 @@
 //! `maki.agent` exposes subagent primitives to Lua plugins. Policy (retries,
 //! validation, concurrency) lives in the task plugin, not here.
 
+#[path = "agent_fork.rs"]
+mod agent_fork;
+
 use std::collections::{HashMap, HashSet};
 use std::future::ready;
 use std::pin::pin;
@@ -15,7 +18,7 @@ use maki_agent::tools::registry::ToolRegistry;
 use maki_agent::tools::schema::sanitize_tool_input_schema;
 use maki_agent::tools::{
     Authority, BackgroundFor, CallOrigin, Deadline, DescriptionContext, LocalTool, LocalTools,
-    RequestTools, ToolAudience, ToolContext, ToolFilter, ToolLive, ToolOutputMode,
+    RequestTools, SymbolLease, ToolAudience, ToolContext, ToolFilter, ToolLive, ToolOutputMode,
 };
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
@@ -33,7 +36,7 @@ use maki_providers::{
     AgentError, ContentBlock, ContextGauge, Message, Model, RequestOptions, Role, ThinkingConfig,
     add_cost,
 };
-use maki_storage::id::MakiId;
+use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::now_epoch;
 use maki_storage::sessions::StoredThinking;
 use mlua::{
@@ -58,6 +61,10 @@ use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::background::{BackgroundInfo, BackgroundTask, BackgroundTasks, Fire, Kind};
 use crate::plugin_permissions::{Permission, PluginPermissions, require};
 use crate::runtime::{CANCELLED_MSG, active_task_cancel, host_ui};
+use agent_fork::{
+    edit_snapshot__doc, edit_snapshot__register, lock_symbols__doc, lock_symbols__register,
+    rewind_trajectory__doc, rewind_trajectory__register,
+};
 
 const INTERRUPT_OPT: &str = "interrupt";
 const DEFAULT_SESSION_AUDIENCE: ToolAudience = ToolAudience::GENERAL_SUB;
@@ -509,6 +516,12 @@ async fn relay_session_events(
                 // the bill in the chat also sees it in `maki.agent.list()`.
                 // A moved top-level `task` shares its id with the call, so
                 // this bills the call's own entry.
+                if let Upstream::Chat { registry, id, .. } = &upstream {
+                    registry.update(id, |e| e.info.cost = cost);
+                }
+            }
+            AgentEvent::CacheKeepalive(ka) => {
+                add_cost(&mut cost, ka.cost);
                 if let Upstream::Chat { registry, id, .. } = &upstream {
                     registry.update(id, |e| e.info.cost = cost);
                 }
@@ -1274,6 +1287,7 @@ async fn session(
         }
     }
 
+    let (file_access, symbol_lease) = agent_ctx.file_access.task_scope(&ui_id, &name);
     let cancellation = Arc::new(SessionCancellation {
         parent_cancels: Arc::clone(&agent_ctx.subagent_cancels),
         ui_id,
@@ -1283,6 +1297,7 @@ async fn session(
         background: owner.is_some(),
         mailbox: SessionMailbox::register(MakiId::generate()),
         adoption,
+        symbol_lease,
     });
     if let Some(session) = &agent_ctx.session_id {
         cancellation
@@ -1320,6 +1335,7 @@ async fn session(
     info!(
         name = %name,
         model = %model.id,
+        context_window = model.context_window,
         background = background.is_some(),
         "subagent session opened"
     );
@@ -1340,6 +1356,7 @@ async fn session(
             tool_output_lines: maki_config::ToolOutputLines::default(),
             permissions: Arc::clone(&agent_ctx.permissions),
             session_id: agent_ctx.session_id.clone(),
+            request_session_id: Some(SessionRef::from(cancellation.mailbox.session_id())),
             // Once the call moves nobody watches its writes, so they honour
             // plan mode from then on, as other background work does.
             background_for: match (&agent_ctx.background_for, &agent_ctx.call) {
@@ -1349,16 +1366,13 @@ async fn session(
             task_id: Some(Arc::from(cancellation.ui_id.as_str())),
             mailbox: Some(cancellation.mailbox.clone()),
             timeouts: agent_ctx.timeouts,
-            // Shared with the parent, not fresh: a lock that a subagent does
-            // not take is no lock at all once two of them edit one file, and a
-            // subagent starting with an empty read history would overwrite
-            // whatever its parent read without ever being told it was stale.
-            file_access: Arc::clone(&agent_ctx.file_access),
+            file_access,
             prompt_slots: Arc::clone(&agent_ctx.prompt_slots),
             subagent_cancels: Arc::new(CancelMap::new()),
             ledger: RunLedger::child(&agent_ctx.ledger),
             audience,
             model_policy: Arc::clone(&agent_ctx.model_policy),
+            notes: Arc::default(),
         },
         context,
         opts,
@@ -1396,6 +1410,7 @@ async fn session(
             answer_tx: None,
             control: Arc::clone(&state.cancellation.control),
             parent_call: None,
+            context_window: Some(state.params.model.context_window),
         };
         state.upstream.open_task(info.clone());
         let _ = state.subagent_info.set(info);
@@ -1525,9 +1540,9 @@ lua_table! {
     ///   end,
     /// })
     /// ```
-    "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
+    "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, guards: &PluginPermissions, perms: PluginPermissions), DOCS [
         resolve_model, system_prompt, tools, callable_tools, call_tool,
-        session(plugin, perms), list,
+        lock_symbols(guards), edit_snapshot(guards), rewind_trajectory(guards), session(plugin, perms), list,
     ]
 }
 
@@ -1831,6 +1846,33 @@ impl TurnHost for PromptHost<'_> {
                 .send_history(&state.cancellation.ui_id, state.history.as_slice().to_vec());
         }
     }
+
+    fn keepalive<'b>(
+        &'b self,
+        fast: bool,
+    ) -> Option<(Duration, maki_agent::agent::KeepaliveSpec<'b>)> {
+        let secs = self.state.params.config.cache_keepalive_secs;
+        if secs == 0 {
+            return None;
+        }
+        let session_id = self.state.params.request_session_id.as_ref().or(self
+            .state
+            .params
+            .session_id
+            .as_ref());
+        Some((
+            Duration::from_secs(secs),
+            maki_agent::agent::KeepaliveSpec {
+                provider: &*self.state.params.provider,
+                model: &self.state.params.model,
+                history: &self.state.history,
+                fast,
+                session_id,
+                event_tx: &self.state.sub_event_tx,
+                ledger: Some(&self.state.params.ledger),
+            },
+        ))
+    }
 }
 
 struct LuaSession {
@@ -1855,6 +1897,7 @@ struct SessionCancellation {
     /// whole life, so a later prompt still hears of a call an earlier one moved.
     mailbox: SessionMailbox,
     adoption: Option<Adoption>,
+    symbol_lease: SymbolLease,
 }
 
 impl SessionCancellation {
@@ -1867,6 +1910,7 @@ impl SessionCancellation {
     /// Ends the session as closed, unless something ended it first.
     fn close(&self) {
         self.control.end(EndReason::Closed);
+        self.symbol_lease.release();
         self.parent_cancels.retire(&self.ui_id, self.slot);
         if self.background {
             self.registry.remove(&self.ui_id);
@@ -1892,8 +1936,10 @@ impl SessionCancellation {
         let registry = self.registry.clone();
         let mailbox = self.mailbox.clone();
         let task_id = self.ui_id.clone();
+        let symbol_lease = self.symbol_lease.clone();
         tokio::spawn(async move {
             token.cancelled().await;
+            symbol_lease.release();
             registry.end_mailbox(&mailbox);
             mailbox.untrack_task(&task_id);
         });
@@ -2051,6 +2097,7 @@ async fn prompt(
             answer_tx: s.answer_tx.take(),
             control: Arc::clone(control),
             parent_call: cancellation.parent_call(),
+            context_window: Some(s.params.model.context_window),
         });
     }
     // The run only reads the inbox after a turn, so a message sent while we
@@ -2277,7 +2324,7 @@ mod tests {
     use futures::future::select;
     use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
     use maki_agent::tools::test_support::{mock_tool, stub_ctx_with, stub_seed};
-    use maki_agent::tools::{ToolAudience, ToolSource};
+    use maki_agent::tools::{FileKey, ToolAudience, ToolSource};
     use maki_agent::{
         BackgroundNotice, Cutter, DoneReason, MovedTrigger, SessionMailbox, SharedBuf,
         SnapshotSpan, SpanStyle, TaskEnd, ToolOutput, ToolStartEvent, TurnCompleteEvent,
@@ -2289,7 +2336,6 @@ mod tests {
         AgentError, ContentBlock, Message, ModelInfo, ProviderEvent, Role, StopReason,
         StreamResponse, TokenUsage,
     };
-    use maki_storage::id::SessionRef;
     use maki_storage::sessions::Effort;
     use mlua::AnyUserData;
     use serde_json::json;
@@ -2411,17 +2457,77 @@ mod tests {
     async fn native_session(lua: &Lua, ctx: &ToolContext) -> AnyUserData {
         lua.set_app_data(Arc::clone(ToolRegistry::global_arc()));
         let ctx = lua.create_userdata(LuaCtx::handler(ctx)).unwrap();
+        let opts = lua.create_table().unwrap();
+        opts.set("name", PLUGIN).unwrap();
         let (session, error) = session(
             lua.clone(),
             Arc::from(PLUGIN),
             PluginPermissions::trusted(),
             LuaEither::Left(ctx.borrow().unwrap()),
-            Some(lua.create_table().unwrap()),
+            Some(opts),
         )
         .await
         .unwrap();
         assert!(error.is_none(), "{error:?}");
         session.unwrap()
+    }
+
+    #[test_case("close" ; "session_close")]
+    #[test_case("abort" ; "session_abort")]
+    #[test_case("drop" ; "session_drop")]
+    #[tokio::test]
+    async fn actual_sessions_share_symbol_claims_until_the_holder_retires(retirement: &str) {
+        let lua = Lua::new();
+        let ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        let mut sibling_ctx = ctx.clone();
+        sibling_ctx.tool_use_id = Some("task-2".into());
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("shared.rs");
+        let key = FileKey::new(&path);
+        let first_symbol = vec!["Parser::parse".to_owned()];
+        let second_symbol = vec!["Renderer::render".to_owned()];
+        let first = native_session(&lua, &ctx).await;
+        let second = native_session(&lua, &sibling_ctx).await;
+        let first_inner = Arc::clone(&first.borrow::<LuaSession>().unwrap().inner);
+        let second_inner = Arc::clone(&second.borrow::<LuaSession>().unwrap().inner);
+        let first_access = Arc::clone(&first_inner.lock().await.run.params.file_access);
+        let second_access = Arc::clone(&second_inner.lock().await.run.params.file_access);
+        first_access
+            .claim_symbols(&key, PARENT_ID, &first_symbol)
+            .unwrap();
+        second_access
+            .claim_symbols(&key, "task-2", &second_symbol)
+            .unwrap();
+        let error = second_access
+            .claim_symbols(&key, "task-2", &first_symbol)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "Conflict: Subagent {PARENT_ID} ({PLUGIN}) currently holds lock on symbol Parser::parse in {}",
+                key.as_path().display(),
+            )
+        );
+        match retirement {
+            "close" => close(lua.clone(), first.borrow().unwrap(), None)
+                .await
+                .unwrap(),
+            "abort" => first.borrow::<LuaSession>().unwrap().cancellation.close(),
+            "drop" => drop(first.take::<LuaSession>().unwrap()),
+            _ => unreachable!(),
+        }
+        second_access
+            .claim_symbols(&key, "task-2", &first_symbol)
+            .unwrap();
+        assert!(
+            first_access
+                .claim_symbols(&key, PARENT_ID, &second_symbol)
+                .is_err()
+        );
+        assert!(first_access.mutation_guard().await.is_err());
+        close(lua.clone(), second.borrow().unwrap(), None)
+            .await
+            .unwrap();
     }
 
     #[test_case(false ; "close")]
@@ -2724,6 +2830,80 @@ mod tests {
         );
     }
 
+    struct SessionIdRecorder(Sender<Option<String>>);
+
+    impl Provider for SessionIdRecorder {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            _: &'a [Message],
+            _: &'a str,
+            _: &'a JsonValue,
+            _: &'a UnboundedSender<ProviderEvent>,
+            _: RequestOptions,
+            session_id: Option<&'a SessionRef>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                self.0
+                    .send(session_id.map(|s| s.as_str().to_owned()))
+                    .unwrap();
+                Ok(StreamResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: CHILD_RESPONSE.into(),
+                        }],
+                        ..Default::default()
+                    },
+                    stop_reason: Some(StopReason::EndTurn),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_requests_use_own_stable_cache_key_instead_of_parent_session_id() {
+        let lua = Lua::new();
+        lua.set_app_data(SpawnedTasks::default());
+        lua.set_app_data(Arc::new(ToolRegistry::new()));
+        let (sent, seen) = channel();
+        let parent_session = SessionRef::generate();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        ctx.session_id = Some(parent_session.clone());
+        ctx.provider = Arc::new(SessionIdRecorder(sent));
+
+        let sess = native_session(&lua, &ctx).await;
+        for _ in 0..2 {
+            let (_, error) = prompt(
+                lua.clone(),
+                sess.borrow().unwrap(),
+                CHILD_REQUEST.into(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(error.is_none(), "{error:?}");
+        }
+        let inner_state = sess.borrow::<LuaSession>().unwrap().inner.clone();
+        assert_eq!(
+            inner_state.lock().await.run.params.session_id,
+            Some(parent_session.clone())
+        );
+        close(lua.clone(), sess.borrow().unwrap(), None)
+            .await
+            .unwrap();
+
+        let first = seen.recv().unwrap().expect("subagent sent a session id");
+        let second = seen.recv().unwrap().expect("subagent sent a session id");
+        assert_eq!(first, second);
+        assert_ne!(first, parent_session.as_str());
+    }
+
     const NUDGE: &str = "new finding, hurry up";
     const INTERRUPT_OPEN: &str = "<parent-interrupt>";
     const HANG_TOOL: &str = "hang";
@@ -2990,8 +3170,9 @@ mod tests {
     #[tokio::test]
     async fn ctx_less_session_needs_a_task_and_a_live_session() {
         let lua = Lua::new();
+        let permissions = PluginPermissions::trusted();
         let agent =
-            create_agent_table(&lua, Arc::from(PLUGIN), PluginPermissions::trusted()).unwrap();
+            create_agent_table(&lua, Arc::from(PLUGIN), &permissions, permissions.clone()).unwrap();
         lua.globals().set("agent", agent).unwrap();
         let session = MakiId::generate();
         lua.globals().set("sid", session.to_string()).unwrap();
@@ -3066,6 +3247,7 @@ mod tests {
             answer_tx: None,
             control: Arc::default(),
             parent_call: None,
+            context_window: None,
         })
         .unwrap();
         info

@@ -1,6 +1,7 @@
 local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
+local Skills = require("maki.skills")
 local th = require("maki.test_helpers")
 
 -- Splitting a line is a method, not a key, so the random walk names it apart
@@ -168,6 +169,20 @@ case("collector_fits_until_it_would_cut_and_newest_has_no_gap", function()
   newest, before = collector:newest()
   eq(table.concat(newest, ","), "e,f")
   eq(before, 4)
+end)
+
+case("tail_preserves_selected_line_boundaries", function()
+  for _, vector in ipairs({
+    { "a\nb\nc", 2, "b\nc" },
+    { "a\nb\nc", 1, "c" },
+    { "a\nb\n", 2, "b\n" },
+    { "a\n\nc", 2, "\nc" },
+    { "é\n你好\nlast", 2, "你好\nlast" },
+    { "a\nb", 5, "a\nb" },
+    { "", 1, "" },
+  }) do
+    eq(output_limits.tail(vector[1], vector[2]), vector[3])
+  end
 end)
 
 -- ToolView tests
@@ -2156,6 +2171,64 @@ case("provider_parse_models_keeps_the_first_row_per_id_sorted", function()
   eq(rows[2].id, "b")
   eq(rows[2].n, 1, "the first b wins")
   eq(#parse.models({}, function() end), 0, "a body without data")
+end)
+
+-- ── skills registry ──
+
+case("skills_rows_filters_enabled_by_substring_in_name_order", function()
+  Skills.set({
+    { name = "privacy", description = "d", enabled = true },
+    { name = "auto-fix", description = "d", enabled = true },
+    { name = "fix-lint", description = "d", enabled = true },
+    { name = "fixoff", description = "d", enabled = false },
+  })
+  local rows = Skills.rows("FIX", 10)
+  eq(#rows, 2, "both substring and prefix matches are kept, disabled dropped")
+  eq(rows[1].insert, "/skill:auto-fix", "name order")
+  eq(rows[1].highlights[1][1], 6, "highlight starts at matched substring")
+  eq(rows[1].highlights[1][2], 8, "highlight ends at matched substring")
+  eq(rows[2].insert, "/skill:fix-lint")
+  eq(rows[2].highlights[1][1], 1)
+  eq(rows[2].highlights[1][2], 3)
+  Skills.set({})
+end)
+
+case("skills_rows_empty_prefix_lists_every_enabled_skill", function()
+  Skills.set({
+    { name = "b", description = "d", enabled = true },
+    { name = "a", description = "d", enabled = true },
+    { name = "c", description = "d", enabled = false },
+  })
+  local rows = Skills.rows("", 10)
+  eq(#rows, 2, "disabled skills stay out")
+  eq(rows[1].label, "a", "name order")
+  eq(rows[2].label, "b")
+  Skills.set({})
+end)
+
+case("skills_rows_respects_the_limit", function()
+  Skills.set({
+    { name = "a", description = "d", enabled = true },
+    { name = "b", description = "d", enabled = true },
+    { name = "c", description = "d", enabled = true },
+  })
+  eq(#Skills.rows("", 2), 2, "the popup shows at most its limit")
+  Skills.set({})
+end)
+
+case("skills_publish_and_declare_share_across_slot", function()
+  local published = {
+    { name = "alpha", description = "A", enabled = true },
+    { name = "beta", description = "B", enabled = false },
+  }
+  Skills.publish(function()
+    return published
+  end)
+  Skills.declare()
+  local rows = Skills.rows("", 10)
+  eq(#rows, 1)
+  eq(rows[1].label, "alpha")
+  published = {}
 end)
 
 th.report()

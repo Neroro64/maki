@@ -12,6 +12,7 @@ local STRUCTURED_OUTPUT_DESCRIPTION = "Report your final result. Call it exactly
 local STRUCTURED_OUTPUT_ACK = "Output recorded."
 local STRUCTURED_OUTPUT_PROMPT_SUFFIX = "\n\nWhen finished, call the structured_output tool with your final result."
 local MAX_NUDGES = 2
+local TASK_MODEL_TIER = "weak"
 local MAX_SCHEMA_ERRORS = 3
 local SCHEMA_COMPILE_ERROR = "invalid output_schema"
 local SCHEMA_ROOT_ERROR = "output_schema must have type object"
@@ -59,13 +60,14 @@ local schema = {
       type = "string",
       description = "Detailed task prompt for the agent",
     },
+    ledger = {
+      type = "string",
+      minLength = 1,
+      description = "Path to this task's ledger brief, usually .maki/orchestrate/<run>/tasks/<id>.md. Read it and the run's plan.md/notes.md before work. Record a compact handoff in your task file; read-only workers return it for the manager to record.",
+    },
     subagent_type = {
       type = "string",
       description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
-    },
-    model_tier = {
-      type = "string",
-      description = 'Model tier (optional, omit to use current model, capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
     },
     thinking = {
       description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
@@ -82,14 +84,14 @@ local schema = {
 if opts.allow_model then
   schema.properties.model = {
     type = "string",
-    description = 'Exact model spec, e.g. "ollama/glm-5.2". You tell maki the model; maki will not guess. Overrides model_tier.',
+    description = 'Exact model spec, e.g. "ollama/glm-5.2". You tell maki the model; maki will not guess. Overrides the weak tier.',
   }
 end
 
 if opts.allow_background then
   schema.properties.background = {
     type = "boolean",
-    description = "Run in the background. The result arrives as a message. Default to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle.",
+    description = "Run in the background. Use ONLY when you have independent foreground work to do right now; use a blocking batch without background=true when waiting on all subagents. Never sleep or poll, end your turn when idle.",
     needs_background = true,
   }
 end
@@ -143,9 +145,10 @@ function Runner.prepare(input, ctx)
     end
   end
 
+  local explicit_spec = opts.allow_model and input.model or nil
   local model, model_err = maki.agent.resolve_model(ctx, {
-    tier = input.model_tier,
-    spec = opts.allow_model and input.model or nil,
+    tier = not explicit_spec and TASK_MODEL_TIER or nil,
+    spec = explicit_spec,
   })
   if model_err then
     return nil, model_err
@@ -190,6 +193,12 @@ function Runner.prepare(input, ctx)
       },
     }
   end
+  local message = input.prompt
+  if input.ledger then
+    message = "Task ledger: " .. input.ledger
+      .. "\nRead this task record and the run's plan.md and notes.md before working. Follow its ownership, dependencies and verification owner. Update only your task record with findings, changed invariants, blockers and retained command-result paths. If read-only, return that handoff for the manager to record.\n\n"
+      .. message
+  end
 
   return {
     options = {
@@ -202,7 +211,7 @@ function Runner.prepare(input, ctx)
       name = input.description,
       thinking = input.thinking,
     },
-    message = input.prompt .. (validator and STRUCTURED_OUTPUT_PROMPT_SUFFIX or ""),
+    message = message .. (validator and STRUCTURED_OUTPUT_PROMPT_SUFFIX or ""),
     capture = capture,
     -- The user may have made the assignment long ago and logged out of its
     -- provider since. Naming it turns a bare 401 into something they can fix.
