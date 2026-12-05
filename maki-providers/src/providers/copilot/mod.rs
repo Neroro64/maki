@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, Request};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ const DOC_API_URL: &str =
     "https://api.githubcopilot.com (or GraphQL-discovered Copilot API endpoint)";
 const FEATURES: &str = "Native Copilot Chat HTTP API with model endpoint discovery";
 const AUTH_NOTE: &str = "(or run `maki auth login copilot` to import a token from gh CLI, the Copilot client, or the system keyring)";
-
+const LONG_CONTEXT_NOTE: &str = "Models with a long-context billing tier also list a `-1m` variant, like `gpt-6.1-sol-1m` or `claude-opus-5.5-1m`, with the extended context window and long-context pricing.";
 /// No Aperture route: Copilot's auth is GraphQL-discovered, not a clean proxy
 /// target.
 pub(crate) const SPEC: ProviderSpec = ProviderSpec {
@@ -75,7 +75,7 @@ pub(crate) const SPEC: ProviderSpec = ProviderSpec {
         features: Some(FEATURES),
         auth: AuthDoc::EnvVarWith(AUTH_NOTE),
         catalog: CatalogDoc::Table,
-        trailing_notes: &[],
+        trailing_notes: &[LONG_CONTEXT_NOTE],
     },
 };
 
@@ -105,6 +105,8 @@ const RESPONSES_PATH: &str = "/responses";
 const MESSAGES_PATH: &str = "/v1/messages";
 const MODELS_PATH: &str = "/models";
 const CONVERSATION_AGENT: &str = "conversation-agent";
+const INTERACTION_ID_HEADER: &str = "x-interaction-id";
+const PROMPT_CACHE_KEY_FIELD: &str = "prompt_cache_key";
 
 /// Scales `/models` AI-credit prices (1 credit = $0.01) to USD per 1M tokens.
 const AIC_TO_USD_PER_MILLION: f64 = 10_000.0;
@@ -187,26 +189,33 @@ impl Copilot {
     }
 
     async fn model_endpoint(&self, model_id: &str) -> Result<Endpoint, AgentError> {
-        if let Some(model) = self.models.lock().unwrap().get(model_id).cloned() {
-            return Ok(model.endpoint());
+        if let Some(endpoint) = self.known_endpoint(model_id) {
+            return Ok(endpoint);
         }
 
         let models = self.fetch_models().await?;
         self.remember(models);
+        self.known_endpoint(model_id).ok_or_else(|| {
+            let known = self.models.lock().unwrap();
+            let mut available = known.keys().map(String::as_str).collect::<Vec<_>>();
+            available.sort_unstable();
+            AgentError::Config {
+                message: format!(
+                    "'{model_id}' is not enabled for this Copilot account. Available: {}",
+                    available.join(", ")
+                ),
+            }
+        })
+    }
+
+    fn known_endpoint(&self, model_id: &str) -> Option<Endpoint> {
         let known = self.models.lock().unwrap();
-        known
-            .get(model_id)
-            .map(CopilotModel::endpoint)
-            .ok_or_else(|| {
-                let mut available = known.keys().map(String::as_str).collect::<Vec<_>>();
-                available.sort_unstable();
-                AgentError::Config {
-                    message: format!(
-                        "'{model_id}' is not enabled for this Copilot account. Available: {}",
-                        available.join(", ")
-                    ),
-                }
-            })
+        if let Some(model) = known.get(model_id) {
+            return Some(model.endpoint());
+        }
+        let base_id = model_id.strip_suffix(shared::LONG_CONTEXT_SUFFIX)?;
+        let model = known.get(base_id)?;
+        model.has_long_context_variant().then(|| model.endpoint())
     }
 
     /// Merges instead of replacing. `/models` sometimes leaves out a model
@@ -256,100 +265,104 @@ impl Copilot {
         Ok(models)
     }
 
-    async fn stream_chat_completions(
-        &self,
-        model: &Model,
-        messages: &[Message],
-        system: &str,
-        tools: &Value,
-        event_tx: &UnboundedSender<ProviderEvent>,
-    ) -> Result<StreamResponse, AgentError> {
-        let auth = self.auth().await?;
-        let wire_tools = openai_compat::convert_tools(tools);
-        let mut body = json!({
-            "model": model.id,
-            "messages": openai_compat::convert_messages(messages, system),
-            "n": 1,
-            "stream": true,
-            "temperature": 0.1,
-        });
-        if wire_tools.as_array().is_some_and(|tools| !tools.is_empty()) {
-            body["tools"] = wire_tools;
-        }
-
-        let request = self.build_post(&auth, CHAT_COMPLETIONS_PATH, &body, &[])?;
-        super::ok_sse(&self.client, request, self.stream_timeout, |body| {
-            openai_compat::parse_sse(body, event_tx, false)
-        })
-        .await
-    }
-
-    async fn stream_responses(
-        &self,
-        model: &Model,
-        messages: &[Message],
-        system: &str,
-        tools: &Value,
-        event_tx: &UnboundedSender<ProviderEvent>,
-        thinking: ThinkingConfig,
-    ) -> Result<StreamResponse, AgentError> {
-        let auth = self.auth().await?;
-        let mut body = responses::build_body(
-            model,
-            messages,
-            system,
-            tools,
-            false,
-            responses::SystemChannel::DeveloperMessage,
-        );
-        let reasoning_info = model_registry::provider_info::<CopilotModelInfo>(SLUG, &model.id)
+    fn reasoning_info(&self, model_id: &str) -> Option<Arc<CopilotModelInfo>> {
+        let upstream_id = shared::strip_long_context(model_id);
+        model_registry::provider_info::<CopilotModelInfo>(SLUG, model_id)
+            .or_else(|| model_registry::provider_info::<CopilotModelInfo>(SLUG, upstream_id))
             .or_else(|| {
                 self.models
                     .lock()
                     .unwrap()
-                    .get(&model.id)
+                    .get(upstream_id)
                     .map(CopilotModel::reasoning_info)
                     .map(Arc::new)
-            });
-        if let Some(info) = reasoning_info {
+            })
+    }
+
+    async fn stream_chat_completions(
+        &self,
+        turn: CopilotTurn<'_>,
+    ) -> Result<StreamResponse, AgentError> {
+        let auth = self.auth().await?;
+        let mut body = chat_completions_body(
+            turn.model,
+            turn.messages,
+            turn.system,
+            turn.tools,
+            turn.thinking,
+            self.reasoning_info(&turn.model.id).as_deref(),
+        );
+        if let Some(session) = turn.session_id {
+            body[PROMPT_CACHE_KEY_FIELD] = json!(session.as_str());
+        }
+
+        let request = self.build_post(&auth, CHAT_COMPLETIONS_PATH, &body, &[], turn.session_id)?;
+        super::ok_sse(&self.client, request, self.stream_timeout, |body| {
+            openai_compat::parse_sse(body, turn.event_tx, false)
+        })
+        .await
+    }
+
+    async fn stream_responses(&self, turn: CopilotTurn<'_>) -> Result<StreamResponse, AgentError> {
+        let auth = self.auth().await?;
+        let mut body = responses::build_body(
+            turn.model,
+            turn.messages,
+            turn.system,
+            turn.tools,
+            false,
+            responses::SystemChannel::DeveloperMessage,
+        );
+        let upstream_id = shared::strip_long_context(&turn.model.id);
+        body["model"] = json!(upstream_id);
+        if let Some(session) = turn.session_id {
+            body[PROMPT_CACHE_KEY_FIELD] = json!(session.as_str());
+        }
+        if let Some(info) = self.reasoning_info(&turn.model.id) {
             responses::apply_responses_reasoning(
                 &mut body,
-                thinking,
-                model,
+                turn.thinking,
+                turn.model,
                 &effort_dialect(&info),
             );
         }
+        let mut headers = HeaderMap::new();
+        if let Some(value) = turn
+            .session_id
+            .and_then(|s| HeaderValue::from_str(s.as_str()).ok())
+        {
+            headers.insert(INTERACTION_ID_HEADER, value);
+        }
         responses::do_stream(
             &self.client,
-            model,
-            &HeaderMap::new(),
+            turn.model,
+            &headers,
             &body,
-            event_tx,
+            turn.event_tx,
             &auth.turn,
             self.stream_timeout,
         )
         .await
     }
 
-    async fn stream_messages(
-        &self,
-        model: &Model,
-        messages: &[Message],
-        system: &str,
-        tools: &Value,
-        event_tx: &UnboundedSender<ProviderEvent>,
-        thinking: ThinkingConfig,
-    ) -> Result<StreamResponse, AgentError> {
+    async fn stream_messages(&self, turn: CopilotTurn<'_>) -> Result<StreamResponse, AgentError> {
         let auth = self.auth().await?;
-        let body = messages_body(model, messages, system, tools, thinking);
+        let body = messages_body(
+            turn.model,
+            turn.messages,
+            turn.system,
+            turn.tools,
+            turn.thinking,
+        );
         let request = self.build_post(
             &auth,
             MESSAGES_PATH,
             &body,
             &[("anthropic-version", super::anthropic::API_VERSION)],
+            turn.session_id,
         )?;
         super::ok_sse(&self.client, request, self.stream_timeout, |body| {
-            super::anthropic::parse_sse(body, event_tx)
+            super::anthropic::parse_sse(body, turn.event_tx)
         })
         .await
     }
@@ -362,15 +375,19 @@ impl Copilot {
         path: &str,
         body: &Value,
         headers: &[(&str, &str)],
+        session_id: Option<&SessionRef>,
     ) -> Result<Request, AgentError> {
         let body = serde_json::to_vec(body)?;
         debug!(path, body_bytes = body.len(), "sending Copilot API request");
-        let builder = headers.iter().fold(
+        let mut builder = headers.iter().fold(
             self.client
                 .post(format!("{}{path}", auth.endpoint))
                 .header("content-type", "application/json"),
             |builder, &(name, value)| builder.header(name, value),
         );
+        if let Some(session) = session_id {
+            builder = builder.header(INTERACTION_ID_HEADER, session.as_str());
+        }
         auth.turn.finish(builder.body(body))
     }
 }
@@ -426,6 +443,16 @@ struct CopilotSession {
     turn: ResolvedAuth,
 }
 
+struct CopilotTurn<'a> {
+    model: &'a Model,
+    messages: &'a [Message],
+    system: &'a str,
+    tools: &'a Value,
+    event_tx: &'a UnboundedSender<ProviderEvent>,
+    thinking: ThinkingConfig,
+    session_id: Option<&'a SessionRef>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Endpoint {
     ChatCompletions,
@@ -464,6 +491,8 @@ struct CopilotTokenPrices {
     batch_size: u32,
     #[serde(default)]
     default: Option<CopilotTokenPriceTier>,
+    #[serde(default)]
+    long_context: Option<CopilotTokenPriceTier>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -491,7 +520,7 @@ impl CopilotModel {
     }
 
     fn model_info(&self) -> ModelInfo {
-        let reasoning = self.reasoning_info();
+        let reasoning = Arc::new(self.reasoning_info());
         ModelInfo {
             id: self.id.clone(),
             context_window: self.context_window(),
@@ -502,21 +531,49 @@ impl CopilotModel {
             tier: self
                 .model_picker_category
                 .and_then(CopilotModelCategory::tier),
-            provider_info: Some(Arc::new(reasoning)),
+            provider_info: Some(reasoning),
             extra: None,
             effort: None,
         }
     }
 
-    /// The chat completions body carries no reasoning field, so declaring
-    /// thinking there would offer the user a setting the request drops.
+    fn has_long_context_variant(&self) -> bool {
+        let Some(long_window) = self.long_context_window() else {
+            return false;
+        };
+        self.context_window().is_none_or(|base| long_window > base)
+    }
+
+    /// Opt-in `-1m` sibling for models that advertise a wider `long_context`
+    /// billing tier. Keeps the base model on the default tier so sessions do
+    /// not silently cross into higher long-context rates; `tier` is `None` so
+    /// auto-tier resolution never picks the costlier variant by default.
+    fn long_context_model_info(&self, base: &ModelInfo) -> Option<ModelInfo> {
+        let context_window = self.long_context_window()?;
+        if base.context_window.is_some_and(|w| context_window <= w) {
+            return None;
+        }
+        Some(ModelInfo {
+            id: format!("{}{}", self.id, shared::LONG_CONTEXT_SUFFIX),
+            context_window: Some(context_window),
+            pricing: self.long_context_pricing().or_else(|| base.pricing.clone()),
+            tier: None,
+            ..base.clone()
+        })
+    }
+    /// Chat completions sends `reasoning_effort` only, so budget-only or
+    /// adaptive-only capabilities have no wire representation there.
     fn supports_thinking(&self) -> bool {
         let supports = &self.capabilities.supports;
-        self.endpoint() != Endpoint::ChatCompletions
-            && (!supports.reasoning_effort.is_empty()
-                || supports.adaptive_thinking
-                || supports.max_thinking_budget.is_some()
-                || supports.min_thinking_budget.is_some())
+        match self.endpoint() {
+            Endpoint::ChatCompletions => !supports.reasoning_effort.is_empty(),
+            Endpoint::Responses | Endpoint::Messages => {
+                !supports.reasoning_effort.is_empty()
+                    || supports.adaptive_thinking
+                    || supports.max_thinking_budget.is_some()
+                    || supports.min_thinking_budget.is_some()
+            }
+        }
     }
 
     fn reasoning_info(&self) -> CopilotModelInfo {
@@ -538,12 +595,14 @@ impl CopilotModel {
                 .any(|effort| effort == dialect::OFF),
             reasoning_efforts,
             adaptive_thinking: self.capabilities.supports.adaptive_thinking,
+            max_images: self.capabilities.limits.max_prompt_images,
             endpoint: self.endpoint(),
         }
     }
 
     /// `max_context_window_tokens` spans the long-context tier where a model
-    /// has one; the default tier's window is its prompt cap plus the output.
+    /// has one; the default tier's window is its prompt cap plus the output,
+    /// never exceeding the model's total `max_context_window_tokens`.
     fn context_window(&self) -> Option<u32> {
         let limits = &self.capabilities.limits;
         self.billing
@@ -551,25 +610,53 @@ impl CopilotModel {
             .as_ref()
             .and_then(|prices| prices.default.as_ref())
             .and_then(|default| default.max_prompt_tokens)
-            .zip(limits.max_output_tokens)
-            .map(|(prompt, output)| prompt.saturating_add(output))
+            .filter(|&prompt| prompt > 0)
+            .and_then(|prompt| self.tier_window(prompt))
             .or(limits.max_context_window_tokens)
     }
 
+    fn long_context_window(&self) -> Option<u32> {
+        let prompt = self
+            .billing
+            .token_prices
+            .as_ref()
+            .and_then(|prices| prices.long_context.as_ref())
+            .and_then(|tier| tier.max_prompt_tokens)
+            .filter(|&prompt| prompt > 0)?;
+        self.tier_window(prompt)
+            .or(self.capabilities.limits.max_context_window_tokens)
+    }
+
+    fn tier_window(&self, max_prompt_tokens: u32) -> Option<u32> {
+        let limits = &self.capabilities.limits;
+        let combined = max_prompt_tokens.saturating_add(limits.max_output_tokens?);
+        Some(
+            limits
+                .max_context_window_tokens
+                .map_or(combined, |total| combined.min(total)),
+        )
+    }
+
     /// `/models` reports prices in AI credits per billing batch (1 credit =
-    /// $0.01), scaled to USD per 1M tokens for [`ModelPricing`]. Only the
-    /// default context tier is read. A model without a cache write price
-    /// inherits it from the static spec by id prefix, so cost accounting
-    /// matches the offline path.
+    /// $0.01), scaled to USD per 1M tokens for [`ModelPricing`]. A tier without
+    /// a cache write price inherits it from the static spec by id prefix, so
+    /// cost accounting matches the offline path.
     fn pricing(&self) -> Option<ModelPricing> {
         let token_prices = self.billing.token_prices.as_ref()?;
-        let default = token_prices.default.as_ref()?;
-        let batch_size = f64::from(token_prices.batch_size);
-        if batch_size == 0.0 {
+        self.tier_pricing(token_prices.batch_size, token_prices.default.as_ref()?)
+    }
+
+    fn long_context_pricing(&self) -> Option<ModelPricing> {
+        let token_prices = self.billing.token_prices.as_ref()?;
+        self.tier_pricing(token_prices.batch_size, token_prices.long_context.as_ref()?)
+    }
+
+    fn tier_pricing(&self, batch_size: u32, tier: &CopilotTokenPriceTier) -> Option<ModelPricing> {
+        if batch_size == 0 {
             return None;
         }
-        let usd_per_million = AIC_TO_USD_PER_MILLION / batch_size;
-        let cache_write = default.cache_write_price.map_or_else(
+        let usd_per_million = AIC_TO_USD_PER_MILLION / f64::from(batch_size);
+        let cache_write = tier.cache_write_price.map_or_else(
             || {
                 lookup_entry(SPEC.models(), &self.id)
                     .and_then(|entry| entry.pricing.as_ref())
@@ -578,13 +665,12 @@ impl CopilotModel {
             |price| price * usd_per_million,
         );
         Some(ModelPricing::per_million(
-            default.input_price * usd_per_million,
-            default.output_price * usd_per_million,
+            tier.input_price * usd_per_million,
+            tier.output_price * usd_per_million,
             cache_write,
-            default.cache_read_price * usd_per_million,
+            tier.cache_read_price * usd_per_million,
         ))
     }
-
     fn endpoint(&self) -> Endpoint {
         if self
             .supported_endpoints
@@ -645,6 +731,7 @@ struct CopilotModelCapabilities {
 struct CopilotModelLimits {
     max_context_window_tokens: Option<u32>,
     max_output_tokens: Option<u32>,
+    max_prompt_images: Option<usize>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -665,6 +752,7 @@ struct CopilotModelInfo {
     reasoning_off: bool,
     adaptive_thinking: bool,
     endpoint: Endpoint,
+    max_images: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -776,6 +864,38 @@ fn copilot_auth_from_resolved(auth: &super::ResolvedAuth) -> Result<CopilotAuth,
     })
 }
 
+fn chat_completions_body(
+    model: &Model,
+    messages: &[Message],
+    system: &str,
+    tools: &Value,
+    thinking: ThinkingConfig,
+    info: Option<&CopilotModelInfo>,
+) -> Value {
+    let wire_tools = openai_compat::convert_tools(tools);
+    let mut body = json!({
+        "model": shared::strip_long_context(&model.id),
+        "messages": openai_compat::convert_messages_for(
+            messages,
+            system,
+            openai_compat::AssistantReasoningWire::Copilot,
+        ),
+        "n": 1,
+        "stream": true,
+        "temperature": 0.1,
+    });
+    if let Some(max_output) = model.output_tokens() {
+        body["max_tokens"] = json!(max_output);
+    }
+    if wire_tools.as_array().is_some_and(|tools| !tools.is_empty()) {
+        body["tools"] = wire_tools;
+    }
+    if let Some(info) = info.filter(|info| !info.reasoning_efforts.is_empty()) {
+        thinking.apply_reasoning_effort(&mut body, &effort_dialect(info), model);
+    }
+    body
+}
+
 fn messages_body(
     model: &Model,
     messages: &[Message],
@@ -790,7 +910,7 @@ fn messages_body(
     }];
     let mut body =
         shared::build_request_body_with_system(model, messages, &system, tools, thinking, None);
-    body["model"] = json!(model.id);
+    body["model"] = json!(shared::strip_long_context(&model.id));
     body["stream"] = json!(true);
     body
 }
@@ -810,20 +930,58 @@ fn effort_dialect(info: &CopilotModelInfo) -> EffortDialect<'_> {
 
 fn sends_thinking(model: &Model, choice: ThinkingConfig) -> ThinkingConfig {
     model_registry::provider_info::<CopilotModelInfo>(SLUG, &model.id)
+        .or_else(|| {
+            model_registry::provider_info::<CopilotModelInfo>(
+                SLUG,
+                shared::strip_long_context(&model.id),
+            )
+        })
         .map_or(choice, |info| listed_sends_thinking(&info, choice))
 }
 
-/// Only the responses endpoint renders thinking through the dialect. The
-/// messages endpoint spells it natively and chat completions carries no
-/// reasoning at all.
+pub(crate) fn max_images(model: &Model) -> Option<usize> {
+    if &*model.provider != SLUG {
+        return None;
+    }
+    let upstream_id = shared::strip_long_context(&model.id);
+    if let Some(max) = model_registry::provider_info::<CopilotModelInfo>(SLUG, &model.id)
+        .or_else(|| model_registry::provider_info::<CopilotModelInfo>(SLUG, upstream_id))
+        .and_then(|info| info.max_images)
+        .filter(|&n| n > 0)
+    {
+        return Some(max.min(crate::image::MAX_IMAGES));
+    }
+    upstream_id
+        .starts_with("gemini-")
+        .then_some(crate::image::COPILOT_GEMINI_MAX_IMAGES)
+}
+
+/// The responses and chat completions endpoints render thinking through the
+/// dialect; the messages endpoint spells it natively.
 fn listed_sends_thinking(info: &CopilotModelInfo, choice: ThinkingConfig) -> ThinkingConfig {
-    if info.endpoint == Endpoint::Responses {
-        effort_dialect(info).sends(choice)
-    } else {
-        choice
+    match info.endpoint {
+        Endpoint::Responses | Endpoint::ChatCompletions => effort_dialect(info).sends(choice),
+        Endpoint::Messages => choice,
     }
 }
 
+fn listed_model_infos(models: &[CopilotModel]) -> Vec<ModelInfo> {
+    let mut infos = Vec::new();
+    let mut variants = Vec::new();
+    for model in models.iter().filter(|m| m.model_picker_enabled) {
+        let base = model.model_info();
+        if let Some(variant) = model.long_context_model_info(&base) {
+            variants.push(variant);
+        }
+        infos.push(base);
+    }
+    for variant in variants {
+        if infos.iter().all(|info| info.id != variant.id) {
+            infos.push(variant);
+        }
+    }
+    infos
+}
 impl Provider for Copilot {
     fn stream_message<'a>(
         &'a self,
@@ -833,26 +991,26 @@ impl Provider for Copilot {
         tools: &'a Value,
         event_tx: &'a UnboundedSender<ProviderEvent>,
         opts: RequestOptions,
-        _session_id: Option<&'a SessionRef>,
+        session_id: Option<&'a SessionRef>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let mut prefixed_system = String::new();
             let system = super::with_prefix(&self.system_prefix, system, &mut prefixed_system);
             let endpoint = self.model_endpoint(&model.id).await?;
             debug!(model = %model.id, ?endpoint, "running Copilot request");
+            let turn = CopilotTurn {
+                model,
+                messages,
+                system,
+                tools,
+                event_tx,
+                thinking: opts.thinking,
+                session_id,
+            };
             match endpoint {
-                Endpoint::ChatCompletions => {
-                    self.stream_chat_completions(model, messages, system, tools, event_tx)
-                        .await
-                }
-                Endpoint::Responses => {
-                    self.stream_responses(model, messages, system, tools, event_tx, opts.thinking)
-                        .await
-                }
-                Endpoint::Messages => {
-                    self.stream_messages(model, messages, system, tools, event_tx, opts.thinking)
-                        .await
-                }
+                Endpoint::ChatCompletions => self.stream_chat_completions(turn).await,
+                Endpoint::Responses => self.stream_responses(turn).await,
+                Endpoint::Messages => self.stream_messages(turn).await,
             }
         })
     }
@@ -860,11 +1018,7 @@ impl Provider for Copilot {
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
         Box::pin(async move {
             let models = self.fetch_models().await?;
-            let infos = models
-                .iter()
-                .filter(|model| model.model_picker_enabled)
-                .map(CopilotModel::model_info)
-                .collect::<Vec<_>>();
+            let infos = listed_model_infos(&models);
             self.remember(models);
             Ok(infos)
         })
@@ -898,7 +1052,10 @@ mod tests {
     const OPUS_CACHE_WRITE: f64 = 6.25;
     const HIDDEN_ONLY_CATALOG: &[Canned] = &[Canned::json(
         200,
-        r#"{"data":[{"id":"gpt-4o-hidden","model_picker_enabled":false,"capabilities":{"type":"chat"},"supported_endpoints":["/responses"]}]}"#,
+        r#"{"data":[
+            {"id":"gpt-4o-hidden","model_picker_enabled":false,"capabilities":{"type":"chat","limits":{"max_context_window_tokens":128000,"max_output_tokens":16384}},"supported_endpoints":["/responses"]},
+            {"id":"gpt-6-hidden","model_picker_enabled":false,"capabilities":{"type":"chat","limits":{"max_context_window_tokens":1050000,"max_output_tokens":128000}},"billing":{"token_prices":{"batch_size":1000000,"default":{"max_prompt_tokens":272000},"long_context":{"max_prompt_tokens":922000}}},"supported_endpoints":["/responses"]}
+        ]}"#,
     )];
     const CLAUDE_SPEC: &str = "copilot/claude-opus-5";
     const REPLY: &str = "reply";
@@ -942,6 +1099,8 @@ mod tests {
     }
 
     #[test_case("gpt-4o-hidden", Some(Endpoint::Responses) ; "hidden_model_takes_its_listed_endpoint")]
+    #[test_case("gpt-6-hidden-1m", Some(Endpoint::Responses) ; "tiered_long_context_variant_takes_base_endpoint")]
+    #[test_case("gpt-4o-hidden-1m", None ; "untiered_model_refuses_long_context_suffix")]
     #[test_case("gpt-4o", None ; "unlisted_model_is_refused")]
     #[tokio::test]
     async fn endpoint_comes_from_the_whole_catalog(model_id: &str, expected: Option<Endpoint>) {
@@ -1103,12 +1262,14 @@ mod tests {
         assert_eq!(model.model_info().tier, None);
     }
 
-    /// On the responses endpoint `adaptive` is the dialect's level, snapped to
-    /// what the model lists. The Claude models report `adaptive_thinking` and
-    /// take the messages endpoint, which spells the mode natively.
+    /// On the responses and chat completions endpoints `adaptive` is the
+    /// dialect's level, snapped to what the model lists. The Claude models
+    /// report `adaptive_thinking` and take the messages endpoint, which spells
+    /// the mode natively.
     #[test_case(RESPONSES_PATH, json!({"reasoning_effort": ["low", "high", "max"]}), Some(Effort::High); "responses sends a fixed level")]
     #[test_case(RESPONSES_PATH, json!({"reasoning_effort": ["low", "medium"]}), Some(Effort::Medium); "the level snaps to what the model lists")]
     #[test_case(RESPONSES_PATH, json!({"reasoning_effort": ["low", "high"], "adaptive_thinking": true}), None; "reported adaptive stays")]
+    #[test_case(CHAT_COMPLETIONS_PATH, json!({"reasoning_effort": ["low", "medium", "high"]}), Some(Effort::High); "chat completions sends a fixed level")]
     #[test_case(MESSAGES_PATH, json!({"max_thinking_budget": 32_000}), None; "messages spells it natively")]
     fn adaptive_effort_follows_the_endpoint_and_the_listing(
         endpoint: &str,
@@ -1127,16 +1288,17 @@ mod tests {
         );
     }
 
-    #[test_case(RESPONSES_PATH, true; "responses honors reasoning")]
-    #[test_case(MESSAGES_PATH, true; "messages honors thinking")]
-    #[test_case(CHAT_COMPLETIONS_PATH, false; "chat completions drops reasoning")]
-    fn thinking_support_follows_endpoint(endpoint: &str, expected: bool) {
+    #[test_case(RESPONSES_PATH, json!({"reasoning_effort": ["low", "high"]}), true; "responses honors reasoning")]
+    #[test_case(MESSAGES_PATH, json!({"max_thinking_budget": 32_000}), true; "messages honors thinking")]
+    #[test_case(CHAT_COMPLETIONS_PATH, json!({"reasoning_effort": ["low", "medium", "high"]}), true; "chat completions honors reasoning effort")]
+    #[test_case(CHAT_COMPLETIONS_PATH, json!({"max_thinking_budget": 32_000}), false; "chat completions ignores budget only")]
+    fn thinking_support_follows_endpoint(endpoint: &str, supports: Value, expected: bool) {
         let model: CopilotModel = serde_json::from_value(json!({
             "id": "reasoner",
             "supported_endpoints": [endpoint],
             "capabilities": {
                 "type": "chat",
-                "supports": {"reasoning_effort": ["low", "high"], "adaptive_thinking": true}
+                "supports": supports
             }
         }))
         .unwrap();
@@ -1203,6 +1365,7 @@ mod tests {
     }
 
     #[test_case(json!({"max_context_window_tokens": 1_000_000, "max_output_tokens": 128_000}), json!({"batch_size": 1_000_000, "default": {"max_prompt_tokens": 200_000}}) => Some(328_000) ; "default_tier")]
+    #[test_case(json!({"max_context_window_tokens": 1_048_576, "max_output_tokens": 131_072}), json!({"batch_size": 1_000_000, "default": {"max_prompt_tokens": 983_040}}) => Some(1_048_576) ; "clamped_to_total_window")]
     #[test_case(json!({"max_context_window_tokens": 200_000, "max_output_tokens": 64_000}), Value::Null => Some(200_000) ; "no_tiers")]
     fn context_window_is_the_default_tier(limits: Value, token_prices: Value) -> Option<u32> {
         let model: CopilotModel = serde_json::from_value(json!({
@@ -1212,6 +1375,80 @@ mod tests {
         }))
         .unwrap();
         model.model_info().context_window
+    }
+
+    #[test]
+    fn synthesizes_long_context_variant_with_tier_pricing_and_strips_wire_id() {
+        let model: CopilotModel = serde_json::from_value(json!({
+            "id": "gpt-6.1-sol",
+            "model_picker_enabled": true,
+            "model_picker_category": "powerful",
+            "supported_endpoints": [RESPONSES_PATH],
+            "capabilities": {
+                "type": "chat",
+                "limits": {
+                    "max_context_window_tokens": 1_050_000,
+                    "max_output_tokens": 128_000,
+                    "max_prompt_tokens": 922_000
+                },
+                "supports": {
+                    "reasoning_effort": ["low", "medium", "high", "xhigh", "max"],
+                    "vision": true
+                }
+            },
+            "billing": {
+                "token_prices": {
+                    "batch_size": 1_000_000,
+                    "default": {
+                        "input_price": 200.0,
+                        "output_price": 1000.0,
+                        "cache_read_price": 10.0,
+                        "cache_write_price": 250.0,
+                        "max_prompt_tokens": 272_000
+                    },
+                    "long_context": {
+                        "input_price": 400.0,
+                        "output_price": 1500.0,
+                        "cache_read_price": 20.0,
+                        "cache_write_price": 500.0,
+                        "max_prompt_tokens": 922_000
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let infos = listed_model_infos(&[model]);
+        assert_eq!(infos.len(), 2);
+
+        let base = &infos[0];
+        assert_eq!(base.id, "gpt-6.1-sol");
+        assert_eq!(base.context_window, Some(400_000));
+        assert_eq!(base.tier, Some(ModelTier::Strong));
+        let base_pricing = base.pricing.as_ref().unwrap();
+        assert_eq!(base_pricing.input, 2.0);
+        assert_eq!(base_pricing.output, 10.0);
+
+        let variant = &infos[1];
+        assert_eq!(variant.id, "gpt-6.1-sol-1m");
+        assert_eq!(variant.context_window, Some(1_050_000));
+        assert_eq!(variant.max_output_tokens, Some(128_000));
+        assert_eq!(variant.tier, None);
+        let variant_pricing = variant.pricing.as_ref().unwrap();
+        assert_eq!(variant_pricing.input, 4.0);
+        assert_eq!(variant_pricing.output, 15.0);
+        assert_eq!(variant_pricing.cache_read, 0.2);
+        assert_eq!(variant_pricing.cache_write, 5.0);
+
+        let claude_1m = Model::from_spec("copilot/claude-opus-5-1m").unwrap();
+        let body = messages_body(
+            &claude_1m,
+            &[Message::user("hi".into())],
+            "system",
+            &json!([]),
+            ThinkingConfig::Off,
+        );
+        assert_eq!(body["model"], json!("claude-opus-5"));
     }
 
     #[test]
@@ -1271,6 +1508,7 @@ mod tests {
             reasoning_off: true,
             adaptive_thinking: false,
             endpoint: Endpoint::Responses,
+            max_images: None,
         };
         let dialect = effort_dialect(&info);
 
@@ -1292,6 +1530,76 @@ mod tests {
         assert!(body.get("reasoning_effort").is_none());
     }
 
+    #[test_case(ThinkingConfig::Off, None; "off omits effort when none unsupported")]
+    #[test_case(ThinkingConfig::Adaptive, Some("high"); "adaptive defaults to high")]
+    #[test_case(ThinkingConfig::Effort(Effort::Medium), Some("medium"); "supported effort passes through")]
+    #[test_case(ThinkingConfig::Effort(Effort::Max), Some("high"); "unsupported effort snaps down")]
+    fn chat_completions_reasoning_applies_listed_efforts(
+        thinking: ThinkingConfig,
+        expected: Option<&str>,
+    ) {
+        let model = Model::from_spec("copilot/gemini-4-carbon-1m").unwrap();
+        let info = CopilotModelInfo {
+            reasoning_efforts: vec![Effort::Low, Effort::Medium, Effort::High],
+            reasoning_off: false,
+            adaptive_thinking: false,
+            endpoint: Endpoint::ChatCompletions,
+            max_images: None,
+        };
+
+        let body = chat_completions_body(
+            &model,
+            &[Message::user("hi".into())],
+            "system",
+            &json!([]),
+            thinking,
+            Some(&info),
+        );
+        assert_eq!(body["model"], json!("gemini-4-carbon"));
+        assert_eq!(body["reasoning_effort"].as_str(), expected);
+    }
+
+    #[test]
+    fn chat_completions_replays_reasoning_opaque_and_empty_summary() {
+        let model = Model::from_spec("copilot/gemini-4-carbon-1m").unwrap();
+        let messages = vec![
+            Message::user("check k1".into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Thinking {
+                        thinking: String::new(),
+                        signature: None,
+                        reasoning_id: None,
+                        reasoning_opaque: Some("encrypted_thought_sig".into()),
+                    },
+                    ContentBlock::tool_use("call_1", "read", json!({"path": "lib.rs"})),
+                ],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result("call_1", "fn main() {}", false)],
+                ..Default::default()
+            },
+            Message::user("also check k2".into()),
+        ];
+
+        let body = chat_completions_body(
+            &model,
+            &messages,
+            "system",
+            &json!([]),
+            ThinkingConfig::Off,
+            None,
+        );
+        let assistant = &body["messages"][2];
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(assistant["reasoning_opaque"], "encrypted_thought_sig");
+        assert_eq!(assistant["reasoning_text"], "");
+        assert!(assistant.get("reasoning_content").is_none());
+    }
+
     #[test]
     fn messages_body_drops_unsigned_thinking_without_cache_control() {
         let model = Model::from_spec(CLAUDE_SPEC).unwrap();
@@ -1302,6 +1610,7 @@ mod tests {
                     thinking: "gpt reasoning summary".into(),
                     signature: None,
                     reasoning_id: None,
+                    reasoning_opaque: Some("gemini_opaque".into()),
                 },
                 ContentBlock::Text { text: REPLY.into() },
             ],
@@ -1384,5 +1693,69 @@ mod tests {
             ..enabled
         };
         assert!(!disabled.is_enabled_chat_model());
+    }
+
+    #[tokio::test]
+    async fn turn_requests_carry_session_interaction_id() {
+        const SCRIPT: &[Canned] = &[
+            Canned::json(
+                200,
+                r#"{"data":[
+                    {"id":"gemini-4-carbon","model_picker_enabled":true,"capabilities":{"type":"chat"},"supported_endpoints":["/chat/completions"]},
+                    {"id":"gpt-5.4","model_picker_enabled":true,"capabilities":{"type":"chat"},"supported_endpoints":["/responses"]}
+                ]}"#,
+            ),
+            Canned::json(400, r#"{"error":{"message":"rejected"}}"#),
+            Canned::json(400, r#"{"error":{"message":"rejected"}}"#),
+        ];
+        let (base_url, requests) = serve(SCRIPT);
+        let auth = ResolvedAuth::for_test(
+            Some(base_url),
+            vec![("Authorization".into(), "Bearer token".into())],
+        );
+        let copilot = Copilot::with_auth(Arc::new(Mutex::new(auth)), Timeouts::default());
+        let session = SessionRef::from_id(maki_storage::id::MakiId::generate());
+        let (tx, _rx) = unbounded_channel();
+
+        let gemini = Model::from_spec("copilot/gemini-4-carbon").unwrap();
+        let _ = copilot
+            .stream_message(
+                &gemini,
+                &[Message::user("hi".into())],
+                "sys",
+                &json!([]),
+                &tx,
+                RequestOptions::default(),
+                Some(&session),
+            )
+            .await;
+
+        let gpt = Model::from_spec("copilot/gpt-5.4").unwrap();
+        let _ = copilot
+            .stream_message(
+                &gpt,
+                &[Message::user("hi".into())],
+                "sys",
+                &json!([]),
+                &tx,
+                RequestOptions::default(),
+                Some(&session),
+            )
+            .await;
+
+        let recorded = requests.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(
+            recorded[1].headers.values(INTERACTION_ID_HEADER),
+            [session.as_str()]
+        );
+        assert_eq!(
+            recorded[2].headers.values(INTERACTION_ID_HEADER),
+            [session.as_str()]
+        );
+        let chat_body: Value = serde_json::from_slice(&recorded[1].body).unwrap();
+        assert_eq!(chat_body[PROMPT_CACHE_KEY_FIELD], session.as_str());
+        let responses_body: Value = serde_json::from_slice(&recorded[2].body).unwrap();
+        assert_eq!(responses_body[PROMPT_CACHE_KEY_FIELD], session.as_str());
     }
 }

@@ -22,7 +22,7 @@ use strum::{Display, IntoStaticStr, VariantNames};
 use tracing::{debug, warn};
 
 use crate::TokenUsage;
-use crate::image::{Fix, IMAGE_EVICTION_STEP, MAX_IMAGES, fix_for_wire};
+use crate::image::{Fix, IMAGE_EVICTION_STEP, fix_for_wire};
 use crate::model::Model;
 
 const LOCAL_BUDGET_FIELD: &str = "thinking_budget_tokens";
@@ -278,7 +278,7 @@ fn plan_images(model: &Model, messages: &[Message]) -> Vec<PlannedImage> {
         })
         .collect();
     let vision = model.supports_vision();
-    let kept = images_kept(images.len());
+    let kept = images_kept(images.len(), model.max_images());
     images
         .into_iter()
         .enumerate()
@@ -414,9 +414,13 @@ pub async fn adapt_images_for_model<'a>(
 /// fill the gap one by one. It depends on the count alone, never on which
 /// images decode, so which ones are evicted only moves once per step. An
 /// unreadable image therefore holds its slot until it ages out.
-fn images_kept(total: usize) -> usize {
-    let over = total.saturating_sub(MAX_IMAGES);
-    total - over.div_ceil(IMAGE_EVICTION_STEP) * IMAGE_EVICTION_STEP
+fn images_kept(total: usize, max_images: usize) -> usize {
+    if total <= max_images {
+        return total;
+    }
+    let step = IMAGE_EVICTION_STEP.min(max_images).max(1);
+    let over = total - max_images;
+    total - over.div_ceil(step) * step
 }
 
 /// A new variant is not skew-safe: an older build drops the whole record, so
@@ -467,6 +471,11 @@ pub enum ContentBlock {
         /// own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reasoning_id: Option<String>,
+        /// Copilot's encrypted reasoning token on `/chat/completions`, replayed
+        /// alongside `reasoning_text` so Gemini keeps its thought signature and
+        /// prompt cache across user turns.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_opaque: Option<String>,
     },
     RedactedThinking {
         data: String,
@@ -1962,6 +1971,7 @@ mod tests {
     use maki_storage::sessions::generate_title;
 
     use super::*;
+    use crate::image::MAX_IMAGES;
     use crate::model::FactSources;
     use crate::model::ThinkingSupport as Support;
     use test_case::test_case;
@@ -2184,11 +2194,13 @@ mod tests {
                         thinking: STORED_THINKING.into(),
                         signature: None,
                         reasoning_id: None,
+                        reasoning_opaque: None,
                     },
                     ContentBlock::Thinking {
                         thinking: STORED_THINKING.into(),
                         signature: Some(STORED_SIGNATURE.into()),
                         reasoning_id: Some(STORED_REASONING_ID.into()),
+                        reasoning_opaque: None,
                     },
                     ContentBlock::RedactedThinking {
                         data: OTHER_DATA.into(),
@@ -3391,10 +3403,12 @@ mod tests {
             thinking: "x".into(),
             signature: None,
             reasoning_id: None,
+            reasoning_opaque: None,
         };
         let json = serde_json::to_value(&block).unwrap();
         assert!(json.get("signature").is_none());
         assert!(json.get("reasoning_id").is_none());
+        assert!(json.get("reasoning_opaque").is_none());
     }
 
     const USAGE_LABEL: &str = "Spend";

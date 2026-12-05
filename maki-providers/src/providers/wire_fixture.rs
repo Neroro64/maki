@@ -35,6 +35,7 @@ pub(crate) fn tool_load_turn() -> Vec<Message> {
                     thinking: "plan".into(),
                     signature: Some("sig".into()),
                     reasoning_id: None,
+                    reasoning_opaque: None,
                 },
                 ContentBlock::tool_use(TOOL_USE_ID, TOOL_SEARCH, json!({})),
             ],

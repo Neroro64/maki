@@ -76,6 +76,9 @@ pub(crate) fn build_body(
             "store": false,
         }),
     };
+    if let Some(max_output) = model.output_tokens() {
+        body["max_output_tokens"] = json!(max_output);
+    }
     if wire_tools.as_array().is_some_and(|a| !a.is_empty()) {
         body["tools"] = wire_tools;
     }
@@ -912,6 +915,7 @@ data: {\"response\":{\"status\":\"incomplete\",\"usage\":{\"input_tokens\":10,\"
                     thinking: "weighing it".to_string(),
                     signature: None,
                     reasoning_id,
+                    reasoning_opaque: None,
                 },
                 ContentBlock::Text {
                     text: "answer".to_string(),

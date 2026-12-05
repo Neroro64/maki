@@ -514,7 +514,6 @@ mod tests {
         fn needs_model_discovery(&self) -> bool {
             self.needs_discovery
         }
-
         fn adjust_model(&self, model: &mut Model) {
             model.max_output_tokens = Some(ADJUSTED_MAX_OUTPUT);
         }
