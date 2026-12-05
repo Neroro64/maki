@@ -91,7 +91,7 @@ use tracing::{Event, Level, Metadata, Subscriber};
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_OUTPUT_CAP: u32 = 8192;
 const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved";
-const TASK_ID: &str = "task1";
+pub(super) const TASK_ID: &str = "task1";
 const COMPACT_INSTRUCTIONS: &str = "keep tests";
 pub(crate) const STARTED_AT_KEY: &str = "started_at";
 const ENDED_AT_KEY: &str = "ended_at";
@@ -241,6 +241,7 @@ fn build_app_with_session(
         permissions,
         Arc::from([]),
         maki_lua::EventHandle::disconnected_for_test(),
+        false,
     )
 }
 
@@ -397,10 +398,11 @@ fn subagent_info_with_tx(
         answer_tx,
         control: Arc::default(),
         parent_call: None,
+        context_window: None,
     }
 }
 
-fn subagent_msg(event: AgentEvent, parent_id: &str, name: Option<&str>) -> Msg {
+pub(super) fn subagent_msg(event: AgentEvent, parent_id: &str, name: Option<&str>) -> Msg {
     subagent_msg_with_run_id(event, parent_id, name, 1)
 }
 
@@ -646,9 +648,9 @@ fn a_notice_line_keeps_its_history_position(live: &[LiveStep], saved: &[SavedSte
     assert_eq!(shown, notice_and_prompt_rows(restored.iter()));
 }
 
-const TYPED_TEXT: &str = "hi";
+pub(super) const TYPED_TEXT: &str = "hi";
 
-fn with_text(app: &mut App) {
+pub(super) fn with_text(app: &mut App) {
     type_keys(app, TYPED_TEXT);
 }
 
@@ -1063,7 +1065,7 @@ fn palette_open(app: &mut App) -> bool {
     app.command_palette.is_active(&app.input_box.buffer)
 }
 
-fn type_and_submit(app: &mut App, text: &str) -> Vec<Action> {
+pub(super) fn type_and_submit(app: &mut App, text: &str) -> Vec<Action> {
     for c in text.chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
@@ -1085,7 +1087,7 @@ pub(crate) fn error_app(app: &mut App) {
 
 /// Splits the line the way the palette does, so a test can write what the
 /// user types.
-fn cmd(cmdline: &str) -> ParsedCommand {
+pub(super) fn cmd(cmdline: &str) -> ParsedCommand {
     let (name, args) = cmdline
         .split_once(char::is_whitespace)
         .unwrap_or((cmdline, ""));
@@ -2186,15 +2188,15 @@ fn turn_complete_tracks_usage_and_context_per_chat() {
     assert_eq!(app.chats[1].context_size, sub_usage.context_tokens() as u32);
 }
 
-const SUBAGENT_NAME: &str = "research";
-const SUB_TOKENS: TokenUsage = TokenUsage {
+pub(super) const SUBAGENT_NAME: &str = "research";
+pub(super) const SUB_TOKENS: TokenUsage = TokenUsage {
     input: 1_000,
     output: 200,
     cache_creation: 300,
     cache_read: 400,
     cost: None,
 };
-const SUB_COST: Option<f64> = Some(0.007);
+pub(super) const SUB_COST: Option<f64> = Some(0.007);
 const MAIN_TOKENS: TokenUsage = TokenUsage {
     input: 500,
     output: 100,
@@ -2931,7 +2933,7 @@ pub(crate) fn app_with_subagent_id(id: &str) -> App {
     app
 }
 
-fn app_with_subagent() -> App {
+pub(super) fn app_with_subagent() -> App {
     app_with_subagent_id(TASK_ID)
 }
 
@@ -3562,7 +3564,7 @@ fn rendered_buffer(app: &mut App) -> Buffer {
     draw_sized(app, RENDERED_WIDTH, RENDERED_HEIGHT).1
 }
 
-fn rendered(app: &mut App) -> String {
+pub(super) fn rendered(app: &mut App) -> String {
     buffer_text(&rendered_buffer(app))
 }
 
@@ -3631,7 +3633,7 @@ fn draw_sized(app: &mut App, width: u16, height: u16) -> (Option<Position>, Buff
     (cursor, terminal.backend().buffer().clone())
 }
 
-fn draw_to_buffer(app: &mut App) -> (Option<Position>, Buffer) {
+pub(super) fn draw_to_buffer(app: &mut App) -> (Option<Position>, Buffer) {
     draw_sized(app, TEST_AREA.width, TEST_AREA.height)
 }
 
@@ -3726,13 +3728,13 @@ const IME_KEYS_OWNER: &str = "the cursor parks on the field the keys reach";
 const IME_FLOAT_WIDTH: u16 = 20;
 const IME_FLOAT_HEIGHT: u16 = 3;
 
-fn type_text(app: &mut App, text: &str) {
+pub(super) fn type_text(app: &mut App, text: &str) {
     for c in text.chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
 }
 
-fn press(app: &mut App, code: KeyCode) {
+pub(super) fn press(app: &mut App, code: KeyCode) {
     app.update(Msg::Key(key(code)));
 }
 
@@ -4110,6 +4112,7 @@ fn the_cursor_parks_on_the_field_the_keys_reach(setup: fn(&mut App), expected: &
 #[test_case(KeyboardOwner::Alert ; "alert")]
 #[test_case(KeyboardOwner::Permission ; "permission_without_the_deny_field")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
+#[test_case(KeyboardOwner::Review ; "review")]
 #[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Help ; "help")]
 #[test_case(KeyboardOwner::Usage ; "usage")]
@@ -5492,6 +5495,7 @@ fn only_these(permissions: &[Permission]) -> PluginReach {
 #[test_case("/compact", &[Permission::Agent, Permission::SessionWrite] ; "compact")]
 #[test_case("/user:fix the tests", &[Permission::Agent, Permission::SessionWrite] ; "custom_command")]
 #[test_case(RUNNING_PLUGIN_COMMAND, &[Permission::Run] ; "plugin_command")]
+#[test_case("/copy", &[Permission::SessionRead] ; "copy_reads_session")]
 fn run_cmdline_needs_what_the_command_reaches(cmdline: &str, needed: &[Permission]) {
     let mut app = test_app();
     app.command_palette = CommandPalette::new(
@@ -6928,7 +6932,7 @@ fn probe_events(app: &mut App) -> RequestProbe {
 
 /// The plugin-boundary identity of a press a test names by code, which is how
 /// the host sees it once [`Key::from_event`] has normalized it.
-fn plugin_key(code: KeyCode, modifiers: KeyModifiers) -> Key {
+pub(super) fn plugin_key(code: KeyCode, modifiers: KeyModifiers) -> Key {
     Key::from_event(KeyEvent::new(code, modifiers)).expect(EXPECT_NAMEABLE)
 }
 
@@ -6985,7 +6989,7 @@ fn a_normal_binding_rests_while_typing_and_fires_in_normal_mode() {
     assert_eq!(app.input_box.buffer.value(), "j");
 }
 
-fn type_keys(app: &mut App, text: &str) {
+pub(super) fn type_keys(app: &mut App, text: &str) {
     for c in text.chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
@@ -8178,17 +8182,17 @@ maki.keymap.set("i", "<CR>", function(ev)
     })
 end)
 "#;
-const HANDLER_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const HANDLER_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDLER_NEVER_DONE: &str = "the key handler never reported done";
 const ASKED_EDIT: &str = "edit";
 const ASKED_FALLBACK: &str = "fallback";
 
-fn new_host() -> PluginHost {
+pub(super) fn new_host() -> PluginHost {
     PluginHost::new(Arc::new(ToolRegistry::new())).unwrap()
 }
 
 /// Wires {host} into a fresh app the way the event loop does.
-fn hosted_app(host: &mut PluginHost) -> (App, UnboundedReceiver<UiAction>) {
+pub(super) fn hosted_app(host: &mut PluginHost) -> (App, UnboundedReceiver<UiAction>) {
     let mut app = test_app();
     app.keymap_reader = host.keymap_reader();
     app.lua_event_handle = host.event_handle();
@@ -9393,7 +9397,7 @@ maki.keymap.set("i", "<Tab>", function(ev)
   ev.fallback()
 end)
 "#;
-const POPUP_NEVER_SHOWN: &str = "the completion popup never came up";
+pub(super) const POPUP_NEVER_SHOWN: &str = "the completion popup never came up";
 
 /// Plays the event loop until the completion popup is on screen with its
 /// rows, which it shows only after painting them.
@@ -9689,7 +9693,7 @@ fn a_key_no_notation_names_never_reaches_the_chat_behind_a_focused_float(code: K
     );
 }
 
-const CLAIM_DELIVERED: &str = "the popup that claimed the key must be handed it";
+pub(super) const CLAIM_DELIVERED: &str = "the popup that claimed the key must be handed it";
 const CLAIM_NOT_DELIVERED: &str = "the popup must not be handed a key it never claimed";
 
 /// Opens an unfocused float claiming {keys}, the way the completion popup
@@ -9722,7 +9726,7 @@ fn open_claiming_popup(
     open_claiming_popup_keys(app, &[(key, modifiers)])
 }
 
-fn took_a_key(events: &mut UnboundedReceiver<WinEvent>) -> bool {
+pub(super) fn took_a_key(events: &mut UnboundedReceiver<WinEvent>) -> bool {
     iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, WinEvent::Key { .. }))
 }
 
@@ -10921,7 +10925,7 @@ fn ctrl_c_denies_permission_prompt() {
     assert!(actions.is_empty());
 }
 
-const TEST_AREA: Rect = Rect {
+pub(super) const TEST_AREA: Rect = Rect {
     x: 0,
     y: 0,
     width: 80,
@@ -11505,6 +11509,7 @@ fn turn_response_normalizes_text_and_truncates_unicode() {
                 thinking: "ignored".into(),
                 signature: None,
                 reasoning_id: None,
+                reasoning_opaque: None,
             },
             ContentBlock::Text { text: long },
         ],
@@ -12363,10 +12368,10 @@ fn enter_on_a_keyless_provider_row_opens_its_login() {
 }
 
 #[test]
-fn ctrl_l_opens_model_picker() {
+fn ctrl_m_opens_model_picker() {
     let mut app = test_app();
     let key = KeyEvent {
-        code: KeyCode::Char('l'),
+        code: KeyCode::Char('m'),
         modifiers: KeyModifiers::CONTROL,
         kind: crossterm::event::KeyEventKind::Press,
         state: crossterm::event::KeyEventState::NONE,
@@ -13732,12 +13737,24 @@ fn open_file_picker(app: &mut App) {
     app.file_picker.open(env!("CARGO_MANIFEST_DIR"));
 }
 
+fn open_copy(app: &mut App) {
+    app.main_chat().load_messages(vec![DisplayMessage::new(
+        DisplayRole::Assistant,
+        "response".into(),
+    )]);
+    app.open_copy_picker();
+}
+
 /// Exhaustive on purpose: a new owner does not build until it can be opened.
 fn open_owner(app: &mut App, owner: KeyboardOwner) {
     match owner {
         KeyboardOwner::Alert => open_alert(app),
         KeyboardOwner::Permission => open_permission_prompt(app),
         KeyboardOwner::PackReview => open_pack_review(app),
+        KeyboardOwner::Review => {
+            let cwd = PathBuf::from(&app.state.session.cwd);
+            app.open_prompt(|app| app.review.open(cwd, ""));
+        }
         KeyboardOwner::PlanForm => open_plan_form(app),
         KeyboardOwner::Help => open_help(app),
         KeyboardOwner::Usage => open_usage(app),
@@ -13747,6 +13764,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
         KeyboardOwner::Search => open_search(app),
         KeyboardOwner::FilePicker => open_file_picker(app),
         KeyboardOwner::Queue => focus_queue(app),
+        KeyboardOwner::CopyPicker => open_copy(app),
         KeyboardOwner::RewindPicker => open_rewind(app),
         KeyboardOwner::ThemePicker => open_theme(app),
         KeyboardOwner::ModelPicker => open_model_picker(app),
@@ -13760,6 +13778,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
 #[test_case(KeyboardOwner::Permission ; "permission")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
+#[test_case(KeyboardOwner::Review ; "review")]
 #[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Help ; "help")]
 #[test_case(KeyboardOwner::Usage ; "usage")]
@@ -13768,6 +13787,7 @@ fn open_owner(app: &mut App, owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::Search ; "search")]
 #[test_case(KeyboardOwner::FilePicker ; "file_picker")]
 #[test_case(KeyboardOwner::Queue ; "queue")]
+#[test_case(KeyboardOwner::CopyPicker ; "copy_picker")]
 #[test_case(KeyboardOwner::RewindPicker ; "rewind_picker")]
 #[test_case(KeyboardOwner::ThemePicker ; "theme_picker")]
 #[test_case(KeyboardOwner::ModelPicker ; "model_picker")]
@@ -13801,7 +13821,8 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::Alert, KeyboardOwner::FocusedFloat ; "alert_over_focused_float")]
 #[test_case(KeyboardOwner::FocusedFloat, KeyboardOwner::Permission ; "focused_float_over_permission")]
 #[test_case(KeyboardOwner::Permission, KeyboardOwner::PackReview ; "permission_over_pack_review")]
-#[test_case(KeyboardOwner::PackReview, KeyboardOwner::PlanForm ; "pack_review_over_plan_form")]
+#[test_case(KeyboardOwner::PackReview, KeyboardOwner::Review ; "pack_review_over_review")]
+#[test_case(KeyboardOwner::Review, KeyboardOwner::PlanForm ; "review_over_plan_form")]
 #[test_case(KeyboardOwner::PlanForm, KeyboardOwner::Help ; "plan_form_over_help")]
 #[test_case(KeyboardOwner::Help, KeyboardOwner::Usage ; "help_over_usage")]
 #[test_case(KeyboardOwner::Usage, KeyboardOwner::Btw ; "usage_over_btw")]
@@ -13809,7 +13830,8 @@ fn each_owner_alone_holds_the_keyboard(owner: KeyboardOwner) {
 #[test_case(KeyboardOwner::FocusedSplit, KeyboardOwner::Search ; "focused_split_over_search")]
 #[test_case(KeyboardOwner::Search, KeyboardOwner::FilePicker ; "search_over_file_picker")]
 #[test_case(KeyboardOwner::FilePicker, KeyboardOwner::Queue ; "file_picker_over_queue")]
-#[test_case(KeyboardOwner::Queue, KeyboardOwner::RewindPicker ; "queue_over_rewind_picker")]
+#[test_case(KeyboardOwner::Queue, KeyboardOwner::CopyPicker ; "queue_over_copy_picker")]
+#[test_case(KeyboardOwner::CopyPicker, KeyboardOwner::RewindPicker ; "copy_picker_over_rewind_picker")]
 #[test_case(KeyboardOwner::RewindPicker, KeyboardOwner::ThemePicker ; "rewind_picker_over_theme_picker")]
 #[test_case(KeyboardOwner::ThemePicker, KeyboardOwner::ModelPicker ; "theme_picker_over_model_picker")]
 #[test_case(KeyboardOwner::ModelPicker, KeyboardOwner::LoginPicker ; "model_picker_over_login_picker")]
@@ -13858,6 +13880,7 @@ const OWNER_LEAKED_A_KEY: &str = "a key the holder of the keyboard answers must 
 #[test_case(KeyboardOwner::FocusedFloat ; "focused_float")]
 #[test_case(KeyboardOwner::Permission ; "permission")]
 #[test_case(KeyboardOwner::PackReview ; "pack_review")]
+#[test_case(KeyboardOwner::Review ; "review")]
 #[test_case(KeyboardOwner::PlanForm ; "plan_form")]
 #[test_case(KeyboardOwner::Usage ; "usage")]
 #[test_case(KeyboardOwner::Btw ; "btw")]
@@ -13865,6 +13888,7 @@ const OWNER_LEAKED_A_KEY: &str = "a key the holder of the keyboard answers must 
 #[test_case(KeyboardOwner::Search ; "search")]
 #[test_case(KeyboardOwner::FilePicker ; "file_picker")]
 #[test_case(KeyboardOwner::Queue ; "queue")]
+#[test_case(KeyboardOwner::CopyPicker ; "copy_picker")]
 #[test_case(KeyboardOwner::RewindPicker ; "rewind_picker")]
 #[test_case(KeyboardOwner::ThemePicker ; "theme_picker")]
 #[test_case(KeyboardOwner::ModelPicker ; "model_picker")]

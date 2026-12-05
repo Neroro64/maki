@@ -9,8 +9,8 @@ use maki_storage::paths;
 
 use super::{
     AGENT_BUSY_MSG, App, BTW_USAGE_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND, FAST_OFF_MSG, FAST_ON_MSG,
-    FAST_PENDING_MSG, MAX_COMMAND_DEPTH, QueuedMessage, UNKNOWN_COMMAND_PREFIX, WORKFLOW_OFF_MSG,
-    WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
+    FAST_PENDING_MSG, MAX_COMMAND_DEPTH, MCP_AUTH_USAGE, QueuedMessage, UNKNOWN_COMMAND_PREFIX,
+    WORKFLOW_OFF_MSG, WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
 };
 use crate::components::command::ParsedCommand;
 use crate::components::{Action, ExitRequest, Status};
@@ -49,6 +49,12 @@ impl App {
     /// handler so an alias cycle keeps counting. 0 when the user typed it.
     pub(super) fn execute_command(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
         match cmd.name.as_str() {
+            "/review" => {
+                let cwd = PathBuf::from(&self.state.session.cwd);
+                let args = cmd.args.clone();
+                self.open_prompt(|app| app.review.open(cwd, &args));
+                vec![]
+            }
             "/compact" => {
                 let instructions = (!cmd.args.is_empty()).then(|| cmd.args.clone());
                 if self.status == Status::Streaming {
@@ -59,6 +65,10 @@ impl App {
                 vec![Action::Compact(instructions)]
             }
             "/help" => self.run_builtin(BuiltinAction::Help),
+            "/copy" => {
+                self.open_copy_picker();
+                vec![]
+            }
             "/usage" => {
                 self.toggle_prompt(self.usage_modal.is_open(), |app| app.usage_modal.toggle());
                 if self.usage_modal.is_open() {
@@ -87,10 +97,7 @@ impl App {
                 self.theme_picker.open();
                 vec![]
             }
-            "/mcp" => {
-                self.mcp_picker.open();
-                vec![]
-            }
+            "/mcp" => self.cmd_mcp(&cmd.args),
             "/login" => {
                 self.login_picker.open(self.storage.clone());
                 vec![]
@@ -100,6 +107,10 @@ impl App {
                 let enabled = self.permissions.toggle_yolo();
                 let msg = if enabled { YOLO_ON_MSG } else { YOLO_OFF_MSG };
                 self.flash(msg.into());
+                vec![]
+            }
+            "/checkpoint" => {
+                self.toggle_checkpoint();
                 vec![]
             }
             "/fast" => {
@@ -129,6 +140,30 @@ impl App {
                     .into(),
                 );
                 vec![]
+            }
+            "/orchestrate" => {
+                let objective = cmd.args.trim();
+                if objective.is_empty() {
+                    self.orchestrate = !self.orchestrate;
+                    self.orchestrate_armed = self.orchestrate;
+                    self.flash(
+                        if self.orchestrate {
+                            "Orchestrate mode ON - describe the objective; workers coordinate via the .maki/orchestrate ledger".into()
+                        } else {
+                            "Orchestrate mode OFF".into()
+                        },
+                    );
+                    vec![]
+                } else {
+                    // One-shot kickoff: enable and submit the objective as the
+                    // first manager turn.
+                    self.orchestrate = true;
+                    self.orchestrate_armed = true;
+                    self.submit_or_queue(QueuedMessage {
+                        text: objective.to_string(),
+                        images: Vec::new(),
+                    })
+                }
             }
             EXIT_COMMAND => self.quit(),
             "/reload" => self.reload(cmd.bang),
@@ -225,6 +260,21 @@ impl App {
             text: cmd.render(args),
             images: Vec::new(),
         })
+    }
+
+    fn cmd_mcp(&mut self, args: &str) -> Vec<Action> {
+        if args.is_empty() {
+            self.mcp_picker.open();
+            return vec![];
+        }
+        let mut words = args.split_whitespace();
+        match (words.next(), words.next()) {
+            (Some("auth"), Some(server)) => vec![Action::AuthMcp(server.to_owned())],
+            _ => {
+                self.flash(MCP_AUTH_USAGE.to_owned());
+                vec![]
+            }
+        }
     }
 
     fn cmd_cd(&mut self, args: &str) -> Vec<Action> {

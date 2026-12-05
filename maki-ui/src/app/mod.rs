@@ -6,12 +6,19 @@
 
 mod agent_events;
 mod btw;
+pub(crate) mod checkpoint;
 mod commands;
+mod copy;
+#[cfg(test)]
+mod fork_tests;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
+mod orchestrate;
 mod plan_form;
 mod queue;
+#[cfg(test)]
+mod review_tests;
 mod session;
 pub(crate) mod session_state;
 pub(crate) mod shell;
@@ -28,9 +35,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::OpenSession;
+use crate::app::checkpoint::CheckpointEvent;
 use crate::app::tasks::{BackgroundMoves, TaskOutcome, TaskStatus, count_phrase};
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ERROR_TEXT};
@@ -40,8 +48,10 @@ use crate::components::btw_modal::BtwModal;
 use crate::components::command::{CommandAction, CommandPalette, PluginAccess, SUBMITS_PROMPT};
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
+use crate::components::input::HistorySearchKey;
 use crate::components::input::{InputAction, InputBox, Placeholder, Submission, sent_text};
 use crate::components::keybindings::key;
+use crate::components::list_picker::ListPicker;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
 use crate::components::mcp_picker::{McpPicker, McpPickerAction};
@@ -49,6 +59,7 @@ use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemo
 use crate::components::pack_review::{PackReview, PackReviewAction};
 use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
+use crate::components::review::{Review, ReviewAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
@@ -77,8 +88,9 @@ use maki_lua::{
     KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
     PluginReach, WinView, is_reserved,
 };
+use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
-use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
+use maki_providers::{ContentBlock, Message, Model, ModelTier, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_expanded_providers, persist_thinking};
@@ -90,6 +102,7 @@ use strum::{EnumIter, IntoEnumIterator};
 use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
+use copy::{COPY_FOOTER, CopyEntry};
 use image_paste::PastedContent;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
@@ -107,6 +120,8 @@ use shell::ShellPrefix;
 use typeahead::{Hold, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
 const CANCEL_MSG: &str = "Cancelled.";
+const MODEL_TIERS: [ModelTier; 3] = [ModelTier::Weak, ModelTier::Medium, ModelTier::Strong];
+const NO_OTHER_MODEL_TIER: &str = "No other model tier is available";
 const MAIN_CHAT: usize = 0;
 const EXIT_WORD: &str = "exit";
 const EXIT_COMMAND: &str = "/exit";
@@ -175,6 +190,7 @@ const INPUT_CHANGED_UNSENT: &str = "The input changed while you typed. Press Ent
 pub(crate) const HELD_KEYS_ABANDONED: &str = "Dropped keys typed behind a plugin.";
 const IMPLEMENT_MSG_PREFIX: &str = "Implement the plan";
 const IMPLEMENT_PARALLEL_HINT: &str = "Use batch+task to parallelize, assign each subagent a separate module and restrict its tests to that module to avoid interference.";
+pub(crate) const MCP_AUTH_USAGE: &str = "usage: /mcp auth <server> (Tab completes the name)";
 
 const MISSING_TOOL_COMPLETION: &str = "Tool did not report completion before the turn ended";
 const NOTIFICATION_PREVIEW_CHARS: usize = 200;
@@ -233,6 +249,7 @@ enum KeyboardOwner {
     /// both. The pack review waits on nothing.
     Permission,
     PackReview,
+    Review,
     /// Hands `<Tab>` on to the owner under it, see [`PlanFormAction::Passthrough`].
     PlanForm,
     Help,
@@ -246,6 +263,7 @@ enum KeyboardOwner {
     Search,
     FilePicker,
     Queue,
+    CopyPicker,
     RewindPicker,
     ThemePicker,
     ModelPicker,
@@ -555,7 +573,9 @@ pub struct App {
     pub(super) model_picker: ModelPicker,
     pub(super) login_picker: LoginPicker,
     pub(super) mcp_picker: McpPicker,
+    pub(super) review: Review,
     pub(super) rewind_picker: RewindPicker,
+    pub(super) copy_picker: ListPicker<CopyEntry>,
     pub(super) alert_modal: AlertModal,
     pub(super) help_modal: HelpModal,
     pub(super) usage_modal: UsageModal,
@@ -575,6 +595,11 @@ pub struct App {
     /// exit and never reset, not even by [`Self::clear_exit_request`].
     background_deadline: Option<Instant>,
     pub(crate) queue: MessageQueue,
+    /// Orchestrate mode (experimental, `/orchestrate`): messages go out as
+    /// ledger-manager prompts. `orchestrate_armed` carries the full protocol
+    /// on the first message after enabling.
+    pub(crate) orchestrate: bool,
+    pub(crate) orchestrate_armed: bool,
     recoverable_queue: Vec<String>,
     pub answer_tx: Option<UnboundedSender<String>>,
     /// Bumped whenever the host opens a prompt, see [`Self::open_prompt`].
@@ -613,6 +638,7 @@ pub struct App {
     /// both.
     pub(crate) picking: Option<String>,
     pub(crate) shared_history: Option<SharedMessages>,
+    pub(crate) file_access: Option<Arc<maki_agent::tools::FileAccess>>,
     pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
     storage_writer: Arc<StorageWriter>,
@@ -652,6 +678,10 @@ pub struct App {
     /// The agent's mailbox, held here so the live session outlives every
     /// write of its receipts.
     pub(crate) mailbox: Option<SessionMailbox>,
+    /// The config default for sessions whose meta says nothing about it.
+    pub(super) checkpoint_default: bool,
+    checkpoint_tx: UnboundedSender<CheckpointEvent>,
+    pub(crate) checkpoint_rx: UnboundedReceiver<CheckpointEvent>,
 }
 
 impl App {
@@ -674,8 +704,10 @@ impl App {
         permissions: Arc<PermissionManager>,
         custom_commands: Arc<[maki_agent::command::CustomCommand]>,
         lua_event_handle: EventHandle,
+        checkpoint_default: bool,
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
+        let (checkpoint_tx, checkpoint_rx) = unbounded_channel::<CheckpointEvent>();
         let state = SessionState::from_session(session, model, &storage);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
@@ -712,7 +744,9 @@ impl App {
             model_picker: ModelPicker::new(available_models).sharing(picker_memory),
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
+            review: Review::default(),
             rewind_picker: RewindPicker::new(),
+            copy_picker: ListPicker::new().with_footer(COPY_FOOTER),
             alert_modal: AlertModal::new(),
             help_modal: HelpModal::new(),
             usage_modal: UsageModal::new(),
@@ -730,6 +764,8 @@ impl App {
             exit_on_done: None,
             background_deadline: None,
             queue: MessageQueue::default(),
+            orchestrate: false,
+            orchestrate_armed: false,
             recoverable_queue: Vec::new(),
             answer_tx: None,
             prompts_opened: 0,
@@ -750,6 +786,7 @@ impl App {
             usage_slot: Arc::new(ArcSwapOption::empty()),
             picking: None,
             shared_history: None,
+            file_access: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
             storage_writer,
@@ -773,6 +810,9 @@ impl App {
             restore_event_tx: None,
             mailbox: None,
             restoring: Arc::new(AtomicBool::new(false)),
+            checkpoint_default,
+            checkpoint_tx,
+            checkpoint_rx,
         };
         // The manager arrives forked from the prototype the process was
         // started with, so a tab that resumes or spawns blank runs on
@@ -911,6 +951,7 @@ impl App {
         if idx == self.active_chat {
             return;
         }
+        self.copy_picker.close();
         let draft = mem::take(&mut self.chats[idx].draft);
         self.chats[self.active_chat].draft = self.input_box.swap_draft(draft);
         self.active_chat = idx;
@@ -1206,6 +1247,9 @@ impl App {
         }
         let source = mem::take(&mut self.input_writer).into_source(now.version);
         let cursor_only = now.version == self.announced_input.version;
+        if !cursor_only {
+            self.chats[self.active_chat].settle_splash();
+        }
         self.fire_input_changed(source, cursor_only);
         Dirty::NO
     }
@@ -1388,6 +1432,17 @@ impl App {
     }
 
     fn scroll_at(&mut self, column: u16, row: u16, delta: i32) -> Option<SelectionZone> {
+        if self.review.is_open() {
+            let code = if delta > 0 {
+                KeyCode::Up
+            } else {
+                KeyCode::Down
+            };
+            for _ in 0..delta.unsigned_abs() {
+                self.review.handle_key(KeyEvent::from(code));
+            }
+            return None;
+        }
         if self.btw_modal.is_open() {
             self.btw_modal.scroll(delta);
             return None;
@@ -1416,11 +1471,40 @@ impl App {
             };
         }
         try_picker!(self.rewind_picker);
+        try_picker!(self.copy_picker);
         try_picker!(self.model_picker);
         try_picker!(self.file_picker);
         let zone = self.zone_at(row, column)?.zone;
         self.scroll_zone(zone, delta);
         Some(zone)
+    }
+
+    /// The `Ctrl+R` reverse search owns every key while it is open, except
+    /// `Ctrl+C`, which keeps its meaning: clear the input, and quit when the
+    /// box is empty. `Enter` accepts the match on screen, `Esc` and `Ctrl+G`
+    /// abort back to the text the search parked, and other Ctrl keys pass
+    /// through to their built-in meaning.
+    fn handle_history_search(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
+        if !self.input_box.in_history_search() || key::QUIT.matches(key) {
+            return None;
+        }
+        let outcome = self.input_box.history_search_key(key);
+        match outcome {
+            HistorySearchKey::Passthrough => None,
+            HistorySearchKey::Accept => {
+                self.input_box.history_search_accept();
+                Some(vec![])
+            }
+            HistorySearchKey::Abort => {
+                self.input_box.history_search_abort();
+                Some(vec![])
+            }
+            HistorySearchKey::Consumed => {
+                self.input_changed(InputWriter::Anyone);
+                Some(vec![])
+            }
+            HistorySearchKey::NotSearching => None,
+        }
     }
 
     fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
@@ -1524,6 +1608,10 @@ impl App {
                 }
                 None => Vec::new(),
             }),
+            KeyboardOwner::Review => Some(match self.review.handle_key(key) {
+                Some(ReviewAction::Submit(text)) => self.submit_review(text),
+                None => vec![],
+            }),
             KeyboardOwner::PlanForm => match self.plan_form.handle_key(key) {
                 PlanFormAction::Passthrough => None,
                 action => Some(self.handle_plan_form_action(action)),
@@ -1608,9 +1696,14 @@ impl App {
                 }
                 Some(vec![])
             }
+            KeyboardOwner::CopyPicker => {
+                self.handle_copy_picker_key(key);
+                Some(vec![])
+            }
             KeyboardOwner::RewindPicker => Some(match self.rewind_picker.handle_key(key) {
                 RewindPickerAction::Consumed => vec![],
                 RewindPickerAction::Select(entry) => self.rewind_to(entry),
+                RewindPickerAction::ChatOnly(entry) => self.rewind_chat_to(entry),
                 RewindPickerAction::Fork(entry) => self.fork_to(entry),
                 RewindPickerAction::Close => vec![],
             }),
@@ -1667,6 +1760,12 @@ impl App {
                 // is answered here with the rest of them rather than below the claims:
                 // a plugin holding `<Tab>` or `<CR>` must not take them from the `/`
                 // command the user is typing into.
+                if key.code == KeyCode::Enter
+                    && !self.command_palette.is_active(&self.input_box.buffer)
+                    && self.dispatch_on_screen_windows(&Pressed::Key(key, sight), turn)
+                {
+                    return Some(vec![]);
+                }
                 match self.dispatch_command_palette(key, sight, None) {
                     PaletteKey::Passthrough => None,
                     PaletteKey::Swallowed => Some(vec![]),
@@ -1724,6 +1823,11 @@ impl App {
         if !self.input_focused() || is_ctrl(&key) {
             return PaletteKey::Passthrough;
         }
+        if matches!(key.code, KeyCode::Up | KeyCode::Down)
+            && (!self.input_box.is_at_first_line() || !self.input_box.is_at_last_line())
+        {
+            return PaletteKey::Passthrough;
+        }
         if key.code == KeyCode::Enter
             && let Some(name) = self.command_palette.enter_target(&self.input_box.buffer)
         {
@@ -1742,12 +1846,14 @@ impl App {
                 // front. Clear the box first, or the command would stay
                 // behind as the subagent chat's draft.
                 self.input_box.discard();
-                self.set_active_chat(MAIN_CHAT);
+                if cmd.name != "/review" {
+                    self.set_active_chat(MAIN_CHAT);
+                }
                 PaletteKey::Handled(self.execute_command(cmd, 0))
             }
-            CommandAction::Complete(text) => {
+            CommandAction::Complete { text, cursor } => {
                 self.input_box.rewrite_input(&text);
-                self.input_box.buffer.move_to_end();
+                self.input_box.buffer.move_cursor_to(cursor, false);
                 self.input_changed(InputWriter::Anyone);
                 PaletteKey::Handled(vec![])
             }
@@ -1860,6 +1966,7 @@ impl App {
                 self.input_box.buffer.toggle_raw();
                 true
             }
+            BuiltinAction::ModeToggle => return (true, self.toggle_mode()),
             BuiltinAction::Undo => self.input_action(InputBox::undo),
             BuiltinAction::Redo => self.input_action(InputBox::redo),
             BuiltinAction::HistoryPrev => self.input_action(InputBox::history_up),
@@ -1951,6 +2058,9 @@ impl App {
 
     /// Step 6, also what `ev.fallback()` runs for a key.
     fn handle_builtin_key(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) -> Vec<Action> {
+        if let Some(actions) = self.handle_history_search(key) {
+            return actions;
+        }
         if let Some(actions) = self.handle_ctrl(key) {
             return actions;
         }
@@ -2234,10 +2344,20 @@ impl App {
         if key::MODEL_PICKER.matches(key) {
             return self.run_builtin(BuiltinAction::ModelPicker);
         }
+        if key::MODEL_NEXT.matches(key) {
+            return self.cycle_model(true);
+        }
+        if key::MODEL_PREVIOUS.matches(key) {
+            return self.cycle_model(false);
+        }
         if key::UNDO.matches(key) {
             if mode == InputMode::Insert && self.input_box.undo() {
                 self.input_changed(InputWriter::Anyone);
             }
+            return vec![];
+        }
+        if key::HISTORY_SEARCH.matches(key) {
+            self.input_box.history_search_start();
             return vec![];
         }
         if is_ctrl(&key) {
@@ -2293,6 +2413,28 @@ impl App {
             }
             InputAction::ContinueLine | InputAction::None => vec![],
         }
+    }
+
+    fn cycle_model(&mut self, forward: bool) -> Vec<Action> {
+        let model = &self.state.model;
+        let current_spec = self.state.session.model.as_str();
+        let current_tier =
+            model_registry::tier_for(current_spec, &model.provider, Some(model.tier));
+        let step = if forward { 1 } else { MODEL_TIERS.len() - 1 };
+        let start = MODEL_TIERS
+            .iter()
+            .position(|&tier| tier == current_tier)
+            .unwrap_or(if forward { MODEL_TIERS.len() - 1 } else { 0 });
+        for offset in 1..=MODEL_TIERS.len() {
+            let tier = MODEL_TIERS[(start + offset * step) % MODEL_TIERS.len()];
+            if let Some(spec) = model_registry::resolve_tier(Some(&model.provider), tier)
+                && spec != current_spec
+            {
+                return vec![Action::ChangeModel(spec)];
+            }
+        }
+        self.flash(NO_OTHER_MODEL_TIER.to_owned());
+        vec![]
     }
 
     fn handle_esc(&mut self, working: bool) -> Vec<Action> {
@@ -2507,6 +2649,58 @@ impl App {
         }
     }
 
+    fn submit_review(&mut self, text: String) -> Vec<Action> {
+        if self.turn_awaits_auth() {
+            self.review.submission_failed(INPUT_NOT_LIVE_ERR.into());
+            return vec![];
+        }
+        if self
+            .review
+            .repository()
+            .is_some_and(|repo| repo != &PathBuf::from(&self.state.session.cwd))
+        {
+            self.review.submission_failed(
+                "Review belongs to another repository; return to its session before sending."
+                    .into(),
+            );
+            return vec![];
+        }
+        let msg = QueuedMessage {
+            text,
+            images: vec![],
+        };
+        if !self.is_main_chat() {
+            if !self.chats[self.active_chat].takes_messages() {
+                self.review.submission_failed(INPUT_NOT_LIVE_ERR.into());
+                return vec![];
+            }
+            return match self.try_queue_for_subagent(msg) {
+                Ok(actions) => {
+                    self.review.submitted();
+                    actions
+                }
+                Err(error) => {
+                    self.review.submission_failed(error);
+                    vec![]
+                }
+            };
+        }
+        match self.submit_prompt(msg) {
+            SubmitOutcome::Started(actions) => {
+                self.review.submitted();
+                actions
+            }
+            SubmitOutcome::Queued => {
+                self.review.submitted();
+                vec![]
+            }
+            SubmitOutcome::Rejected(error) => {
+                self.review.submission_failed(error.into());
+                vec![]
+            }
+        }
+    }
+
     fn run_shell_line(&mut self, prefix: ShellPrefix) -> Vec<Action> {
         // The shell belongs to the session, not to the subagent being watched,
         // so the main chat comes to front where the output lands.
@@ -2562,12 +2756,14 @@ impl App {
             KeyboardOwner::Alert => &self.alert_modal,
             KeyboardOwner::Permission => &self.permission_prompt,
             KeyboardOwner::PackReview => &self.pack_review,
+            KeyboardOwner::Review => &self.review,
             KeyboardOwner::Help => &self.help_modal,
             KeyboardOwner::Usage => &self.usage_modal,
             KeyboardOwner::Btw => &self.btw_modal,
             KeyboardOwner::FocusedFloat => &self.float_mgr,
             KeyboardOwner::Search => &self.search_modal,
             KeyboardOwner::FilePicker => &self.file_picker,
+            KeyboardOwner::CopyPicker => &self.copy_picker,
             KeyboardOwner::RewindPicker => &self.rewind_picker,
             KeyboardOwner::ThemePicker => &self.theme_picker,
             KeyboardOwner::ModelPicker => &self.model_picker,
@@ -2585,12 +2781,14 @@ impl App {
             KeyboardOwner::Alert => &mut self.alert_modal,
             KeyboardOwner::Permission => &mut self.permission_prompt,
             KeyboardOwner::PackReview => &mut self.pack_review,
+            KeyboardOwner::Review => &mut self.review,
             KeyboardOwner::Help => &mut self.help_modal,
             KeyboardOwner::Usage => &mut self.usage_modal,
             KeyboardOwner::Btw => &mut self.btw_modal,
             KeyboardOwner::FocusedFloat => &mut self.float_mgr,
             KeyboardOwner::Search => &mut self.search_modal,
             KeyboardOwner::FilePicker => &mut self.file_picker,
+            KeyboardOwner::CopyPicker => &mut self.copy_picker,
             KeyboardOwner::RewindPicker => &mut self.rewind_picker,
             KeyboardOwner::ThemePicker => &mut self.theme_picker,
             KeyboardOwner::ModelPicker => &mut self.model_picker,
@@ -2672,6 +2870,7 @@ impl App {
             | self.poll_paste()
             | self.poll_mouse_paste()
             | self.btw_modal.poll()
+            | Dirty::from(self.review.tick())
             | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
             | self.mcp_picker.refresh()
@@ -2815,6 +3014,7 @@ impl App {
             | KeyboardOwner::Btw
             | KeyboardOwner::Queue => {}
             KeyboardOwner::Permission => self.permission_prompt.handle_paste(text),
+            KeyboardOwner::Review => self.review.handle_paste(text),
             KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
                 self.dispatch_focused_window(&Pressed::Paste(text.to_owned()), turn);
             }
@@ -2823,6 +3023,7 @@ impl App {
                 self.refresh_search_matches();
             }
             KeyboardOwner::FilePicker => self.file_picker.handle_paste(text),
+            KeyboardOwner::CopyPicker => self.copy_picker.handle_paste(text),
             KeyboardOwner::RewindPicker => self.rewind_picker.handle_paste(text),
             KeyboardOwner::ThemePicker => self.theme_picker.handle_paste(text),
             KeyboardOwner::ModelPicker => self.model_picker.handle_paste(text),

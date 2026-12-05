@@ -70,6 +70,7 @@ fn fill_missing_subagent_info(chat: &mut Chat, info: &SubagentInfo) {
     if chat.model_id.is_none() {
         chat.model_id.clone_from(&info.model);
     }
+    chat.context_window = chat.context_window.or(info.context_window);
     chat.opts = chat.opts.or(info.opts);
 }
 
@@ -127,6 +128,10 @@ impl App {
         // after its turn ended.
         if let AgentEvent::ToolParts { id, parts } = envelope.event {
             self.set_parts(id, parts);
+            return;
+        }
+        if matches!(envelope.event, AgentEvent::CacheKeepalive(_)) {
+            self.deliver(envelope, None);
             return;
         }
         // What an adopted subagent sent before its call moved belongs to its
@@ -351,11 +356,23 @@ impl App {
                 .context_size
                 .unwrap_or_else(|| tc.usage.context_tokens().min(u32::MAX as u64) as u32);
             self.set_context_size(chat_idx, ctx_size);
+            if chat_idx != MAIN_CHAT && tc.context_window > 0 {
+                self.chats[chat_idx].context_window = Some(tc.context_window);
+            }
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = subagent_id {
                 let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
                 self.chats[MAIN_CHAT].set_tool_turn_usage(tool_id, formatted);
             }
+        }
+        if let AgentEvent::CacheKeepalive(ka) = event {
+            self.bill(
+                chat_idx,
+                &ka.model,
+                &ka.provider,
+                ka.usage
+                    .billed_with_subsidised_list_cost(ka.cost, ka.subsidised_list_cost),
+            );
         }
 
         // Compaction is the one thing that lowers the context size with no turn
@@ -367,6 +384,12 @@ impl App {
         } = event
         {
             self.set_context_size(chat_idx, *context_size_after);
+        }
+        if let AgentEvent::Done { context_window, .. } = event
+            && chat_idx != MAIN_CHAT
+            && *context_window > 0
+        {
+            self.chats[chat_idx].context_window = Some(*context_window);
         }
     }
 
@@ -463,6 +486,7 @@ impl App {
                 self.terminalize_turn(MISSING_TOOL_COMPLETION);
                 self.chat_index.clear();
                 self.status = Status::Idle;
+                self.checkpoint_turn();
                 if let Some(ExitOnDone { background_wait }) = self.exit_on_done {
                     self.exit_request = ExitRequest::Success;
                     self.background_deadline = self
@@ -502,7 +526,7 @@ impl App {
     /// index is wiped every turn, and a plugin task would come back as a
     /// second chat at the main chat's next turn end. A plugin event naming a
     /// subagent's chat adopts it, see [`Self::adopt_subagent`].
-    fn resolve_or_create_chat(
+    pub(super) fn resolve_or_create_chat(
         &mut self,
         subagent: &SubagentInfo,
         plugin: &Option<Arc<str>>,

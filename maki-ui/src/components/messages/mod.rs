@@ -34,6 +34,7 @@ use maki_config::{ClockFormat, ThinkingLines, ToolOutputLines, UiConfig};
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::iter::once;
 use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -730,6 +731,18 @@ impl MessagesPanel {
         true
     }
 
+    pub(crate) fn assistant_outputs(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.messages
+            .iter()
+            .filter(|message| {
+                message.role == DisplayRole::Assistant
+                    && (message.images.is_empty() || message.text != IMAGE_PLACEHOLDER)
+            })
+            .map(|message| message.text.as_str())
+            .chain(once(self.streaming_text.text()))
+            .filter(|text| !text.trim().is_empty())
+    }
+
     #[cfg(test)]
     pub fn message_count(&self) -> usize {
         self.messages.len()
@@ -875,6 +888,10 @@ impl MessagesPanel {
 
     pub fn set_accent(&mut self, color: ratatui::style::Color) {
         self.accent.set(color);
+    }
+
+    pub(crate) fn settle_splash(&mut self) {
+        self.idle_splash.settle();
     }
 
     /// {col} is the screen column, for the right-aligned move hint.

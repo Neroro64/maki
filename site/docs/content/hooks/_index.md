@@ -212,8 +212,9 @@ the call, because nothing has run yet and nobody is left to read a result. An
 output layer cut short leaves the output as it found it, since the work is
 already done.
 
-**A broken layer is skipped.** If a layer throws, the chain continues as if it
-had passed the value along, and the error is logged with the plugin name.
+**A broken layer is skipped, except on `agent.stop`.** Other chains continue as
+if the layer had passed the value along, and log the error with the plugin name.
+A failing Stop layer blocks completion, even after calling `prev`.
 
 **Order is registration order.** The last layer registered is the outermost one
 and sees the value first. Package load order decides this, so avoid writing two
@@ -266,7 +267,7 @@ The agent loop fires four slots of its own:
 | Slot | Fires | Gets |
 | --- | --- | --- |
 | `agent.user_message` | before the model sees a user message | `{ text, images, source }` |
-| `agent.stop` | when the model ends its turn without calling a tool | `{ reason, last_message, num_turns }` |
+| `agent.stop` | before completion, including a turn-limit exit | `{ reason, last_message, num_turns }` |
 | `agent.compact.before` | before a compaction starts | `{ reason, context_size, usable, request_instructions }` |
 | `agent.compact.prepare` | before the transcript goes to the summarizer | `{ results, budget, collapse }` |
 
@@ -277,7 +278,8 @@ inside a subagent), `model`, `context_size`, `context_window`, and
 A layer on any of them needs `agent`, `session_read` and `session_write`,
 because every slot can hand it text the user or the model wrote, and steering
 the agent costs what sending a prompt does. A plugin without all three has its
-layer skipped. The chain gets 30 seconds, then the loop carries on without it.
+layer skipped. The chain gets 30 seconds. Other slots pass through a failure or
+timeout; `agent.stop` blocks completion instead.
 
 Layers share the same `defer`, `continue`, and `instructions` strings, so
 assigning one erases what another layer wrote. Append instead, and allow for
@@ -338,8 +340,11 @@ main session. The message has the shape of a
 ### agent.stop
 
 `reason` is `"finished"` or `"max_tokens"`, and `last_message` is the text of
-the final answer. Append to `continue` to send the text as the next message
-and keep going:
+the final answer.
+
+Return `{ continue = text }` to send `text` as the next synthetic message and
+keep going. Add `required = true` when the run must not finish until the
+condition is resolved:
 
 ```lua
 maki.api.set_slot("agent.stop", function(prev, stop, ctx)
@@ -347,6 +352,7 @@ maki.api.set_slot("agent.stop", function(prev, stop, ctx)
   if todo and todo:find("%- %[ %]") then
     stop.continue = (stop.continue and stop.continue .. "\n" or "")
       .. "TODO.md still has open items. Keep going."
+    stop.required = true
   end
   return prev(stop, ctx)
 end)
@@ -354,6 +360,16 @@ end)
 
 A run continues at most 3 times in a row, so a layer that always answers
 `continue` cannot bill forever. The count resets on the next user message.
+Stop still runs when that allowance or `max_turns` is exhausted. An unresolved
+required continuation then returns an error with its message, never successful
+completion. An optional continuation can finish at the limit.
+
+Returning `nil, reason` blocks completion with an error. A hook exception,
+timeout, malformed JSON result, or dead runtime does the same, even if the
+failing layer already called `prev`. An outer layer cannot catch a failing
+inner layer and turn it into a successful completion. Layers that allow
+completion pass the original value through normally. Cancellation remains
+cancellation.
 
 ### agent.compact.before
 

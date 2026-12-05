@@ -1,9 +1,9 @@
 use crate::agent::UnboundedSender;
 use std::sync::Arc;
+use std::time::Duration;
 
 use maki_agent::agent::{self, AgentHooks};
 use maki_agent::mcp::McpHandle;
-use maki_agent::mcp::config::McpServerStatus;
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
 use maki_agent::template;
@@ -11,7 +11,7 @@ use maki_agent::template::Vars;
 use maki_agent::tools::{BackgroundFor, RequestTools, ToolAudience, ToolRegistry};
 use maki_agent::{
     Agent, AgentConfig, AgentEvent, AgentInput, AgentParams, AgentRunParams, AgentSeed, CancelMap,
-    CancelToken, DoneReason, Envelope, EventSender, History, HostPrompt, Instructions, McpCommand,
+    CancelToken, DoneReason, Envelope, EventSender, History, HostPrompt, Instructions,
     RunContextBuilder, RunLedger, RunTotals, SessionMailbox, SharedMessages,
 };
 use maki_lua::EventHandle;
@@ -19,6 +19,7 @@ use maki_providers::{AgentError, ContextGauge, Model};
 use maki_storage::blocking;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, UnboundedReceiver};
+use tokio::time::sleep;
 use tracing::error;
 
 use super::run_cancels::RunCancels;
@@ -119,7 +120,11 @@ impl AgentLoop {
             return;
         }
 
-        while self.notify_rx.recv().await.is_some() {
+        loop {
+            let notified = self.wait_for_queue_with_keepalive().await;
+            if !notified {
+                break;
+            }
             let mut last_run_id = None;
             while let Some(mut run) = self.queue.pop_run() {
                 let Some(run_id) = run.drop_cancelled(self.cancels.min_run_id()) else {
@@ -132,6 +137,43 @@ impl AgentLoop {
                 let event_tx = EventSender::new(self.agent_tx.clone(), run_id);
                 self.queue
                     .publish_if_empty(|| event_tx.try_send(AgentEvent::QueueDrained));
+            }
+        }
+    }
+
+    /// While background tasks are still running for this chat, periodically
+    /// sends a 1-token keepalive over the live prefix so the parent's prompt
+    /// cache stays warm until the background tasks settle.
+    async fn wait_for_queue_with_keepalive(&mut self) -> bool {
+        let interval = Duration::from_secs(self.seed.config.cache_keepalive_secs);
+        if interval.is_zero() || self.mailbox.outstanding() == 0 {
+            return self.notify_rx.recv().await.is_some();
+        }
+        let teardown = self.cancels.teardown().clone();
+        loop {
+            tokio::select! {
+                biased;
+                msg = self.notify_rx.recv() => return msg.is_some(),
+                () = sleep(interval) => {
+                    if self.mailbox.outstanding() == 0 {
+                        return self.notify_rx.recv().await.is_some();
+                    }
+                    let slot = self.seed.model_slot.load();
+                    let event_tx = EventSender::new(self.agent_tx.clone(), 0);
+                    agent::send_keepalive_once(
+                        agent::KeepaliveSpec {
+                            provider: &*slot.provider,
+                            model: &slot.model,
+                            history: &self.history,
+                            fast: self.seed.chat_opts().fast,
+                            session_id: Some(&self.seed.session_id),
+                            event_tx: &event_tx,
+                            ledger: None,
+                        },
+                        &teardown,
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -201,11 +243,12 @@ impl AgentLoop {
 
         if let Some(ref mcp) = self.seed.mcp {
             // The queue is drained right after this, and a prompt typed during
-            // startup must still carry the MCP tools.
+            // startup must still carry the MCP tools. A server that needs
+            // OAuth stays in `NeedsAuth`: the login browser only opens on an
+            // explicit `/mcp auth <server>`.
             if teardown.race(mcp.ready()).await.is_err() {
                 return false;
             }
-            spawn_oauth_for_needs_auth(mcp);
         }
         !teardown.is_cancelled()
     }
@@ -317,6 +360,7 @@ impl AgentLoop {
                 tool_output_lines: self.seed.tool_output_lines,
                 permissions: Arc::clone(&self.seed.permissions),
                 session_id: Some(self.seed.session_id.clone()),
+                request_session_id: None,
                 background_for: BackgroundFor::None,
                 task_id: None,
                 mailbox: Some(self.mailbox.clone()),
@@ -327,6 +371,7 @@ impl AgentLoop {
                 ledger: Arc::clone(ledger),
                 audience: ToolAudience::MAIN,
                 model_policy: Arc::clone(&self.seed.model_policy),
+                notes: Arc::clone(&self.seed.notes),
             },
             AgentRunParams {
                 history: &mut self.history,
@@ -366,50 +411,5 @@ impl AgentLoop {
         error!(error = %error, "agent error");
         let event_tx = EventSender::new(self.agent_tx.clone(), run_id);
         let _ = event_tx.send(AgentEvent::error(&error, totals));
-    }
-}
-
-fn spawn_oauth_for_needs_auth(handle: &McpHandle) {
-    let snapshot = handle.reader().load().clone();
-    for info in snapshot.infos.iter() {
-        let McpServerStatus::NeedsAuth { ref url } = info.status else {
-            continue;
-        };
-        let Some(ref server_url) = info.url else {
-            continue;
-        };
-        let handle = handle.clone();
-        let server_name = info.name.clone();
-        let server_url = server_url.clone();
-        let www_auth = url.clone();
-        let oauth = info.oauth.clone();
-        let ca_file = info.ca_file.clone();
-        tokio::spawn(async move {
-            let storage = match maki_storage::StateDir::resolve() {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(server = %server_name, error = %e, "cannot resolve storage for OAuth");
-                    return;
-                }
-            };
-            if let Err(e) = maki_agent::mcp::oauth::authenticate(
-                &server_name,
-                &server_url,
-                www_auth.as_deref(),
-                &storage,
-                maki_agent::mcp::oauth::Interaction::Background,
-                oauth,
-                ca_file.as_deref(),
-            )
-            .await
-            {
-                tracing::warn!(server = %server_name, error = %e, "background OAuth failed");
-                return;
-            }
-            handle.send(McpCommand::Reconnect {
-                server: server_name.clone(),
-            });
-            tracing::info!(server = %server_name, "MCP server authenticated via OAuth");
-        });
     }
 }

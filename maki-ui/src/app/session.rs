@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::SessionHeader;
 use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript};
-use maki_lua::agent_autocmd::HostEvent;
+use maki_lua::agent_autocmd::{HostEvent, compact_trajectory};
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_providers::{Message, Model, RequestOptions, TokenUsage, estimate_message_tokens};
 use maki_storage::id::MakiId;
@@ -243,6 +244,9 @@ impl App {
                 || state.session.meta.pending_background.clone(),
                 SessionMailbox::unsettled,
             ),
+            checkpoints: state.session.meta.checkpoints.clone(),
+            checkpoint: state.session.meta.checkpoint,
+            context_notes: state.session.meta.context_notes.clone(),
         }
     }
 
@@ -552,6 +556,9 @@ impl App {
             queued_messages: Vec::new(),
             yolo: self.permissions.persisted_yolo(),
             pending_background: Vec::new(),
+            checkpoints: Vec::new(),
+            checkpoint: self.state.session.meta.checkpoint,
+            context_notes: None,
         };
         open
     }
@@ -614,6 +621,7 @@ impl App {
         self.state.session = Arc::new(session);
         self.state.claim = claim;
         self.reset_ui_chrome();
+        self.ensure_initial_checkpoint();
         maki_otel::emit::session_started(
             maki_otel::emit::START_FRESH,
             Some(&self.state.session.id.to_string()),
@@ -699,6 +707,40 @@ impl App {
     /// to bring back. Every other task keeps its tab as it was, ending and
     /// all, and its receipt row in the rebuilt main chat keeps its badge.
     pub(super) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+        let result = self
+            .file_access
+            .as_ref()
+            .map(|access| {
+                access.restore_snapshot(
+                    Path::new(&self.state.session.cwd),
+                    &self.state.session.id.to_string(),
+                    entry.turn_index,
+                )
+            })
+            .transpose();
+        match result {
+            Ok(Some(Some(_))) => {}
+            Ok(_) => self.restore_checkpoint(entry.turn_index),
+            Err(error) => {
+                self.flash(format!("rewind failed; chat left unchanged: {error}"));
+                return vec![];
+            }
+        }
+        self.rewind_chat_to(entry)
+    }
+
+    pub(super) fn rewind_chat_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+        let discarded = self
+            .state
+            .session
+            .messages()
+            .get(entry.turn_index..)
+            .unwrap_or_default();
+        let trajectory = compact_trajectory(discarded);
+        self.fire_session_event(HostEvent::Rewind {
+            turn_index: entry.turn_index,
+            trajectory: &trajectory,
+        });
         let messages = self.state.session.messages();
         if let Some(mailbox) = self.live_mailbox() {
             for id in mailbox.unsettled() {
@@ -781,6 +823,7 @@ impl App {
         self.reset_ui_chrome();
         self.restore_display();
         self.rebadge_moves();
+        self.ensure_initial_checkpoint();
 
         self.install_local_history()
     }

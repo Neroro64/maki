@@ -85,6 +85,7 @@ pub struct Chat {
     /// `cost`, but only ever set for subsidised models.
     pub list_cost: Option<f64>,
     pub context_size: u32,
+    pub context_window: Option<u32>,
     pub model_id: Option<String>,
     /// A subagent's own settings; `None` on the main chat, which reads the
     /// session's.
@@ -133,6 +134,7 @@ impl Chat {
             cost: None,
             list_cost: None,
             context_size: 0,
+            context_window: None,
             model_id: None,
             opts: None,
             control: None,
@@ -247,6 +249,7 @@ impl Chat {
                     }
                 }
             }
+            AgentEvent::CacheKeepalive(_) => {}
             AgentEvent::ToolResultsSubmitted { .. } => {
                 if let Some(usage) = self.pending_turn_usage.take() {
                     self.messages_panel.set_turn_usage_on_last_tool(usage);
@@ -421,6 +424,10 @@ impl Chat {
 
     pub fn set_accent(&mut self, color: Color) {
         self.messages_panel.set_accent(color);
+    }
+
+    pub(crate) fn settle_splash(&mut self) {
+        self.messages_panel.settle_splash();
     }
 
     pub fn tick(&mut self) -> Dirty {
@@ -722,6 +729,10 @@ impl Chat {
 
     pub fn shell_tool_done(&mut self, event: ToolDoneEvent) {
         self.messages_panel.tool_done(event);
+    }
+
+    pub(crate) fn assistant_outputs(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.messages_panel.assistant_outputs()
     }
 
     #[cfg(test)]
@@ -1516,6 +1527,7 @@ mod tests {
                     thinking: "reasoning".into(),
                     signature: None,
                     reasoning_id: None,
+                    reasoning_opaque: None,
                 },
                 ContentBlock::Text {
                     text: "answer".into(),
