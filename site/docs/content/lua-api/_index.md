@@ -127,9 +127,12 @@ The rules:
 | [`maki.async.Permit`](#maki-async-Permit) | One slot in a semaphore, obtained from `Semaphore:acquire()`. |
 | [`maki.async.Task`](#maki-async-Task) | Handle returned by `maki.async.spawn`. |
 | [`maki.base64`](#maki-base64) | Base64 encoding and decoding, modelled after `vim.base64`. |
+| [`maki.browser`](#maki-browser) | Chrome over CDP: `maki.browser.open` launches a browser (headless by default) and navigates, `snapshot` indexes interactive elements for `click`/`type`, `press`/`scroll`/`eval` drive the page, `screenshot` captures it, `close` kills the process. |
+| [`maki.computer`](#maki-computer) | Desktop control: `maki.computer.screenshot` captures the screen, `mouse`/`keyboard` drive pointer and keys, `position`/`display` report state, `clipboard` reads and writes the system clipboard. |
 | [`maki.env`](#maki-env) | Paths to maki's own directories (config, state, logs, legacy). |
 | [`maki.fn`](#maki-fn) | Process and environment helpers, modeled after Neovim's `vim.fn` job control. |
 | [`maki.fs`](#maki-fs) | File-system utilities, modelled after `vim.fs` and `vim.uv`. |
+| [`maki.fs.WriteLock`](#maki-fs-WriteLock) | A process-wide cooperating write permit. |
 | [`maki.image`](#maki-image) | Small building blocks for working with images: probe metadata, decode pixels, resize, and encode back to bytes. |
 | [`maki.image.Image`](#maki-image-Image) | An image you can inspect, resize, and re-encode. |
 | [`maki.interpreter`](#maki-interpreter) | Run Python code in a memory-safe, time-limited sandbox. |
@@ -137,14 +140,18 @@ The rules:
 | [`maki.json.SchemaValidator`](#maki-json-SchemaValidator) | A compiled JSON Schema validator. |
 | [`maki.keymap`](#maki-keymap) | Key mappings, modeled after `vim.keymap`. |
 | [`maki.log`](#maki-log) | Structured logging for plugins. |
+| [`maki.lsp`](#maki-lsp) | In-memory language-server diagnostics for speculative line replacements. |
+| [`maki.mcp`](#maki-mcp) | Read-only views over the MCP servers this session runs with. |
 | [`maki.model`](#maki-model) | The model behind the focused session. |
 | [`maki.net`](#maki-net) | HTTP, plain TCP, and Unix sockets for plugins. |
 | [`maki.net.Conn`](#maki-net-Conn) | A TCP or Unix socket connection, from `maki.net.connect`, `maki.net.connect_unix` or `Listener:accept`. |
-| [`maki.net.Listener`](#maki-net-Listener) | A Unix socket listener opened by `maki.net.listen_unix`. |
 | [`maki.provider`](#maki-provider) | Providers implemented in Lua. |
+| [`maki.pwsh`](#maki-pwsh) | Persistent PowerShell sessions: `maki.pwsh.exec` runs a command in a process that stays alive across tool calls, so variables and cwd persist. |
 | [`maki.provider.auth`](#maki-provider-auth) | Credential storage for the providers this plugin registered. |
+| [`maki.review`](#maki-review) | Code review primitives backed by logidiff. |
 | [`maki.session`](#maki-session) | Host session primitives. |
 | [`maki.Timer`](#maki-Timer) | Handle returned by `maki.defer_fn`. |
+| [`maki.Regex`](#maki-Regex) | A compiled Rust regular expression returned by `maki.regex`. |
 | [`maki.task`](#maki-task) | The subagents of the focused session and their transcripts. |
 | [`maki.text`](#maki-text) | Text utilities: format conversion, UTF-8 decoding and the fuzzy matcher the built-in pickers use. |
 | [`maki.treesitter`](#maki-treesitter) | Tree-sitter parsing and query API. |
@@ -390,6 +397,32 @@ maki.NIL
 local t = maki.json.decode('{"a": null}')
 assert(t.a == maki.NIL)
 print(maki.json.encode(t)) -- {"a":null}
+```
+
+---
+
+### `maki.regex()` {#maki-regex}
+
+```lua
+maki.regex({pattern})
+```
+
+Compile a Rust regular expression off the Lua thread. Patterns are limited
+to 4096 bytes and compiled programs to 1 MiB. Uses Rust regex syntax, not
+Vim or Lua patterns; invalid patterns return an error before use.
+
+**Parameters:**
+
+- `{pattern}` (`string`) Rust regular expression.
+
+**Returns:** ([`maki.Regex?`](#maki-Regex), `string?`) Compiled expression, or nil plus an error.
+
+**Example:**
+
+```lua
+local re, err = maki.regex("\\\\bunsafe\\\\b")
+if not re then return end
+local first, last = re:match_str("unsafe fn run() {}")
 ```
 
 
@@ -737,8 +770,8 @@ string clears a template or section. The alphabetically last plugin wins,
 and its last registration wins within that plugin. Unload removes its values.
 
 Prompt IDs: `system`, `research`, `general`, and `plan`.
-Sections: `identity`, `tone`, `tool_usage`, `efficient_tools`, `conventions`,
-`after_instructions`, `objectivity`, and `completion`.
+Sections: `identity`, `tone`, `tool_usage`, `efficient_tools`, `coordination`,
+`conventions`, `after_instructions`, `objectivity`, and `completion`.
 
 Identity and tone are available in system, research, and general prompts.
 Sections target the main agent when `prompt` is omitted. Only identity and
@@ -1268,8 +1301,8 @@ You can call this before the owner runs `declare_slot`. The layer
 is queued and attached when the slot is declared.
 
 A layer may park, and one that throws is skipped: the chain continues
-as if it had returned `prev(...)` untouched, so a broken layer never
-takes the seam down with it.
+as if it had returned `prev(...)` untouched. `agent.stop` is the exception:
+errors block completion, even after `prev` ran or its error was caught.
 
 Layers wrap in registration order, so the last one registered runs
 first and sees the value before the others do.
@@ -1755,6 +1788,74 @@ local out, err = maki.agent.call_tool(ctx, "bash", {
 })
 if err then error(err) end
 print(out)
+```
+
+---
+
+### `maki.agent.lock_symbols()` {#maki-agent-lock_symbols}
+
+```lua
+maki.agent.lock_symbols({ctx}, {path}, {symbols})
+```
+
+Claim qualified declaration names before committing a targeted edit.
+Claims remain held until the subagent session closes, cancels, or rewinds.
+The main agent checks subagent claims without retaining its own.
+
+Requires the `fs_write` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{ctx}` (`LuaCtx`) Agent context.
+- `{path}` (`string`) File path.
+- `{symbols}` (`string[]`) Qualified symbol names, or `"<file>"` for the whole file.
+
+**Returns:** (`boolean?`, `string?`) `(true, nil)` or `(nil, err)` on conflict.
+
+---
+
+### `maki.agent.edit_snapshot()` {#maki-agent-edit_snapshot}
+
+```lua
+maki.agent.edit_snapshot({ctx}, {path})
+```
+
+Return a task's cached read source only when the file changed since that read.
+Main-agent reads and uncached files return `(nil, nil)`.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{ctx}` (`LuaCtx`) Agent context.
+- `{path}` (`string`) File path.
+
+**Returns:** (`string?`, `string?`) Cached source, or `(nil, err)` on failure.
+
+---
+
+### `maki.agent.rewind_trajectory()` {#maki-agent-rewind_trajectory}
+
+```lua
+maki.agent.rewind_trajectory({opts})
+```
+
+Read the latest compact discarded trajectory of a live chat session.
+Rewind publishes it before the chat changes. Session end clears it.
+Contains no thinking or images and is bounded to 12 KiB.
+
+Requires the `session_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) `session` (string) Live chat session id.
+
+**Returns:** (`string?`, `string?`) Latest trajectory, nil if none, or nil plus an error.
+
+**Example:**
+
+```lua
+local failed, err = maki.agent.rewind_trajectory({ session = sid })
 ```
 
 ---
@@ -2513,6 +2614,406 @@ maki.base64.decode("aGVsbG8=") -- "hello"
 ```
 
 
+## maki.browser {#maki-browser}
+
+Chrome over CDP: `maki.browser.open` launches a browser (headless by
+default) and navigates, `snapshot` indexes interactive elements for
+`click`/`type`, `press`/`scroll`/`eval` drive the page, `screenshot`
+captures it, `close` kills the process.
+
+---
+
+### `maki.browser.open()` {#maki-browser-open}
+
+```lua
+maki.browser.open({opts})
+```
+
+Launch the session's browser (if needed) and navigate to a URL.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+  - `url` (`string`) URL to navigate to. Required.
+  - `headless` (`boolean`) launch without a window. Default true. Ignored
+    when the browser is already running.
+  - `executable` (`string`) path to the Chrome/Chromium/Brave binary. Default:
+    auto-discovered (MAKI_BROWSER_BIN env, then brave/chromium names on PATH).
+  - `timeout` (`integer`) seconds to wait. Default 30.
+
+  - width, height (integer): CSS viewport size, both required together (1..=16384).
+
+  - `mobile` (`boolean`) emulate a mobile viewport. Default false.
+
+**Returns:** (`table`, `string?`) Pair: `{ url, title }` on success, `(nil, err)`.
+
+---
+
+### `maki.browser.viewport()` {#maki-browser-viewport}
+
+```lua
+maki.browser.viewport({opts})
+```
+
+Resize the current browser viewport without navigating.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Fields: session (string, required), width and height
+  (integer CSS pixels, required, 1..=16384), mobile (boolean, default false),
+  timeout (integer seconds, default 30).
+
+**Returns:** (`boolean?`, `string?`) true, or nil and an error.
+
+---
+
+### `maki.browser.preview_status()` {#maki-browser-preview_status}
+
+```lua
+maki.browser.preview_status({opts})
+```
+
+Probe a local preview server without launching Chrome or using an external program.
+
+Only plain HTTP on localhost or a loopback IP is accepted. Localhost is
+pinned to 127.0.0.1, with ::1 as fallback. No proxy, redirects, TLS upgrade or private-host
+allowlist is used. A returned status proves an HTTP response, not page health.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Fields: url (string, required), timeout (integer seconds, default 2).
+
+**Returns:** (`integer?`, `string?`) HTTP status, or nil and an error.
+
+---
+
+### `maki.browser.snapshot()` {#maki-browser-snapshot}
+
+```lua
+maki.browser.snapshot({opts})
+```
+
+List the page's interactive elements, assigning each an index for later
+`click`/`type` calls.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+  - `timeout` (`integer`) seconds to wait. Default 30.
+
+**Returns:** (`table`, `string?`) Pair: `{ count, title, url, elements }` where each
+  element is `{ idx, tag, type, role, text, href }`, on success, `(nil, err)`.
+
+---
+
+### `maki.browser.click()` {#maki-browser-click}
+
+```lua
+maki.browser.click({opts})
+```
+
+Click the element with the given snapshot index.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+  - `index` (`integer`) element idx from the latest snapshot. Required.
+  - `timeout` (`integer`) seconds to wait. Default 30.
+
+**Returns:** (`boolean`, `string?`) `(true, nil)` on success, `(nil, err)`.
+
+---
+
+### `maki.browser.type()` {#maki-browser-type}
+
+```lua
+maki.browser.type({opts})
+```
+
+Type text into the element with the given snapshot index, or into the
+focused element when no index is given.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+  - `text` (`string`) text to type. Required.
+  - `index` (`integer`) element idx from the latest snapshot. Optional.
+  - `timeout` (`integer`) seconds to wait. Default 30.
+
+**Returns:** (`boolean`, `string?`) `(true, nil)` on success, `(nil, err)`.
+
+---
+
+### `maki.browser.press()` {#maki-browser-press}
+
+```lua
+maki.browser.press({opts})
+```
+
+Press a key (e.g. "Enter", "Escape", "Tab", "ArrowDown").
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+  - `key` (`string`) key name. Required.
+  - `timeout` (`integer`) seconds to wait. Default 30.
+
+**Returns:** (`boolean`, `string?`) `(true, nil)` on success, `(nil, err)`.
+
+---
+
+### `maki.browser.scroll()` {#maki-browser-scroll}
+
+```lua
+maki.browser.scroll({opts})
+```
+
+Scroll the page by (x, y) pixels.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+  - `x` (`integer`) horizontal pixels. Default 0.
+  - `y` (`integer`) vertical pixels. Default 0.
+  - `timeout` (`integer`) seconds to wait. Default 30.
+
+**Returns:** (`boolean`, `string?`) `(true, nil)` on success, `(nil, err)`.
+
+---
+
+### `maki.browser.screenshot()` {#maki-browser-screenshot}
+
+```lua
+maki.browser.screenshot({opts})
+```
+
+Capture a PNG screenshot of the page to a file.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+  - `path` (`string`) file to write. Required.
+  - `timeout` (`integer`) seconds to wait. Default 30.
+
+**Returns:** (`string`, `string?`) Pair: the path on success, `(nil, err)`.
+
+---
+
+### `maki.browser.eval()` {#maki-browser-eval}
+
+```lua
+maki.browser.eval({opts})
+```
+
+Evaluate JavaScript in the page and return the JSON-serializable result.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+  - `source` (`string`) JavaScript expression to evaluate. Required.
+  - `timeout` (`integer`) seconds to wait. Default 30.
+
+**Returns:** (`any`, `string?`) Pair: the result on success, `(nil, err)`.
+
+---
+
+### `maki.browser.status()` {#maki-browser-status}
+
+```lua
+maki.browser.status({opts})
+```
+
+Report the session's browser state.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+
+**Returns:** (`table`, `string?`) Pair: `{ open, url, title }` on success, `(nil, err)`.
+
+---
+
+### `maki.browser.close()` {#maki-browser-close}
+
+```lua
+maki.browser.close({opts})
+```
+
+Close the session's browser, await process exit, and remove its isolated profile.
+
+Requires the `net` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this browser. Required.
+
+**Returns:** (`boolean`, `string?`) `(true, nil)` on success, `(nil, err)`.
+
+
+## maki.computer {#maki-computer}
+
+Desktop control: `maki.computer.screenshot` captures the screen,
+`mouse`/`keyboard` drive pointer and keys, `position`/`display` report
+state, `clipboard` reads and writes the system clipboard. Requires an
+interactive desktop; calls fail cleanly when its backend is unavailable.
+
+---
+
+### `maki.computer.screenshot()` {#maki-computer-screenshot}
+
+```lua
+maki.computer.screenshot({opts})
+```
+
+Capture the desktop to PNG: Windows virtual desktop, X11 root, or Unix portal.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `path` (`string`) file to write. Default: a timestamped file under the
+    maki state dir.
+
+**Returns:** (`table`, `string?`) Pair: `{ path, width, height, x, y }` on success, `(nil, err)`. x/y is the desktop origin of image pixel (0,0). Add it to image coordinates for mouse input.
+
+---
+
+### `maki.computer.mouse()` {#maki-computer-mouse}
+
+```lua
+maki.computer.mouse({opts})
+```
+
+Move, click, press, release, or scroll the mouse.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `action` (`string`) move | click | press | release | scroll. Required.
+
+  - x (integer), y (integer): absolute position for move.
+
+  - `button` (`string`) left | right | middle. Default left.
+  - `amount` (`integer`) scroll clicks. Default 3.
+  - `axis` (`string`) vertical | horizontal. Default vertical.
+
+**Returns:** (`boolean`, `string?`) `(true, nil)` on success, `(nil, err)`.
+
+---
+
+### `maki.computer.keyboard()` {#maki-computer-keyboard}
+
+```lua
+maki.computer.keyboard({opts})
+```
+
+Type text, or press a key / key combo (e.g. "ctrl+c").
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `text` (`string`) literal text to type.
+  - `key` (`string`) key name, optionally a "+"-joined combo like ctrl+shift+s.
+
+**Returns:** (`boolean`, `string?`) `(true, nil)` on success, `(nil, err)`.
+
+---
+
+### `maki.computer.position()` {#maki-computer-position}
+
+```lua
+maki.computer.position({_opts})
+```
+
+Report the mouse pointer position.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{_opts}` (`table`) Unused.
+
+**Returns:** (`table`, `string?`) Pair: `{ x, y }` on success, `(nil, err)`.
+
+---
+
+### `maki.computer.display()` {#maki-computer-display}
+
+```lua
+maki.computer.display({_opts})
+```
+
+Report the main display size.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{_opts}` (`table`) Unused.
+
+**Returns:** (`table`, `string?`) Pair: `{ width, height }` on success, `(nil, err)`.
+
+---
+
+### `maki.computer.clipboard()` {#maki-computer-clipboard}
+
+```lua
+maki.computer.clipboard({opts})
+```
+
+Read or write the system clipboard.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `text` (`string`) set the clipboard text to this.
+  - `image_path` (`string`) set the clipboard image from this PNG file.
+  - `path` (`string`) save the clipboard image to this file (get mode).
+  - `get` (`boolean`) request text (default) or, with path, an image.
+
+**Returns:** (`table`, `string?`) Pair: `{ text }` or `{ path, width, height }` on
+  get, `(true, nil)` on set, `(nil, err)` on failure.
+
+
 ## maki.env {#maki-env}
 
 Paths to maki's own directories (config, state, logs, legacy).
@@ -2782,7 +3283,7 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{timeout_ms?}` (`integer?`) Maximum wait in milliseconds (default 30000).
 
 **Returns:** (`table?`, `string?`) `{ stdout, stderr, exit_code, truncated }`, or
-  nil plus an error on timeout or an unknown job.
+  nil plus an error on timeout, unreadable/non-UTF-8 output, or an unknown job.
 
 **Example:**
 
@@ -2804,6 +3305,7 @@ maki.fn.jobinfo({job_id})
 
 Snapshot a job this plugin can see. Live jobs report tails collected
 so far; session-owned jobs still answer after they exit.
+`read_error` describes failed output capture, including non-UTF-8 output.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -2812,7 +3314,7 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{job_id}` (`integer`) Job id returned by `jobstart`.
 
 **Returns:** (`table|nil`, `string|nil`) `{ id, command, name, pid, session, status,
-  exit_code, elapsed_secs, stdout_lines, stderr_lines }`, or nil and
+  exit_code, elapsed_secs, read_error, stdout_lines, stderr_lines }`, or nil and
   an error. `status` is `"running"` or `"exited"`.
 
 **Example:**
@@ -2844,7 +3346,7 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{session?}` (`string?`) Session id filter.
 
 **Returns:** (`table`) array of `{ id, command, name, pid, session, status,
-  exit_code, elapsed_secs }`.
+  exit_code, elapsed_secs, read_error }`.
 
 **Example:**
 
@@ -2950,6 +3452,33 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 if maki.fn.executable("rg") == 1 then
   -- use ripgrep
 end
+```
+
+---
+
+### `maki.fn.retain_output()` {#maki-fn-retain_output}
+
+```lua
+maki.fn.retain_output({output})
+```
+
+Retain captured command output in a private, uniquely named OS-temp log.
+The file survives this call and plugin/session shutdown; OS temp cleanup
+determines its lifetime. Only call when output would otherwise be lost.
+This synchronous helper also works from non-yielding cancellation hooks.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{output}` (`string`) Complete command output captured so far.
+
+**Returns:** (`string?`, `string?`) Readable absolute log path, or nil plus an error.
+
+**Example:**
+
+```lua
+local path, err = maki.fn.retain_output(output)
 ```
 
 ---
@@ -3498,6 +4027,34 @@ if err then print("atomic write failed: " .. err) end
 
 ---
 
+### `maki.fs.write_lock()` {#maki-fs-write_lock}
+
+```lua
+maki.fs.write_lock({path})
+```
+
+Serialize cooperating writes to a normalized path across plugin instances
+in this process. Does not access or modify that file. The lock is released
+by `:release()` or garbage collection. Acquisition honors task cancellation.
+
+Requires the `fs_write` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{path}` (`string`) Shared write identity.
+
+**Returns:** ([`maki.fs.WriteLock?`](#maki-fs-WriteLock), `string?`) Held permit, or nil plus an error.
+
+**Example:**
+
+```lua
+local permit, err = maki.fs.write_lock(root)
+if not permit then return end
+permit:release()
+```
+
+---
+
 ### `maki.fs.rename()` {#maki-fs-rename}
 
 ```lua
@@ -3747,6 +4304,29 @@ for _, item in ipairs(res.items) do
   print(item.path, r and item.path:sub(r[1], r[2]))
 end
 if not res.complete then print("still scanning, ask again") end
+```
+
+
+## maki.fs.WriteLock {#maki-fs-WriteLock}
+
+A process-wide cooperating write permit.
+
+---
+
+### `WriteLock:release()` {#WriteLock-release}
+
+```lua
+WriteLock:release()
+```
+
+Release the held write lock. Repeated calls are harmless.
+
+**Returns:** (`true?`, `string?`) Always true.
+
+**Example:**
+
+```lua
+permit:release()
 ```
 
 
@@ -4521,6 +5101,93 @@ maki.log.error("failed to connect to API")
 ```
 
 
+## maki.lsp {#maki-lsp}
+
+In-memory language-server diagnostics for speculative line replacements.
+Default adapters: rust-analyzer, pyright-langserver --stdio,
+typescript-language-server --stdio, and gopls. Servers must be installed.
+
+---
+
+### `maki.lsp.speculate()` {#maki-lsp-speculate}
+
+```lua
+maki.lsp.speculate({opts})
+```
+
+Ask a language server to diagnose a replacement without writing the file.
+The inclusive, 1-based range is replaced only in the server's open document.
+The disk source is restored and the document closed after every trial.
+Concurrent trials sharing a server are serialized.
+
+Unrelated baseline diagnostics are excluded. Errors and warnings touching the
+replacement or newly reported elsewhere in the workspace are retained. Messages are the
+original language-server messages, not model judgments. A timeout, unsupported
+server, or failed request returns an error, never a clean result.
+
+Requires the `fs_read` and `run` [plugin permissions](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `file_path` (`string`) existing file, relative to cwd or absolute; ~/ is supported.
+  - `start_line` (`integer`) first line to replace, inclusive and 1-based.
+  - `end_line` (`integer`) last line to replace, inclusive and 1-based.
+  - `replacement_text` (`string`) candidate text; an empty string removes the range.
+  - `root` (`string?`) workspace directory; defaults to the nearest .git ancestor or file directory.
+  - `language_id` (`string?`) LSP language id; inferred for Rust, Python, JS/TS, and Go.
+  - `command` (`table|string?`) argv array or shell-words-quoted command; executed directly, never through a shell.
+  - `timeout` (`integer?`) total deadline in milliseconds, default 30000.
+
+**Returns:** (`table?`, `string?`) `{ file_path, diagnostics, clean }` or `(nil, err)`.
+  Diagnostics contain file_path, 1-based line and end_line, severity, message,
+  and optional source and code. clean means no retained errors or warnings.
+
+**Example:**
+
+```lua
+-- Inside the code_execution tool, try candidates without intermediate writes:
+-- for candidate in candidates:
+--     result = json.loads(await lsp_speculate(file_path="src/main.rs",
+--         start_line=3, end_line=3, replacement_text=candidate))
+--     if result["clean"]:
+--         print(candidate)
+--         break
+```
+
+
+## maki.mcp {#maki-mcp}
+
+Read-only views over the MCP servers this session runs with.
+Without an interactive UI every function returns
+`nil, "no interactive UI attached"`.
+
+---
+
+### `maki.mcp.servers()` {#maki-mcp-servers}
+
+```lua
+maki.mcp.servers()
+```
+
+The configured MCP servers, in the `/mcp` picker order. Each row carries
+`name`, `status` (`"connecting"`, `"running"`, `"disabled"`, `"failed"`,
+`"needs_auth"`) and `needs_auth`. A server that needs OAuth stays in
+`"needs_auth"` until you run `/mcp auth <server>`; nothing opens a browser
+on its own.
+
+**Returns:** (`table?`, `string?`) Array of server tables, or `(nil, err)` when no
+  interactive UI is attached.
+
+**Example:**
+
+```lua
+for _, s in ipairs(maki.mcp.servers() or {}) do
+  print(s.name, s.status)
+end
+```
+
+
 ## maki.model {#maki-model}
 
 The model behind the focused session. Good for a keybind that flips
@@ -4858,78 +5525,6 @@ maki.async.spawn(function()
 end)
 ```
 
----
-
-### `maki.net.connect_unix()` {#maki-net-connect_unix}
-
-```lua
-maki.net.connect_unix({path}, {opts?})
-```
-
-Connect to the Unix socket at {path}.
-
-{opts} fields:
-- `timeout` (`integer`) Connect timeout in seconds, max 60 (default 10).
-  0 means the default.
-
-Requires the `run` [plugin permission](#plugin-permissions).
-
-**Parameters:**
-
-- `{path}` (`string`) Absolute path of the socket, or one starting with `~/`.
-- `{opts?}` (`table?`) Options (see above).
-
-**Returns:** ([`maki.net.Conn?`](#maki-net-Conn), `string?`) The connection, or nil plus an error string.
-
-**Example:**
-
-```lua
-maki.async.spawn(function()
-  local conn, err = maki.net.connect_unix("/run/user/1000/app/control.sock")
-  if not conn then return maki.log.error(err) end
-  conn:write("status\n")
-  print(conn:read())
-  conn:close()
-end)
-```
-
----
-
-### `maki.net.listen_unix()` {#maki-net-listen_unix}
-
-```lua
-maki.net.listen_unix({path})
-```
-
-Listen on the Unix socket at {path}.
-
-Fails if a file exists at {path}, so remove a stale socket first. The one
-exception is a path this plugin already listens on, which it takes over,
-so it can listen again after `/reload`. Keep the socket in a directory
-only your user can write, so no other user can swap the file.
-
-Requires the `run` [plugin permission](#plugin-permissions).
-
-**Parameters:**
-
-- `{path}` (`string`) Absolute path of the socket, or one starting with `~/`.
-
-**Returns:** ([`maki.net.Listener?`](#maki-net-Listener), `string?`) The listener, or nil plus an error string.
-
-**Example:**
-
-```lua
-maki.async.spawn(function()
-  local listener = assert(maki.net.listen_unix("/run/user/1000/app/inbox.sock"))
-  while true do
-    local conn = listener:accept()
-    if not conn then break end
-    print(conn:read())
-    conn:close()
-  end
-end)
-```
-
 
 ## maki.net.Conn {#maki-net-Conn}
 
@@ -5000,48 +5595,6 @@ Conn:close()
 
 Close the connection. A read or write in flight ends with an error.
 Extra calls do nothing.
-
-
-## maki.net.Listener {#maki-net-Listener}
-
-A Unix socket listener opened by `maki.net.listen_unix`.
-
-It closes and removes its socket file on `:close()`, when the handle
-is garbage collected, and when the plugin unloads.
-
----
-
-### `Listener:accept()` {#Listener-accept}
-
-```lua
-Listener:accept()
-```
-
-Wait for the next client and return its connection. Returns `nil, nil`
-once the listener is closed, also when it closes during the wait.
-Only one `accept` at a time: a second one while one waits returns an
-error.
-
-**Returns:** ([`maki.net.Conn?`](#maki-net-Conn), `string?`) The connection, nil plus an error string, or nil, nil once closed.
-
-**Example:**
-
-```lua
-local conn, err = listener:accept()
-if err then return maki.log.error(err) end
-if not conn then print("listener closed") end
-```
-
----
-
-### `Listener:close()` {#Listener-close}
-
-```lua
-Listener:close()
-```
-
-Stop listening and remove the socket file. A pending `accept` returns
-`nil, nil`. Extra calls do nothing.
 
 
 ## maki.provider {#maki-provider}
@@ -5356,6 +5909,84 @@ end
 ```
 
 
+## maki.pwsh {#maki-pwsh}
+
+Persistent PowerShell sessions: `maki.pwsh.exec` runs a command in a
+process that stays alive across tool calls, so variables and cwd
+persist. `reset` kills it, `status` reports it.
+
+---
+
+### `maki.pwsh.exec()` {#maki-pwsh-exec}
+
+```lua
+maki.pwsh.exec({opts})
+```
+
+Run one command in the session's persistent PowerShell process.
+
+The process is spawned on first use and kept alive for the session, so
+variables, functions, and the working directory carry over between calls.
+Calls sharing a session run one at a time. The timeout includes time spent
+waiting for an earlier call. A timeout while waiting leaves the running
+command alone. A running command that times out is killed: the next call
+starts a fresh process with no leftover state.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this shell. Required.
+  - `command` (`string`) PowerShell command to run. Required.
+  - `timeout` (`integer`) seconds to wait, including queued time. Default 120.
+  - `on_output` (`function?`) synchronous callback receiving each output line,
+    including the blank separator before completion. Must not yield.
+  - `collect_output` (`boolean`) include output in the result. Default true;
+    set false when on_output already owns the capture to avoid duplicating it.
+
+**Returns:** (`table`, `string?`) Pair: `{ output, exit_code, timed_out, dead }` on
+  success, `(nil, err)` on failure. `exit_code` is the native exit code,
+  or 1 for a PowerShell error and 0 for success.
+
+---
+
+### `maki.pwsh.reset()` {#maki-pwsh-reset}
+
+```lua
+maki.pwsh.reset({opts})
+```
+
+Kill the session's persistent PowerShell process.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this shell. Required.
+
+**Returns:** (`boolean`, `string?`) `(true, nil)` on success, `(nil, err)` on failure.
+
+---
+
+### `maki.pwsh.status()` {#maki-pwsh-status}
+
+```lua
+maki.pwsh.status({opts})
+```
+
+Report whether the session's persistent PowerShell process is alive.
+
+**Parameters:**
+
+- `{opts}` (`table`) Options. Fields:
+  - `session` (`string`) session id owning this shell. Required.
+
+**Returns:** (`table`, `string?`) Pair: `{ alive, pid, elapsed_secs }` on success,
+  `(nil, err)` on failure.
+
+
 ## maki.provider.auth {#maki-provider-auth}
 
 Credential storage for the providers this plugin registered.
@@ -5447,6 +6078,48 @@ maki.provider.auth.clear("acme")
 ```
 
 
+## maki.review {#maki-review}
+
+Code review primitives backed by logidiff.
+
+---
+
+### `maki.review.compact()` {#maki-review-compact}
+
+```lua
+maki.review.compact({opts?})
+```
+
+Compact plain-text review of a git change, built by logidiff: tree-sitter
+symbols, call/contract graphs at both revisions, and the change ordered the
+way it executes. The report has a summary line, a `# review tree` of entry
+points with callees indented (`~` changed, `+` added, `-` removed, `>`
+moved, `=` unchanged context), then `# diffs` with one `## ` section per
+changed symbol and `@@ -base,len +head,len @@` hunks in file line numbers.
+Edits outside every symbol appear under their file. Runs off the Lua thread;
+analyses are cached per revision pair under the repository's git directory.
+
+Requires the `fs_read` and `run` [plugin permissions](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts?}` (`table?`) Fields:
+  - `path` (`string?`) directory inside the repository; defaults to the session cwd.
+  - `base` (`string?`) base revision, default `HEAD`.
+  - `head` (`string?`) head revision or `worktree` (default), which includes non-ignored untracked files.
+  - `tests` (`boolean?`) include test symbols, default true.
+
+**Returns:** (`string?`, `string?`) Report text, or nil plus an error.
+
+**Example:**
+
+```lua
+local report, err = maki.review.compact({ base = "main" })
+if not report then error(err) end
+local path = maki.fn.retain_output(report)
+```
+
+
 ## maki.session {#maki-session}
 
 Host session primitives. The interactive UI can run several sessions
@@ -5454,9 +6127,9 @@ at once. These functions list, create, focus, rename, and delete them.
 
 Without a UI, most functions return `nil, "no interactive UI attached"`.
 `current`, `read`, `export`, `messages`, `windows`, `subagents`,
-`notify` and `new` without `prompt` or `focus` still work. ACP has no
-focused session, so there `current` fails and the read functions need
-`session`. Hook and event payloads carry it as `session_id`.
+`index`, `recall`, `notify` and `new` without `prompt` or `focus` still
+work. ACP has no focused session, so there `current` fails and the read
+functions need `session`. Hook and event payloads carry it as `session_id`.
 
 ---
 
@@ -5475,6 +6148,65 @@ background scan, so a slow disk never blocks the UI.
 
 ```lua
 local stored, err = maki.session.list()
+```
+
+---
+
+### `maki.session.index()` {#maki-session-index}
+
+```lua
+maki.session.index({opts?})
+```
+
+Searches stored sessions without opening or resuming them. Text stays fully
+searchable, whitespace is collapsed, thinking and images are excluded, tool
+calls show compact targets, and results show only `[ok]` or a short error.
+Returns at most 24 KiB. Normalized outlines are cached by file size and
+modification time, with an 8 MiB / 64-session memory budget.
+
+Reads current logs with the storage reader, including legacy sessions, and
+ignores incomplete trailing records. Archives and unsaved live messages are excluded.
+
+Requires the `session_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts?}` (`table?`) `query` (string?) case-insensitive literal text. Omit to list recent sessions. `scope` (string?) "cwd" (default) or "all". `limit` (integer?) max rows, capped at 100, default 20 for search or 30 for a list.
+
+**Returns:** (`string|nil`, `string|nil`) Bounded outline or error.
+
+**Example:**
+
+```lua
+local hits, err = maki.session.index({ query = "parser bug", scope = "all" })
+```
+
+---
+
+### `maki.session.recall()` {#maki-session-recall}
+
+```lua
+maki.session.recall({opts})
+```
+
+Expands the newest messages from a stored session, normalized like `index`.
+The id must match exactly or be a unique, case-sensitive prefix from the
+index. An ambiguous prefix is refused. Reads across projects and never
+focuses, resumes, claims or writes a session. Each message is capped at
+4 KiB and the whole answer at 24 KiB, retaining the newest messages first.
+
+Requires the `session_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts}` (`table`) `id` (string) stored session id or unique prefix. `last` (integer?) newest message count, default 4, capped at 100.
+
+**Returns:** (`string|nil`, `string|nil`) Bounded normalized messages or error.
+
+**Example:**
+
+```lua
+local text, err = maki.session.recall({ id = "session-id", last = 6 })
 ```
 
 ---
@@ -5535,7 +6267,7 @@ background tab, or a stored session nothing has open.
 
 Metadata only, so it needs no permission. Not to be confused with the
 `session_read` permission, which guards transcript content
-(`maki.session.export`, `maki.session.messages`).
+(`maki.session.export`, `messages`, `index`, `recall`).
 
 The returned table:
 ```text
@@ -6085,6 +6817,31 @@ if dir then
 end
 ```
 
+---
+
+### `maki.session.notes()` {#maki-session-notes}
+
+```lua
+maki.session.notes({opts?})
+```
+
+Reads or replaces a session's context notebook, the durable notes the agent
+keeps for itself and that survive a compaction.
+
+**Parameters:**
+
+- `{opts?}` (`table?`) `session` (string?) Session id; defaults to focused.
+  - `text` (`string?`) Replaces the whole notebook when present; omit it to read.
+
+**Returns:** (`table|nil`, `string|nil`) The notebook after the call as `{ notes }`, or nil
+  and an error.
+
+**Example:**
+
+```lua
+local notes = maki.session.notes({ text = "task: ship the parser" }).notes
+```
+
 
 ## maki.Timer {#maki-Timer}
 
@@ -6107,6 +6864,57 @@ nothing once the callback has already run.
 ```lua
 local h = maki.defer_fn(function() rebuild() end, 300)
 h:stop()
+```
+
+
+## maki.Regex {#maki-Regex}
+
+A compiled Rust regular expression returned by `maki.regex`.
+
+---
+
+### `Regex:match_str()` {#Regex-match_str}
+
+```lua
+Regex:match_str({text})
+```
+
+Find the first match. Offsets are zero-based bytes; the end is exclusive.
+Text is limited to 2 MiB.
+
+**Parameters:**
+
+- `{text}` (`string`) Text to search.
+
+**Returns:** (`integer?`, `integer?`) Start and end offsets, or nil, nil when absent.
+
+**Example:**
+
+```lua
+local first, last = re:match_str("unsafe fn run() {}")
+```
+
+---
+
+### `Regex:ranges()` {#Regex-ranges}
+
+```lua
+Regex:ranges({text})
+```
+
+Find all non-overlapping matches off the Lua thread. At most 8192 matches
+and 2 MiB of text are accepted; exceeding either limit returns an error.
+
+**Parameters:**
+
+- `{text}` (`string`) Text to search.
+
+**Returns:** (`table?`, `string?`) Array of zero-based, end-exclusive `{start, end}` byte ranges, or nil plus an error.
+
+**Example:**
+
+```lua
+local ranges, err = re:ranges(source)
 ```
 
 
@@ -6511,6 +7319,32 @@ for _, m in ipairs(maki.text.fuzzy_list(query, names, { limit = 10 })) do
 end
 ```
 
+---
+
+### `maki.text.unchanged_ranges()` {#maki-text-unchanged_ranges}
+
+```lua
+maki.text.unchanged_ranges({before}, {after})
+```
+
+Map unchanged byte spans between two texts, including separated changes.
+Each range is a three-element array `{old_start, new_start, length}` with zero-based offsets.
+Runs off-thread, accepts at most 2 MiB per input and 8192 unchanged spans,
+and fails rather than returning a partial diff when its deadline expires.
+
+**Parameters:**
+
+- `{before}` (`string`) Original text.
+- `{after}` (`string`) Candidate text.
+
+**Returns:** (`table?`, `string?`) Unchanged ranges, or nil plus an error.
+
+**Example:**
+
+```lua
+local equal, err = maki.text.unchanged_ranges(before, after)
+```
+
 
 ## maki.treesitter {#maki-treesitter}
 
@@ -6568,6 +7402,28 @@ Alias for `get_parser`. Use whichever name you prefer.
 - `{lang}` (`string`) Language name.
 
 **Returns:** ([`LanguageTree|nil`](#maki-treesitter-LanguageTree), `string|nil`) Parser, or nil and an error message.
+
+---
+
+### `maki.treesitter.language_for_path()` {#maki-treesitter-language_for_path}
+
+```lua
+maki.treesitter.language_for_path({path})
+```
+
+Resolves a path to its built-in tree-sitter grammar using the shared extension registry.
+
+**Parameters:**
+
+- `{path}` (`string`) Source file path.
+
+**Returns:** (`string|nil`) Grammar name, or nil for an unsupported extension.
+
+**Example:**
+
+```lua
+local lang = maki.treesitter.language_for_path("src/main.rs") -- "rust"
+```
 
 ---
 
@@ -6877,6 +7733,33 @@ Throws if the language is unknown or the query has a syntax error.
 
 ```lua
 local q = maki.treesitter.query.parse("lua", "(identifier) @id")
+```
+
+---
+
+### `maki.treesitter.query.parse_strict()` {#maki-treesitter-query-parse_strict}
+
+```lua
+maki.treesitter.query.parse_strict({lang}, {query})
+```
+
+Compile a query for deterministic enforcement off the Lua thread.
+Unlike `parse`, errors return a pair. Unknown predicates, directives,
+malformed predicate arguments and invalid regular expressions are rejected.
+Queries are limited to 4096 bytes, 64 patterns and 64 captures; strict
+iterators also fail on source, match-count or cursor-budget exhaustion.
+
+**Parameters:**
+
+- `{lang}` (`string`) Language name.
+- `{query}` (`string`) Tree-sitter S-expression query.
+
+**Returns:** ([`Query?`](#maki-treesitter-Query), `string?`) Compiled query, or nil plus an error.
+
+**Example:**
+
+```lua
+local q, err = maki.treesitter.query.parse_strict("rust", '(identifier) @id')
 ```
 
 ---
@@ -8199,6 +9082,7 @@ key:
 | `"history_prev"`, `"history_next"` | Recalls the previous or next prompt | at either end of the history |
 | `"newline"` | Inserts a new line | |
 | `"background"` | Moves running calls to the background, like `Ctrl+B` | no call is running |
+| `"mode_toggle"` | Switches between plan and build, what Tab does | |
 
 `"undo"`, `"redo"`, `"history_prev"`, `"history_next"` and `"newline"`
 edit the chat input, also in normal mode. They need the `input`, `agent`
@@ -8206,7 +9090,9 @@ and `session_write` permissions, see [chat input](#chat-input), and throw
 without them like any gated call. They return `false` in a finished subagent's chat, which has
 no input. `"pop_queue"` needs `session_write`, because it throws away a
 queued prompt. `"background"` needs `agent`, because each call it moves
-wakes the chat with its result. The other built-ins need no permission.
+wakes the chat with its result. `"mode_toggle"` needs `session_settings`,
+the price of `maki.session.set_mode`, which flips the same switch. The
+other built-ins need no permission.
 
 A built-in runs in the UI after your earlier `maki.ui` calls, and
 `action` waits for its answer. While your plugin loads, it returns `nil`
@@ -8901,8 +9787,9 @@ win:set_config({ title = "Updated!", width = "80%" })
 Win:set_cursor({row})
 ```
 
-Moves the highlighted cursor line to {row} (1-indexed). Only has a
-visible effect when the window was opened with `cursor_line = true`.
+Moves the cursor to {row} (1-indexed) and scrolls it into view without
+changing the buffer. With `cursor_line = true`, the selection style
+overrides span colors on that row, including syntax and diff backgrounds.
 
 **Parameters:**
 
@@ -9622,6 +10509,15 @@ end
 return M
 ```
 
+### `require("maki.command_output")`
+
+```lua
+--- Keep the original capture whenever presentation hides output. Interrupted
+--- commands also retain their partial capture, even when it fits on screen.
+function M.render(text, max_lines, max_bytes, tail, interrupted)
+function M.exited(output, code, reduced)
+```
+
 ### `require("maki.dir_listing")`
 
 ```lua
@@ -9630,6 +10526,13 @@ return M
 -- instruction files onto the call.
 function M.list(path, ctx)
 function M.view(text, ctx)
+```
+
+### `require("maki.edit_policy")`
+
+```lua
+function M.apply(ctx, path, before, after)
+function M.check(ctx, path, before, after)
 ```
 
 ### `require("maki.fuzzy_replace")`
@@ -9646,6 +10549,13 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 -- forgives differing lines, so callers can warn about an edit made
 -- against a file the model no longer saw correctly.
 function M.replace(content, old_string, new_string, replace_all)
+```
+
+### `require("maki.guards")`
+
+```lua
+function M.save(root, proposal)
+function M.check(path, before, after)
 ```
 
 ### `require("maki.list_nav")`
@@ -9776,6 +10686,7 @@ function M.resolve(opts, ctx)
 
 --- opts.max_line_bytes, or 0 (no limit) in full mode.
 function M.line_bytes(opts, ctx)
+function M.tail(text, count)
 
 --- Cuts streamed lines the way `cut_middle` cuts a whole text, holding no
 --- more than the limits while they arrive. nil limits fall back to the
@@ -9904,6 +10815,33 @@ local function shorten_path(path: string): string
 end
 
 return shorten_path
+```
+
+### `require("maki.skills")`
+
+```lua
+-- The skill registry: the discovered skills, published by the skill plugin so
+-- other plugins (the Tab completion popup) can list them without re-scanning
+-- the disk. Each plugin runs in its own Lua environment with its own `require`
+-- cache, so sharing crosses plugin boundaries through a zero-capability slot
+-- (`tabcomplete.skills`) rather than a module-local variable.
+Skills.SLOT = "tabcomplete.skills"
+
+-- Declared by the consumer (`tabcomplete`) so the slot exists for `rows` to
+-- call. Layers registered before `declare` attach automatically once it runs.
+function Skills.declare()
+
+-- Called by the skill plugin to supply the latest discovered skills list.
+function Skills.publish(get_fn)
+
+-- Sets the local fallback list (used in unit specs that do not wire the slot).
+function Skills.set(skills)
+function Skills.get()
+
+-- Rows for `/skill:<query>` completion: every enabled skill whose name
+-- contains {query}, case-insensitive, name order. The insert is the whole
+-- token, so the popup writes `/skill:name` over `/skill:query`.
+function Skills.rows(query, limit)
 ```
 
 ### `require("maki.test_helpers")`

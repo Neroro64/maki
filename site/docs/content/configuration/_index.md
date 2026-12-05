@@ -129,12 +129,13 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | Field | Default | Tools |
 |-------|---------|-------|
 | `bash` | 3 | bash |
+| `pwsh` | 3 | pwsh |
 | `code_execution` | 3 | code_execution |
 | `task` | 3 | task |
 | `index` | 0 | index |
 | `grep` | 3 | glob, grep |
 | `read` | 0 | list, read |
-| `write` | 5 | edit, edit_lines, insert_lines, memory, multiedit, write |
+| `write` | 5 | design_note, design_viewports, edit, edit_lines, insert_lines, memory, multiedit, write |
 | `web` | 3 | webfetch, websearch |
 | `other` | 3 | Every other tool, MCP tools included |
 
@@ -147,10 +148,14 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuation turns |
 | `max_turn_output` | u32 | `32768` | 1024 | Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit |
 | `compaction_buffer` | u32 \| string | `20%` | - | Context reserved for compaction: token count or percent of the context window (e.g. "20%") |
+| `compaction_strategy` | string | `auto` | - | Compaction strategy: `auto` (snapcompact bitmap frames on vision models, LLM summary otherwise), `summarize`, or `snapcompact` |
 | `compaction_instructions` | String | `none` | - | Extra instructions appended to the compaction summary prompt |
 | `post_compaction_instructions` | String | `none` | - | Extra instructions the agent receives after any compaction (e.g. re-read plan.md) |
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
 | `rtk` | bool | `true` | - | Rewrite the model's bash commands with [rtk](https://github.com/rtk-ai/rtk) when it is installed |
+| `checkpoint` | bool | `false` | - | Save turn-end filesystem checkpoints outside Git repositories; Git projects use hidden per-turn snapshot refs automatically |
+| `context_notes` | bool | `false` | - | Give the agent a context_notes notebook that survives compaction, with reminders near the compaction threshold |
+| `cache_keepalive_secs` | u64 | `240` | - | Seconds between lightweight prompt-cache keepalive pings while waiting on non-sleep tools or background tasks (0 to disable) |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
 
 ### `provider`
@@ -301,6 +306,13 @@ maki.setup({
 | `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 | `timeout_secs` | integer | `120` | 5 | Kill the command after this many seconds. A call's `timeout` param overrides it. |
 
+### `plugins.batch`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
+| `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
+
 ### `plugins.code_execution`
 
 | Field | Type | Default | Min | Description |
@@ -315,6 +327,13 @@ maki.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `max_items` | integer | `10` | 1 | Rows the completion popup shows at once. |
+
+### `plugins.design`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `preview_port` | integer | `3000` | 1 | Local HTTP port assumed by design_preview. Pass url or port to override. |
+| `preview_timeout` | integer | `20` | 1 | Seconds to wait for the local preview to answer HTTP before stopping the managed process. |
 
 ### `plugins.edit`
 
@@ -347,11 +366,33 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `max_file_size_mb` | integer | `2` | 1 | Refuse to index files larger than this many MB. |
 
+### `plugins.lsp_speculate`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `command` | string | `""` | - | Override the LSP command for every file; quote argv with shell-words syntax, never shell syntax. |
+| `go_command` | string | `"gopls"` | - | Go LSP command, shell-words quoted; executed directly without a shell. |
+| `javascript_command` | string | `"typescript-language-server --stdio"` | - | JavaScript/JSX LSP command (not raw tsserver). |
+| `language_id` | string | `""` | - | Override the LSP language id; empty infers it from the file extension. |
+| `python_command` | string | `"pyright-langserver --stdio"` | - | Python LSP command, shell-words quoted; executed directly without a shell. |
+| `root` | string | `""` | - | Workspace root; empty uses the nearest .git ancestor or file directory. |
+| `rust_command` | string | `"rust-analyzer"` | - | Rust LSP command, shell-words quoted; executed directly without a shell. |
+| `timeout_ms` | integer | `30000` | 1 | Total speculation deadline in milliseconds. |
+| `typescript_command` | string | `"typescript-language-server --stdio"` | - | TypeScript/TSX LSP command (not raw tsserver). |
+
 ### `plugins.mistral`
 
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `responses_api` | boolean | `false` | - | Use the Responses API (/v1/responses) instead of chat completions (/v1/chat/completions). Off by default while the path is still being tested. |
+
+### `plugins.pwsh`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
+| `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
+| `timeout_secs` | integer | `120` | 5 | Maximum seconds per call, including queued time. A running command that times out kills the session. A call's `timeout` param overrides it. |
 
 ### `plugins.read`
 
@@ -366,6 +407,12 @@ maki.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `plugin_dev` | boolean | `true` | - | Offer the builtin maki-plugin-dev skill for writing maki plugins. |
+
+### `plugins.tabcomplete`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `max_items` | integer | `12` | 1 | Rows the path completion popup shows at once. |
 
 ### `plugins.task`
 

@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 23 built-in tools in this reference (22 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 35 built-in tools in this reference (34 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -25,6 +25,7 @@ Commands run in the session's working directory (see Environment) by default.
 | `background` | boolean | no |  | Run in the background. The result arrives as a message. Prefer for slow commands whose result your next step doesn't need. |
 | `command` | string | yes |  | The bash command to execute |
 | `description` | string | no |  | What the command does in 3-5 words, not the command itself |
+| `tail` | integer | no |  | Return only the last N output lines, retaining the full capture |
 | `timeout` | integer | no | 120 | Timeout in seconds |
 | `workdir` | string | no | cwd | Working directory |
 
@@ -149,7 +150,33 @@ Return a compact overview of a source file: imports, type definitions, function 
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `path` | string | yes | Absolute path to the file |
+| `path` | string | yes | Absolute path to a supported file or a directory |
+
+### `lsp_speculate` {#lsp_speculate}
+
+Diagnose a candidate line replacement with a real language server, entirely in memory. Never writes the file.
+
+**Permission:** `fs_read`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `end_line` | integer | yes | Last source line to replace (inclusive, 1-based). |
+| `file_path` | string | yes | Existing source file, absolute, cwd-relative, or ~/ path. |
+| `replacement_text` | string | yes | Whole-line candidate replacement; empty deletes the range. |
+| `start_line` | integer | yes | First source line to replace (inclusive, 1-based). |
+
+### `review_diff` {#review_diff}
+
+Write a compact, call-graph ordered review of a git change to a temp file and return its path, never the diff itself.
+
+**Permission:** `fs_read`
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `base` | string | no | HEAD | Base revision. |
+| `head` | string | no | worktree | Head revision, or worktree for the working tree including untracked non-ignored files. |
+| `path` | string | no | cwd | Directory inside the repository. |
+| `tests` | boolean | no | true | Include test symbols. |
 
 ### `view_image` {#view_image}
 
@@ -175,7 +202,7 @@ Executes multiple independent tool calls concurrently to reduce round-trips.
 
 ### `code_execution` {#code_execution}
 
-Execute Python in a sandbox where every tool is an async function.
+Execute the Monty Python subset in a sandbox where every tool is an async function, not CPython.
 
 **Permission:** undeclared
 
@@ -183,6 +210,41 @@ Execute Python in a sandbox where every tool is an async function.
 |-----------|------|----------|---------|-------------|
 | `code` | string | yes |  | Python code. Tools return strings, not objects, and you MUST await every call: `result = await read(path='/file', offset=1, limit=0)`. |
 | `timeout` | integer | no | 30 | Script execution timeout in seconds |
+
+### `computer` {#computer}
+
+Control the desktop: mouse, keyboard, screenshots, clipboard.
+
+**Permission:** `run`
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `action` | string | yes |  | One of: screenshot, mouse, keyboard, position, display, clipboard |
+| `amount` | integer | no | 3 | mouse scroll: clicks |
+| `axis` | string | no | vertical | mouse scroll: vertical \| horizontal |
+| `button` | string | no | left | mouse: left \| right \| middle |
+| `get` | boolean | no | true | clipboard: request text |
+| `image_path` | string | no |  | clipboard: PNG file to copy onto the clipboard |
+| `key` | string | no |  | keyboard: key name or combo, e.g. enter, ctrl+shift+s |
+| `mouse_action` | string | no |  | mouse: move \| click \| press \| release \| scroll |
+| `path` | string | no | maki state dir | File to write the screenshot to |
+| `text` | string | no |  | keyboard: literal text to type; clipboard: text to set |
+| `x` | integer | no |  | mouse move: absolute x; clipboard: unused |
+| `y` | integer | no |  | mouse move: absolute y |
+
+### `pwsh` {#pwsh}
+
+Execute a PowerShell command in a persistent session.
+
+**Permission:** `run`
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `command` | string | yes |  | The PowerShell command to execute |
+| `description` | string | no |  | Short description (3-5 words) of what the command does |
+| `reset` | boolean | no |  | Kill the persistent session first, discarding all state |
+| `tail` | integer | no |  | Return only the last N output lines, retaining the full capture |
+| `timeout` | integer | no | 120 | Timeout in seconds, including queued time |
 
 ### `question` {#question}
 
@@ -208,9 +270,9 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `background` | boolean | no | Run in the background. The result arrives as a message. Default to true unless your next step needs the result. Launch all in one batch. Never sleep or poll, end your turn when idle. |
+| `background` | boolean | no | Run in the background. Use ONLY when you have independent foreground work to do right now; use a blocking batch without background=true when waiting on all subagents. Never sleep or poll, end your turn when idle. |
 | `description` | string | yes | Short (3-5 words) description of the task |
-| `model_tier` | string | no | Model tier (optional, omit to use current model, capped at current tier):<br>- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.<br>- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.<br>- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits. |
+| `ledger` | string | no | Path to this task's ledger brief, usually .maki/orchestrate/<run>/tasks/<id>.md. Read it and the run's plan.md/notes.md before work. Record a compact handoff in your task file; read-only workers return it for the manager to record. |
 | `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
 | `prompt` | string | yes | Detailed task prompt for the agent |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
@@ -272,7 +334,40 @@ Load a skill that provides instructions and workflows for specific tasks.
 |-----------|------|----------|-------------|
 | `name` | string | yes | Name of the skill to load |
 
-## Web
+### `context_notes` {#context_notes}
+
+Read or replace the persistent context notebook for this session. Omit text to read; supply text to replace the whole notebook; empty string clears it. The notebook survives compaction and is re-injected into context. Keep it a compact index: task state, decisions, changed files, evidence, blockers, next steps — one line per item, no copied logs or file bodies. Cap 16 KiB.
+
+**Permission:** undeclared
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `text` | string | no | The whole new notebook. Omit to read the current one, pass "" to clear it |
+
+### `session_index` {#session_index}
+
+Search stored chat sessions without opening or resuming them.
+
+**Permission:** undeclared
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `limit` | integer | no | Max rows, default 20 for search or 30 when listing. |
+| `query` | string | no | Literal text to find, case-insensitive. Omit to list recent sessions. |
+| `scope` | string | no | Project scope: cwd (default) or all. |
+
+### `session_read` {#session_read}
+
+Read the newest normalized messages of a stored session, without opening or resuming it.
+
+**Permission:** undeclared
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `id` | string | yes | Stored session id or unique prefix. |
+| `last` | integer | no | Newest message count, default 4. |
+
+## Web & Design
 
 ### `webfetch` {#webfetch}
 
@@ -296,3 +391,70 @@ Search the web for real-time information using Exa AI.
 |-----------|------|----------|---------|-------------|
 | `num_results` | integer | no | 8 | Number of results to return |
 | `query` | string | yes |  | Search query |
+
+### `browser` {#browser}
+
+Drive a Chrome browser over the DevTools protocol.
+
+**Permission:** `net`
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `action` | string | yes |  | One of: open, snapshot, click, type, press, scroll, screenshot, viewport, eval, status, close |
+| `executable` | string | no |  | Chrome/Chromium binary path (action=open, default auto-discovered) |
+| `headless` | boolean | no | true, action=open | Launch without a window |
+| `height` | integer | no |  | CSS viewport height, paired with width (action=open/viewport) |
+| `index` | integer | no |  | Element index from the latest snapshot (action=click/type) |
+| `key` | string | no |  | Key to press, e.g. Enter (action=press) |
+| `mobile` | boolean | no | false, action=open/viewport | Emulate mobile layout |
+| `path` | string | no |  | File to write the PNG to (action=screenshot) |
+| `source` | string | no |  | JavaScript expression (action=eval) |
+| `text` | string | no |  | Text to type (action=type) |
+| `url` | string | no |  | URL to open (action=open) |
+| `width` | integer | no |  | CSS viewport width, paired with height (action=open/viewport) |
+| `x` | integer | no |  | Horizontal scroll pixels (action=scroll) |
+| `y` | integer | no |  | Vertical scroll pixels (action=scroll) |
+
+### `design_preview` {#design_preview}
+
+Start or reuse a local website preview using native managed processes. Auto-detects npm dev/start/serve scripts, or accepts a shell command. Returns only after the loopback HTTP URL answers without a server error. The process survives tool calls and stops on cancellation during startup, design_preview_stop, session end or plugin reload. Existing external servers are reused but never stopped. Startup errors include .maki/design/preview.log. Pass the server's actual port or URL. No port flag is injected into framework commands. For desktop applications use computer screenshots and view_image instead.
+
+**Permission:** `run`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `command` | string | no | Shell command to start the server. Default: detected npm script. |
+| `port` | integer | no | Port for the default URL. Does not change the command's listening port. |
+| `url` | string | no | Actual plain HTTP loopback URL to probe and open. Default: http://localhost:<preview_port>. |
+
+### `design_preview_stop` {#design_preview_stop}
+
+Stop the dev-server process tree started by design_preview. External servers are left running.
+
+**Permission:** `run`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+
+### `design_viewports` {#design_viewports}
+
+Read the saved responsive viewport matrix and design notes. Defaults: mobile 390x844, tablet 834x1112, desktop 1440x900. Pass viewports to replace and save the matrix in .maki/design/viewports.json. For each viewport use browser action=viewport (width, height, mobile), screenshot to a file, and view_image to inspect it. For native applications inspect computer screenshots instead of treating web viewports as desktop verification.
+
+**Permission:** `fs_write`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `path` | string | no | Managed viewport file path, supplied by the plugin. Omit. |
+| `viewports` | array | no | Optional replacement matrix saved for future iterations. |
+
+### `design_note` {#design_note}
+
+Append a design note with text and optional author, or omit text to read notes. Saved in .maki/design/notes.md across sessions. Human feedback remains available with design_viewports and /design-view.
+
+**Permission:** `fs_write`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `author` | string | no | Note author. Default: user. |
+| `path` | string | no | Managed notes file path, supplied by the plugin. Omit. |
+| `text` | string | no | Note to append. Omit to read notes. |

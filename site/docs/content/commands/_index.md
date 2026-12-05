@@ -17,11 +17,12 @@ Type `/` in the input box to open the command palette.
 | `/new` | Start a new session (! stops background tasks) |
 | `/fork` | Fork this session and switch to the copy |
 | `/help` | Show keybindings |
+| `/copy` | Select an agent response to copy to the clipboard |
 | `/usage` | Show token usage breakdown |
 | `/queue` | Remove items from queue |
 | `/model` | Switch model |
 | `/theme` | Switch color theme |
-| `/mcp` | Configure MCP servers |
+| `/mcp` | MCP servers; `auth <server>` starts an OAuth login |
 | `/login` | Authenticate with an LLM provider |
 | `/cd` | Change working directory |
 | `/btw` | Ask a quick question (no tools, no history pollution) |
@@ -33,15 +34,40 @@ Type `/` in the input box to open the command palette.
 | `/trust` | Trust this folder: load its project config and save project answers |
 | `/packupdate` | Update packages (++lockfile, ! skips review) |
 | `/packdel` | Remove undeclared packages (++all, or a name) |
+| `/review` | Explore call-graph diffs (`[source] [target]`), annotate changes, and send review notes to the agent |
+| `/checkpoint` | Toggle git-based checkpoints for this session |
+| `/copy` | Select an agent response to copy to the clipboard |
+| `/orchestrate` | Toggle ledger-based multi-agent mode, or `/orchestrate <objective>` to start |
+| `/design` | Toggle the native UI/UX design workflow. Accepts on, off or toggle. |
+| `/design-note` | Append human design feedback and notify the current session. |
+| `/design-view` | Show the preview URL, saved screenshots, viewport matrix, notes and dev-server log. |
 | `/memory` | View, edit, and delete memory files |
+| `/reflect` | Learn one concise project rule or edit guard from recent mistakes and fixes. Optionally include a correction. |
 | `/rename` | Rename the current session |
 | `/sessions` | Browse and switch sessions |
+| `/skills` | Browse skills, view details, and disable them |
 | `/tasks` | Browse and search tasks |
 | `/thinking` | Extended thinking: pick an effort level, or set one directly |
 
 ## Sessions
 
 Sessions run concurrently. `Ctrl+N` in `/sessions` starts a fresh session while the current one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. When a background session finishes or needs input, Maki flashes a note in the status bar. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session starts a fresh one and keeps the picker open. `/new` replaces the current session instead, which ends its turn and background tasks.
+
+To find earlier conversations without resuming them, ask the agent to use `session_index` and `session_read`. Search defaults to this project. `scope = "all"` includes other projects. Results exclude thinking and tool-result bodies. See [Tools](/docs/tools/#session_index).
+
+## Copying agent output
+
+`/copy` opens a searchable list of text responses in the current chat, newest first. Use the arrow keys to select a response, or type or paste to filter its preview. Press `Enter` to copy the full text, including Markdown and code fences. `Esc` or `Ctrl+C` closes without copying.
+
+User messages, thinking, tool output, and image-only responses are excluded. For a response still streaming, copying uses the text received so far. The command uses the same native clipboard and terminal OSC52 fallback as text selection.
+
+## Design
+
+`/design` or `Alt+G` toggles the design workflow. `/design on` and `/design off` set it explicitly. It preserves your identity and tone customizations and changes the workflow through a context update.
+
+For websites, the agent starts or reuses a local dev server, opens the native browser, and inspects screenshots at mobile, tablet and desktop sizes. Chrome, Chromium or Brave must be installed. No companion plugin, Node browser driver or Playwright installation is required. Native applications use the computer tool and fresh screenshots. Windows capture uses the native desktop backend, including multiple monitors.
+
+Use `/design-note <text>` to save feedback and `/design-view` to inspect the preview URL, notes, screenshots and log paths. Artifacts live under `.maki/design/`. The `design_preview_stop` tool stops only servers Maki started. Existing external servers are left running.
 
 ## Modes and toggles
 
@@ -119,11 +145,14 @@ Aliasing adds a name, so both stay in the palette. Any command works as a target
 
 `run_command` only runs what the calling plugin's grants cover. Your `init.lua` counts as a plugin, and its grants come from `~/.config/maki/plugin.toml` (see [plugin permissions](/docs/lua-api/#plugin-permissions)). Commands not listed here run for any plugin. A command sent with [`maki.ui.input_submit`](/docs/lua-api/#maki-ui-input_submit) follows the same rules.
 
-- Needs `fs_read`, `fs_write`: `/memory`.
-- Needs `fs_read`, `fs_write`, `net`, `run`, `env`, `agent`, `session_read`, `session_write`, `session_settings`: `/tasks`.
-- Needs `agent`: `/btw`.
+- Needs `fs_read`: `/review`.
+- Needs `fs_read`, `fs_write`: `/memory`, `/skills`.
+- Needs `fs_read`, `fs_write`, `net`, `run`, `env`, `agent`, `session_read`, `session_write`, `session_settings`: `/reflect`, `/tasks`.
+- Needs `fs_read`, `fs_write`, `net`, `run`, `session_write`: `/design`, `/design-note`, `/design-view`.
+- Needs `agent`: `/btw`, `/orchestrate`.
 - Needs `agent`, `session_write`: `/compact`, custom commands, MCP prompts.
-- Needs `session_write`: `/new`, `/fork`.
+- Needs `session_read`: `/copy`, `/copy`.
+- Needs `session_write`: `/new`, `/fork`, `/checkpoint`.
 - Needs `session_write`, `session_settings`: `/rename`, `/sessions`.
 - Needs `session_settings`: `/model`, `/cd`, `/fast`, `/workflow`, `/thinking`.
 - Needs what its owner holds: every other plugin command, as described below.
