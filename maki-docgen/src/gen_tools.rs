@@ -36,12 +36,14 @@ pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
             "glob",
             "grep",
             "index",
+            "lsp_speculate",
+            "review_diff",
             "view_image",
         ],
     ),
     (
         "Execution & Control",
-        &["batch", "code_execution", "question"],
+        &["batch", "code_execution", "computer", "pwsh", "question"],
     ),
     (
         "Agent & Knowledge",
@@ -52,9 +54,23 @@ pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
             "todo_write",
             "memory",
             "skill",
+            "context_notes",
+            "session_index",
+            "session_read",
         ],
     ),
-    ("Web", &["webfetch", "websearch"]),
+    (
+        "Web & Design",
+        &[
+            "webfetch",
+            "websearch",
+            "browser",
+            "design_preview",
+            "design_preview_stop",
+            "design_viewports",
+            "design_note",
+        ],
+    ),
 ];
 
 struct Param {

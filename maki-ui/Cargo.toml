@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+logidiff = { workspace = true }
 maki-agent = { workspace = true }
 maki-config = { workspace = true }
 maki-otel = { workspace = true }
@@ -50,7 +51,7 @@ arboard = { workspace = true, features = ["wayland-data-control"] }
 rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 test-case = { workspace = true }

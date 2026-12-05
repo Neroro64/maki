@@ -37,6 +37,40 @@ A resumed session keeps its prompt across Maki upgrades, as long as the upgrade 
 
 A request carries at most 100 images. Past that, Maki replaces the oldest 25 with a note at once, so the cache breaks once per 25 images rather than on every one.
 
+## Parallel task handoffs
+
+The default coordination policy reuses the experimental `/orchestrate` ledger
+for multi-worker implementation. Small tasks and read-only research do not need
+a ledger. Each run lives under `.maki/orchestrate/<run>/`:
+
+- The manager owns `plan.md`: task IDs, dependencies, file ownership, acceptance
+  criteria, status, and one verification owner per worktree.
+- The manager owns `notes.md` for shared decisions and findings.
+- Each worker owns `tasks/<id>.md`, containing its brief and compact handoff.
+  Read-only workers return their handoff for the manager to record.
+
+The `task` tool accepts a `ledger` path so a fresh worker can read established
+findings instead of rediscovering them. Independent tasks can run together.
+Background execution is available by default and requires `background = true`.
+Use it when the manager has independent work. Otherwise, a blocking batch waits
+for the ready tasks together.
+
+Workers sharing a worktree leave builds, tests, and formatters to the assigned
+verification owner after edits settle. These are agent instructions, not a
+runtime scheduler or filesystem lock.
+
+## Command result captures
+
+When `bash` or `pwsh` shortens output, including through the tool's `tail`
+parameter, it reports a `Full output` path and explicit exit status. Interrupted
+commands retain nonempty partial output too. Read the capture instead of
+repeating a build or test for its diagnostics. Use runner loggers or result
+artifacts for details the runner does not print.
+
+Captures are private, uniquely named OS-temp logs. They survive session shutdown
+until the OS or user removes them. Complete successful output needs no capture
+and stays unchanged for programmatic consumers.
+
 ## Plugin prompt overrides
 
 Plugins can replace a named prompt section or a complete template with
@@ -68,7 +102,7 @@ instructions are appended to a complete replacement.
 | `plan` | Plan entry update |
 
 Sections are `identity`, `tone`, `objectivity`, `tool_usage`, `efficient_tools`,
-`conventions`, `completion`, and `after_instructions`. A section must occur in
+`coordination`, `conventions`, `completion`, and `after_instructions`. A section must occur in
 the selected template. A known section absent from an explicit target is
 ignored with a warning. Research and general prompts also have identity and
 tone sections. Omitting `prompt` in `set_prompt` targets only `system`.
@@ -147,7 +181,31 @@ maki.setup({
 })
 ```
 
-An empty `files` list skips every project instruction file, and `AGENTS.local.md` still loads. An `overrides` entry matches by `path` (a glob against the project root) or by `remote` (a glob against the project's git remotes, normalized to `host/path`); an entry with neither matches every project. The first matching entry wins, and one that sets no `files` still ends the search. See [configuration](/docs/configuration/#instructions).
+An empty `files` list skips the configured project instruction files. `AGENTS.local.md` and learned `.maki/rules.md` still load. An `overrides` entry matches by `path` (a glob against the project root) or by `remote` (a glob against the project's git remotes, normalized to `host/path`); an entry with neither matches every project. The first matching entry wins, and one that sets no `files` still ends the search. See [configuration](/docs/configuration/#instructions).
+
+## Learning from corrections
+
+Run `/reflect` after correcting a mistake and applying its working fix. Optional
+arguments describe the correction, for example `/reflect use std::path::Path,
+not std::bad::Path`. A rewind preserves a compact discarded trajectory for the
+same session, so a later reflection can include the rejected attempt.
+
+The configured weak model tier sees bounded failure, correction, and final-source
+snippets. It proposes one operational rule or a regex/tree-sitter guard. Maki
+rejects unsupported patterns, ungrounded examples, platitudes, and over-budget
+rules before saving. A guard must match the failed example and accept the fix.
+
+Behavioral rules append to `.maki/rules.md` and reach the current session through
+an append-only notice. Later sessions load them beside project instructions.
+Each rule is limited to 40 words and 240 UTF-8 bytes. The file has a total budget
+of 512 estimated tokens.
+
+Guards live in `.maki/guards.lua` as versioned JSON inside a Lua string literal.
+The file is parsed as data, never executed. Built-in edit and write paths reject
+new matches before changing files, including after concurrent AST reconciliation.
+Unchanged baseline matches do not block unrelated edits. Invalid stored policy
+fails closed. Shell commands and direct plugin filesystem calls do not use this
+pre-write seam.
 
 ## Four places to put knowledge
 
@@ -199,6 +257,47 @@ On a large repository the first index walk takes a moment. The popup shows `scan
 
 Plugins can add their own entries to the popup, such as issues after `#` or people after `@`. See [completion sources](/docs/hooks/#completion-sources).
 
+## Completing a path with `Tab`
+
+The `@` popup searches the file index. `Tab` completes the path you are typing, so you can point at a file by its real path without leaving the keyboard. Put the caret in a path token and press `Tab`:
+
+```
+> read F:/Some
+       ╭─────────────────────────────────╮
+       │ F:/SomeApp/                     │
+       │ F:/SomeLib/                     │
+       ╰ ↑/↓ move  Tab insert  Esc close ╯
+```
+
+`Tab` lists the folder the token points at when the token looks like a path, and toggles plan mode when it does not. A token counts as a path when it has a separator, a leading `~`, a leading `.`, a leading `/`, or a drive letter. Directories come first, each with a trailing `/`. `~/` is your home, `./` and `../` are relative to the session's working directory, and `F:/` is a Windows drive root.
+
+| Key | Action |
+|-----|--------|
+| `↓`, `Ctrl+N` | Next row |
+| `↑`, `Ctrl+P` | Previous row |
+| `Tab`, `Enter` | Insert the highlighted entry |
+| `Esc` | Close the popup |
+
+While the popup is up it takes these keys, so `Tab` inserts a row rather than toggling mode. The popup closes when you move the caret out of the token, edit the input, switch sessions, or switch the focused task. The plugin is on by default, and its options are under `plugins.tabcomplete` in [configuration](/docs/configuration/).
+
+## Rewinding chat and code
+
+Press `Esc` twice while idle to select an earlier prompt. `Enter` restores chat
+and code. `Tab` restores chat only. The selected prompt returns to the input
+for revision.
+
+Before a file-writing or shell tool runs, Maki saves the working tree under
+`refs/maki/snapshots/<session-id>/<turn-id>` in the project repository. These
+commits do not move `HEAD` or enter branch history. A full rewind restores the
+original Git index as well as file contents, preserving staged changes and
+pre-existing untracked files. It removes recorded session-created files and
+prunes later snapshot refs. It does not run a blanket `git clean`.
+
+Restoration waits for active file mutations. Tasks from the discarded timeline
+cannot write afterward. A failed restoration leaves the chat unchanged. Outside
+a Git repository, filesystem rewind requires the existing checkpoint option.
+
+
 ## When the window fills
 
 Long sessions eventually approach the model's context limit. Maki reserves a slice of the window (`agent.compaction_buffer`, default 20%) and before running out it summarizes the older turns and continues from the summary. `/compact` triggers it early, `/compact keep the repro steps` steers that one summary, `/usage` shows where the tokens went, and `agent.compaction_instructions` steers every summary. The [compaction tier](/docs/providers/) model writes the summary when one is set. If the summary comes back empty twice, the session stays as it was.
@@ -241,5 +340,20 @@ To stop a task, open `/tasks`, select it, and press Ctrl+S. The parent still get
 `/tasks` lists the session's jobs that a plugin started with `shared = true`, running ones first and exited ones after them. Ctrl+S kills a running one the same way; Ctrl+R filters the jobs down to the running ones.
 
 Background and blocking tasks share `plugins.task.max_concurrent`. Plan mode still blocks its file writes. [Background Tasks](/docs/background-tasks/) covers permission prompts, what stops a task, and headless runs.
+
+### Concurrent edits
+
+Task subagents acquire qualified AST symbol locks before built-in edits. Two
+tasks can change different functions or methods in one file. Maki reconciles
+their cached read baselines by symbol, so line-count changes in one function do
+not redirect another task's numbered edit. A conflicting edit reports the
+holder, task intent, symbol, and path before writing.
+
+Locks last until the task completes, stops, or is rewound. Structural changes,
+ambiguous declarations, and unsupported languages conservatively lock the whole
+file. Whole-file writes retain strict stale-read checks. Main-agent edits check
+active task claims but do not retain their own symbol locks. These claims cover
+the built-in edit and write tools, not arbitrary shell commands or external
+editors.
 
 Related: [Token Economy](/docs/token-economy/) for why all this frugality exists, [Configuration](/docs/configuration/) for the knobs.

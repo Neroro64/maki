@@ -16,11 +16,13 @@ use crossterm::ExecutableCommand;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::cursor::{SetCursorStyle, Show};
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 #[cfg(not(windows))]
-use crossterm::event::{DisableFocusChange, EnableFocusChange};
+use crossterm::event::{
+    DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
+};
 use crossterm::terminal::{
     self, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -50,6 +52,10 @@ const PROGRAM_STATUS_ID_PUNCTUATION: &str = "_.+-";
 const TMUX_PANE_VAR: &str = "TMUX_PANE";
 const SCREEN_WINDOW_VAR: &str = "WINDOW";
 const HERDR_TERM_PROGRAM: &str = "herdr";
+#[cfg(windows)]
+const ENABLE_WIN32_INPUT: &str = "\u{1b}[?9001h";
+#[cfg(windows)]
+const DISABLE_WIN32_INPUT: &str = "\u{1b}[?9001l";
 
 static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
@@ -537,6 +543,11 @@ impl TerminalGuard {
         }));
         write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
         stdout().execute(EnableBracketedPaste)?;
+        #[cfg(windows)]
+        write_sequence(ENABLE_WIN32_INPUT)?;
+        // Windows: mouse reports leak into the input as raw text under WezTerm,
+        // so mouse capture stays off there.
+        #[cfg(not(windows))]
         stdout().execute(EnableMouseCapture)?;
         enable_focus_change();
         push_keyboard_enhancement();
@@ -551,6 +562,8 @@ impl Drop for TerminalGuard {
         pop_terminal_modes();
         stderr::unmute();
         ratatui::restore();
+        #[cfg(windows)]
+        flush_console_input();
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "terminal restored"
@@ -589,6 +602,29 @@ pub(crate) fn teardown() {
     stdout().flush().ok();
 }
 
+/// Win32 input mode is on for the whole session, so the release of the very
+/// key the user pressed to quit (Ctrl+C's key-up) is generated as its
+/// `ESC [ vk;scan;3;mods;state;codepoint _` report, queued behind the quit
+/// key we already consumed. Raw mode comes off before that report is read,
+/// so the shell's first read gets the raw escape bytes and prints them at the
+/// prompt. Discard the queued input at the same moment the mode sequences are
+/// sent: echo is still off, so the drop is silent, and a report generated
+/// after `?9001l` lands is a plain key release, which produces no text.
+#[cfg(windows)]
+fn flush_console_input() {
+    use windows_sys::Win32::System::Console::{
+        FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
+    };
+
+    // Safety: the handle comes from GetStdHandle and is passed to a call that
+    // only discards queued input records. Both calls fail on their own when
+    // stdin is not a console, which is logged below.
+    let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if unsafe { FlushConsoleInputBuffer(stdin) } == 0 {
+        tracing::debug!("could not flush the console input buffer");
+    }
+}
+
 /// Set once a shape was sent. xterm takes the reset for a blinking block, so
 /// a terminal nobody changed the shape of must not be sent one on exit.
 static CURSOR_STYLED: AtomicBool = AtomicBool::new(false);
@@ -621,7 +657,12 @@ fn pop_terminal_modes() {
     }
     stdout().execute(Show).ok();
     stdout().execute(PopKeyboardEnhancementFlags).ok();
+    #[cfg(windows)]
+    write_sequence(DISABLE_WIN32_INPUT).ok();
+    #[cfg(windows)]
+    flush_console_input();
     disable_focus_change();
+    #[cfg(not(windows))]
     stdout().execute(DisableMouseCapture).ok();
     stdout().execute(DisableBracketedPaste).ok();
 }
@@ -631,6 +672,9 @@ pub(crate) fn resume(terminal: &mut ratatui::DefaultTerminal) {
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
     stdout().execute(EnterAlternateScreen).ok();
     stdout().execute(EnableBracketedPaste).ok();
+    #[cfg(windows)]
+    write_sequence(ENABLE_WIN32_INPUT).ok();
+    #[cfg(not(windows))]
     stdout().execute(EnableMouseCapture).ok();
     enable_focus_change();
     terminal::enable_raw_mode().ok();

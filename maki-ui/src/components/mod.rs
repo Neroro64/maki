@@ -20,6 +20,7 @@ pub(crate) mod permissions_picker;
 pub(crate) mod plan_form;
 pub(crate) mod progress_bar;
 pub mod queue_panel;
+pub(crate) mod review;
 pub(crate) mod rewind_picker;
 pub(crate) mod scrollbar;
 pub(crate) mod search_modal;
@@ -319,6 +320,7 @@ pub enum Action {
     RefreshUsage,
     Compact(Option<String>),
     ToggleMcp(String, bool),
+    AuthMcp(String),
     OpenEditor(PathBuf),
     /// A URL to open in the user's browser, e.g. a provider's keys page.
     OpenUrl(String),

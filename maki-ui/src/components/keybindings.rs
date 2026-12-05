@@ -80,8 +80,19 @@ pub mod key {
     pub const FILE_PICKER: Bind = ctrl_bind!("S");
     pub const OPEN_EDITOR: Bind = ctrl_bind!("O");
     pub const PLAN_TOGGLE: Bind = ctrl_bind!("T");
-    pub const MODEL_PICKER: Bind = ctrl_bind!("L");
+    pub const MODEL_PICKER: Bind = ctrl_bind!("M");
+    pub const MODEL_PREVIOUS: Bind = Bind {
+        code: KeyCode::Char('['),
+        modifiers: KeyModifiers::CONTROL,
+        label: mod_key!("["),
+    };
+    pub const MODEL_NEXT: Bind = Bind {
+        code: KeyCode::Char(']'),
+        modifiers: KeyModifiers::CONTROL,
+        label: mod_key!("]"),
+    };
     pub const REFRESH: Bind = ctrl_bind!("R");
+    pub const HISTORY_SEARCH: Bind = ctrl_bind!("R");
     pub const SUSPEND: Bind = ctrl_bind!("Z");
     pub const DELETE: Bind = ctrl_bind!("D");
     pub const KILL_LINE: Bind = ctrl_bind!("K");
@@ -272,6 +283,16 @@ pub const KEYBINDS: &[Keybind] = &[
     single(key::OPEN_EDITOR.label, "Open plan in editor", Ctx::General),
     single(key::PLAN_TOGGLE.label, "Toggle plan panel", Ctx::General),
     single(key::MODEL_PICKER.label, "Model picker", Ctx::General),
+    single(
+        key::MODEL_PREVIOUS.label,
+        "Cycle model tier backward (strong, medium, weak)",
+        Ctx::General,
+    ),
+    single(
+        key::MODEL_NEXT.label,
+        "Cycle model tier forward (weak, medium, strong)",
+        Ctx::General,
+    ),
     single(key::SUSPEND.label, "Suspend process", Ctx::General).on(Platform::UnixOnly),
     single("Enter", "Submit prompt", Ctx::Editing),
     kb(
@@ -282,7 +303,11 @@ pub const KEYBINDS: &[Keybind] = &[
         "Newline",
         Ctx::Editing,
     ),
-    single("Tab", "Switch between plan and build", Ctx::Editing),
+    single(
+        "Tab",
+        "Switch between plan and build, complete path",
+        Ctx::Editing,
+    ),
     single("/command", "Open command palette", Ctx::Editing),
     kb(
         KeyLabel::MacAlt(key::DELETE_WORD.label, "⌥⌫"),
@@ -322,6 +347,11 @@ pub const KEYBINDS: &[Keybind] = &[
     single(key::SCROLL_TOP.label, "Scroll to top", Ctx::Editing),
     single(key::SCROLL_BOTTOM.label, "Scroll to bottom", Ctx::Editing),
     single(key::POP_QUEUE.label, "Pop queue", Ctx::Editing),
+    single(
+        key::HISTORY_SEARCH.label,
+        "Reverse search input history",
+        Ctx::Editing,
+    ),
     single("Esc Esc", "Rewind", Ctx::Editing),
     single(
         key::EDIT_INPUT.label,
@@ -361,6 +391,16 @@ pub const KEYBINDS: &[Keybind] = &[
         KeyLabel::Alt(key::SCROLL_HALF_UP.label, key::SCROLL_HALF_DOWN.label),
         "Scroll half page up / down",
         Ctx::Picker,
+    ),
+    single(
+        "Enter",
+        "Rewind chat and code to the selected prompt",
+        Ctx::RewindPicker,
+    ),
+    single(
+        "Tab",
+        "Rewind chat only to the selected prompt",
+        Ctx::RewindPicker,
     ),
     single(
         key::FORK.label,
