@@ -16,13 +16,11 @@ use crossterm::ExecutableCommand;
 use crossterm::clipboard::CopyToClipboard;
 use crossterm::cursor::{SetCursorStyle, Show};
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 #[cfg(not(windows))]
-use crossterm::event::{
-    DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
-};
+use crossterm::event::{DisableFocusChange, EnableFocusChange};
 use crossterm::terminal::{
     self, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -545,9 +543,6 @@ impl TerminalGuard {
         stdout().execute(EnableBracketedPaste)?;
         #[cfg(windows)]
         write_sequence(ENABLE_WIN32_INPUT)?;
-        // Windows: mouse reports leak into the input as raw text under WezTerm,
-        // so mouse capture stays off there.
-        #[cfg(not(windows))]
         stdout().execute(EnableMouseCapture)?;
         enable_focus_change();
         push_keyboard_enhancement();
@@ -662,7 +657,6 @@ fn pop_terminal_modes() {
     #[cfg(windows)]
     flush_console_input();
     disable_focus_change();
-    #[cfg(not(windows))]
     stdout().execute(DisableMouseCapture).ok();
     stdout().execute(DisableBracketedPaste).ok();
 }
@@ -674,7 +668,6 @@ pub(crate) fn resume(terminal: &mut ratatui::DefaultTerminal) {
     stdout().execute(EnableBracketedPaste).ok();
     #[cfg(windows)]
     write_sequence(ENABLE_WIN32_INPUT).ok();
-    #[cfg(not(windows))]
     stdout().execute(EnableMouseCapture).ok();
     enable_focus_change();
     terminal::enable_raw_mode().ok();
