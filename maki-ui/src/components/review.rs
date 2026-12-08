@@ -7,7 +7,7 @@ use std::thread;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use logidiff::git::{BINARY_SOURCE_PREFIX, WORKTREE, is_worktree};
 use logidiff::highlight::DiffPalette;
-use logidiff::ui::{self, App, Focus, build_help_lines};
+use logidiff::ui::{self, AnnotationMarker, App, Focus, build_help_lines};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::Style;
@@ -42,6 +42,7 @@ const MIN_WIDTH: u16 = 40;
 const MIN_HEIGHT: u16 = 12;
 const MODAL_PERCENT: u16 = 90;
 const SNIPPET_CONTEXT: usize = 2;
+const ANNOTATION_PREVIEW_CHARS: usize = 40;
 const EDITOR_CONTEXT_HEIGHT: u16 = 3;
 const EDITOR_MIN_HEIGHT: u16 = 3;
 const REVIEW_HELP: &str = "v select · c annotate · a notes · s send · Tab pane · j/k move · Enter/z expand · X/E all · / search · n/p matches · ? help · q close";
@@ -134,6 +135,7 @@ struct Location {
 
 #[derive(Clone)]
 struct Context {
+    node_key: String,
     file: String,
     symbol: String,
     base_label: String,
@@ -232,6 +234,7 @@ impl Review {
                 app.detail_cursor = Some(0);
                 self.theme_gen = Some(theme::generation());
                 self.app = Some(app);
+                self.sync_annotations();
             }
             Err(message) => self.status = Some(message),
         }
@@ -246,6 +249,7 @@ impl Review {
         self.annotations.clear();
         self.selected = 0;
         self.status = None;
+        self.sync_annotations();
         self.close();
     }
 
@@ -435,6 +439,7 @@ impl Review {
                 if self.selected < self.annotations.len() {
                     self.annotations.remove(self.selected);
                     self.selected = self.selected.min(self.annotations.len().saturating_sub(1));
+                    self.sync_annotations();
                 }
             }
             KeyCode::Char('s') => return self.submit(),
@@ -465,6 +470,32 @@ impl Review {
             self.annotations.push(annotation);
         }
         self.status = None;
+        self.sync_annotations();
+    }
+
+    fn sync_annotations(&mut self) {
+        let Some(app) = &mut self.app else {
+            return;
+        };
+        app.annotations = self
+            .annotations
+            .iter()
+            .enumerate()
+            .map(|(index, annotation)| AnnotationMarker {
+                node_key: annotation.context.node_key.clone(),
+                old_lines: annotation
+                    .context
+                    .before
+                    .as_ref()
+                    .map(|loc| (loc.line, loc.end_line)),
+                new_lines: annotation
+                    .context
+                    .after
+                    .as_ref()
+                    .map(|loc| (loc.line, loc.end_line)),
+                label: annotation_marker_label(index, &annotation.text),
+            })
+            .collect();
     }
 
     fn submit(&mut self) -> Option<ReviewAction> {
@@ -606,6 +637,7 @@ impl Review {
                 .join("\n");
         }
         Some(Context {
+            node_key: row.key.clone(),
             file: node.file.clone(),
             symbol: node.name.clone(),
             base_label,
@@ -827,6 +859,17 @@ impl Context {
     }
 }
 
+fn annotation_marker_label(index: usize, text: &str) -> String {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    let mut chars = first_line.chars();
+    let preview: String = chars.by_ref().take(ANNOTATION_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("#{} {preview}…", index + 1)
+    } else {
+        format!("#{} {preview}", index + 1)
+    }
+}
+
 fn modal(title: &str) -> Modal<'_> {
     Modal {
         title,
@@ -874,6 +917,7 @@ mod tests {
 
     fn context() -> Context {
         Context {
+            node_key: logidiff::analysis::node_key(FILE, SYMBOL),
             file: FILE.into(),
             symbol: SYMBOL.into(),
             base_label: super::DEFAULT_BASE.into(),
@@ -1008,6 +1052,78 @@ mod tests {
 
         review.handle_key(key(KeyCode::Esc));
         assert!(!review.open);
+    }
+
+    #[test]
+    fn annotations_mark_diff_lines_and_tree_symbols() {
+        let analysis = logidiff::analysis::analyze(&logidiff::analysis::Inputs {
+            files: vec![(
+                "src/app.rs".into(),
+                Some("fn run() {\n    let a = 1;\n    let b = 2;\n}\n".into()),
+                Some("fn run() {\n    let a = 10;\n    let b = 20;\n}\n".into()),
+            )],
+            extra_head: vec![],
+            include_tests: true,
+        });
+        let roots = analysis.entry_points.clone();
+        let mut app = logidiff::ui::App::new(analysis, roots, false);
+        app.focus = logidiff::ui::Focus::Detail;
+        let annotated_row = app
+            .detail_anchors
+            .iter()
+            .position(|anchor| anchor.as_ref().is_some_and(|a| a.new_line == Some(2)))
+            .expect("line 2 anchor");
+        app.detail_cursor = Some(annotated_row);
+
+        let mut review = Review {
+            open: true,
+            app: Some(app),
+            ..Review::default()
+        };
+
+        review.handle_key(key(KeyCode::Char('c')));
+        review.handle_paste("check this value");
+        review.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                review.view(frame);
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("[1 note]"), "tree symbol should show note count");
+        assert!(text.contains("┃"), "diff panel should mark annotated line");
+        assert!(
+            text.contains("[#1 check this value]"),
+            "diff panel should show annotation label"
+        );
+
+        review.handle_key(key(KeyCode::Char('a')));
+        review.handle_key(key(KeyCode::Char('d')));
+        review.handle_key(key(KeyCode::Esc));
+
+        terminal
+            .draw(|frame| {
+                review.view(frame);
+            })
+            .unwrap();
+        let after_delete: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(!after_delete.contains("[1 note]"));
+        assert!(!after_delete.contains("┃"));
+        assert!(!after_delete.contains("[#1 check this value]"));
     }
 
     #[test]

@@ -30,6 +30,14 @@ pub struct DiffAnchor {
     pub new_line: Option<usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotationMarker {
+    pub node_key: String,
+    pub old_lines: Option<(usize, usize)>,
+    pub new_lines: Option<(usize, usize)>,
+    pub label: String,
+}
+
 #[derive(Clone)]
 struct CachedDetail {
     lines: Vec<Line<'static>>,
@@ -79,6 +87,7 @@ pub struct App {
     pub detail: Vec<Line<'static>>,
     pub detail_anchors: Vec<Option<DiffAnchor>>,
     pub detail_gap_indices: Vec<Option<usize>>,
+    pub annotations: Vec<AnnotationMarker>,
     last_detail_key: Option<String>,
     detail_cache: HashMap<String, CachedDetail>,
 }
@@ -120,6 +129,7 @@ impl App {
             detail: vec![],
             detail_anchors: vec![],
             detail_gap_indices: vec![],
+            annotations: vec![],
             last_detail_key: None,
             detail_cache: HashMap::new(),
         };
@@ -1372,6 +1382,18 @@ impl App {
     }
 }
 
+fn marker_matches_anchor(marker: &AnnotationMarker, anchor: &DiffAnchor) -> bool {
+    let old_hit = match (marker.old_lines, anchor.old_line) {
+        (Some((start, end)), Some(line)) => (start..=end).contains(&line),
+        _ => false,
+    };
+    let new_hit = match (marker.new_lines, anchor.new_line) {
+        (Some((start, end)), Some(line)) => (start..=end).contains(&line),
+        _ => false,
+    };
+    old_hit || new_hit
+}
+
 fn line_matches(line: &Line, ascii_lower_query: &str) -> bool {
     line.to_string()
         .to_ascii_lowercase()
@@ -1496,6 +1518,10 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
 
     // left: tree
     let hits: HashSet<&str> = app.search_matches.iter().map(String::as_str).collect();
+    let mut tree_note_counts: HashMap<&str, usize> = HashMap::new();
+    for marker in &app.annotations {
+        *tree_note_counts.entry(marker.node_key.as_str()).or_insert(0) += 1;
+    }
     let items: Vec<ListItem> = app
         .rows
         .iter()
@@ -1569,6 +1595,19 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
                     ));
                 }
                 row_spans.push(Span::styled(shown_name, name_style));
+                if let Some(&count) = tree_note_counts.get(r.key.as_str()) {
+                    let badge = if count == 1 {
+                        "  [1 note]".to_string()
+                    } else {
+                        format!("  [{count} notes]")
+                    };
+                    row_spans.push(Span::styled(
+                        badge,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
                 if r.shared_callers.len() >= 2 {
                     row_spans.push(Span::styled(
                         format!(
@@ -1653,6 +1692,35 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
     app.detail_scroll = app.detail_scroll.min(app.max_detail_scroll());
     let end = (app.detail_scroll + app.detail_viewport).min(app.detail.len());
     let query = app.detail_query.to_ascii_lowercase();
+    let current_markers: Vec<&AnnotationMarker> = app
+        .selected_key()
+        .map(|key| {
+            app.annotations
+                .iter()
+                .filter(|m| m.node_key == *key)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut labels_by_row: HashMap<usize, Vec<&str>> = HashMap::new();
+    let mut any_annotated_row = false;
+    if !current_markers.is_empty() {
+        for marker in &current_markers {
+            if let Some(first_row) = app.detail_anchors.iter().position(|anchor| {
+                anchor
+                    .as_ref()
+                    .is_some_and(|a| marker_matches_anchor(marker, a))
+            }) {
+                any_annotated_row = true;
+                labels_by_row
+                    .entry(first_row)
+                    .or_default()
+                    .push(marker.label.as_str());
+            }
+        }
+    }
+    let marker_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
     let visible: Vec<Line<'_>> = app.detail[app.detail_scroll..end]
         .iter()
         .enumerate()
@@ -1663,22 +1731,37 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
                     let anchor = app.detail_selection.unwrap_or(cursor);
                     (anchor.min(cursor)..=anchor.max(cursor)).contains(&row)
                 });
+            let is_annotated = any_annotated_row
+                && app
+                    .detail_anchors
+                    .get(row)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|a| current_markers.iter().any(|m| marker_matches_anchor(m, a)));
             let line = highlight_matches(line, &query);
-            Line::from(
-                line.spans
-                    .into_iter()
-                    .map(|span| {
-                        Span::styled(
-                            span.content,
-                            if selected {
-                                span.style.add_modifier(Modifier::REVERSED)
-                            } else {
-                                span.style
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            let mut spans = Vec::with_capacity(line.spans.len() + 2);
+            if any_annotated_row {
+                spans.push(if is_annotated {
+                    Span::styled("┃ ", marker_style)
+                } else {
+                    Span::raw("  ")
+                });
+            }
+            for span in line.spans {
+                spans.push(Span::styled(
+                    span.content,
+                    if selected {
+                        span.style.add_modifier(Modifier::REVERSED)
+                    } else {
+                        span.style
+                    },
+                ));
+            }
+            if let Some(labels) = labels_by_row.get(&row) {
+                for label in labels {
+                    spans.push(Span::styled(format!("  [{label}]"), marker_style));
+                }
+            }
+            Line::from(spans)
         })
         .collect();
     let para = Paragraph::new(visible)
