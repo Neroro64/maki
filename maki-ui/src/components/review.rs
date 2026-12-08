@@ -341,7 +341,11 @@ impl Review {
         if self.show_annotations {
             return self.handle_annotation_key(key.code);
         }
-        if self.app.as_ref().is_some_and(|app| app.search_active) {
+        if self
+            .app
+            .as_ref()
+            .is_some_and(|app| app.search_active || app.detail_search_active)
+        {
             if let Some(app) = &mut self.app {
                 app.handle_event(key);
             }
@@ -653,10 +657,12 @@ impl Review {
             );
         }
         let footer = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
-        let searching = self
-            .app
-            .as_ref()
-            .is_some_and(|app| app.search_active || !app.search_query.is_empty());
+        let searching = self.app.as_ref().is_some_and(|app| {
+            app.search_active
+                || !app.search_query.is_empty()
+                || app.detail_search_active
+                || (app.focus == Focus::Detail && !app.detail_query.is_empty())
+        });
         if !searching {
             let message = self.status.as_ref().map_or_else(
                 || format!(" {} notes · {REVIEW_HELP}", self.annotations.len()),
@@ -943,6 +949,63 @@ mod tests {
         let app = review.app.as_ref().unwrap();
         assert!(!app.search_active);
         assert!(app.search_query.is_empty());
+        review.handle_key(key(KeyCode::Esc));
+        assert!(!review.open);
+    }
+
+    #[test]
+    fn detail_search_shows_prompt_and_stays_open_through_escape_and_typing() {
+        let analysis = logidiff::analysis::analyze(&logidiff::analysis::Inputs {
+            files: vec![(
+                "src/app.rs".into(),
+                Some("fn run() { let query = 1; }\n".into()),
+                Some("fn run() { let query = 2; }\n".into()),
+            )],
+            extra_head: vec![],
+            include_tests: true,
+        });
+        let roots = analysis.entry_points.clone();
+        let mut app = logidiff::ui::App::new(analysis, roots, false);
+        app.focus = logidiff::ui::Focus::Detail;
+        let mut review = review();
+        review.app = Some(app);
+
+        for code in [
+            KeyCode::Char('/'),
+            KeyCode::Char('q'),
+            KeyCode::Char('u'),
+            KeyCode::Char('e'),
+            KeyCode::Char('r'),
+            KeyCode::Char('y'),
+        ] {
+            review.handle_key(key(code));
+        }
+        assert!(review.open);
+        let app = review.app.as_ref().unwrap();
+        assert!(app.detail_search_active);
+        assert_eq!(app.detail_query, "query");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| {
+                review.view(frame);
+            })
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("diff search: 'query'"));
+
+        review.handle_key(key(KeyCode::Esc));
+        assert!(review.open);
+        let app = review.app.as_ref().unwrap();
+        assert!(!app.detail_search_active);
+        assert!(app.detail_query.is_empty());
+
         review.handle_key(key(KeyCode::Esc));
         assert!(!review.open);
     }
