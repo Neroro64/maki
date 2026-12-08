@@ -370,8 +370,8 @@ fn ctrl_r_search_typing_filters_and_esc_gives_the_draft_back() {
     type_text(&mut app, "?nomatch");
     assert_eq!(
         app.input_box.buffer.value(),
-        SEARCH_HISTORY[0],
-        "no match keeps the screen"
+        "",
+        "no match clears the input"
     );
 
     press(&mut app, KeyCode::Esc);

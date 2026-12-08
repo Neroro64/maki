@@ -16,14 +16,22 @@ const SEARCH_PROMPT: &str = "bck-i-search: ";
 pub struct HistorySearch {
     query: String,
     cursor: usize,
-    /// Entry whose text is displayed. `None` when the pattern matches nothing.
-    matched: Option<usize>,
+    /// Matching indices in `InputHistory`, ordered newest-first (timestamp desc).
+    matches: Vec<usize>,
+    /// Current position in `matches`. `None` when `matches` is empty.
+    hit: Option<usize>,
+}
+
+impl HistorySearch {
+    fn matched_index(&self) -> Option<usize> {
+        self.hit.and_then(|h| self.matches.get(h).copied())
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Direction {
-    Backward,
-    Forward,
+    Older,
+    Newer,
 }
 
 /// What the app does with a key the search was given.
@@ -59,7 +67,7 @@ impl InputBox {
         self.pending_images = images;
         self.history_index = None;
         self.search = Some(HistorySearch::default());
-        self.search_find(Direction::Backward);
+        self.search_update();
     }
 
     /// The hint drawn on the box's top border while searching. `None` outside
@@ -68,8 +76,8 @@ impl InputBox {
         let search = self.search.as_ref()?;
         let theme = theme::current();
         let position = search
-            .matched
-            .map(|index| format!("{}/{}", index + 1, self.history.len()))
+            .hit
+            .map(|hit| format!("{}/{}", hit + 1, search.matches.len()))
             .unwrap_or_else(|| "0/0".to_owned());
         Some(Line::from(vec![
             Span::styled(
@@ -83,56 +91,64 @@ impl InputBox {
 
     /// One key of the search. `Enter` accepts what is displayed, `Esc` and
     /// `Ctrl+G` abort back to the parked text, `Ctrl+R`/`Down` walk to the
-    /// previous match and `Up` to the next; a Ctrl key with no meaning for
+    /// older match and `Up` to the newer; a Ctrl key with no meaning for
     /// the search is handed back.
     pub fn history_search_key(&mut self, key: KeyEvent) -> HistorySearchKey {
         use HistorySearchKey as K;
         let Some(search) = self.search.as_mut() else {
             return K::NotSearching;
         };
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let m = key.modifiers;
+        let ctrl = m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT);
+        let alt = m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL);
+        let sup = m.contains(KeyModifiers::SUPER);
         match (key.code, ctrl) {
             (KeyCode::Enter, _) => K::Accept,
             (KeyCode::Esc, _) | (KeyCode::Char('g'), true) => K::Abort,
             (KeyCode::Char('r'), true) => {
-                self.search_find(Direction::Backward);
+                self.search_step(Direction::Older);
                 K::Consumed
             }
-            (KeyCode::Up, false) => {
-                self.search_find(Direction::Forward);
+            (KeyCode::Up, false) if !alt && !sup => {
+                self.search_step(Direction::Newer);
                 K::Consumed
             }
-            (KeyCode::Down, false) => {
-                self.search_find(Direction::Backward);
+            (KeyCode::Down, false) if !alt && !sup => {
+                self.search_step(Direction::Older);
                 K::Consumed
             }
             (KeyCode::Char('h'), true) | (KeyCode::Backspace, _) => {
-                if search.cursor > 0 {
-                    search.query.remove(search.cursor - 1);
-                    search.cursor -= 1;
-                    self.search_find(Direction::Backward);
+                if let Some((prev, _)) = search.query[..search.cursor].char_indices().next_back() {
+                    search.query.remove(prev);
+                    search.cursor = prev;
+                    self.search_update();
                 }
                 K::Consumed
             }
             (KeyCode::Delete, _) => {
                 if search.cursor < search.query.len() {
                     search.query.remove(search.cursor);
-                    self.search_find(Direction::Backward);
+                    self.search_update();
                 }
                 K::Consumed
             }
-            (KeyCode::Left, _) => {
-                search.cursor = search.cursor.saturating_sub(1);
+            (KeyCode::Left, false) if !alt && !sup => {
+                search.cursor = search.query[..search.cursor]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(i, _)| i);
                 K::Consumed
             }
-            (KeyCode::Right, _) => {
-                search.cursor = (search.cursor + 1).min(search.query.len());
+            (KeyCode::Right, false) if !alt && !sup => {
+                if let Some(ch) = search.query[search.cursor..].chars().next() {
+                    search.cursor += ch.len_utf8();
+                }
                 K::Consumed
             }
-            (KeyCode::Char(c), false) if key.modifiers.is_empty() => {
+            (KeyCode::Char(c), false) if !alt && !sup => {
                 search.query.insert(search.cursor, c);
-                search.cursor += 1;
-                self.search_find(Direction::Backward);
+                search.cursor += c.len_utf8();
+                self.search_update();
                 K::Consumed
             }
             (_, true) => K::Passthrough,
@@ -144,7 +160,7 @@ impl InputBox {
     /// keep walking from it and the covered draft stays put for `Down`.
     /// Nothing matched: the covered text comes back as the input.
     pub fn history_search_accept(&mut self) {
-        let matched = self.search.take().and_then(|search| search.matched);
+        let matched = self.search.take().and_then(|s| s.matched_index());
         match matched {
             Some(index) => {
                 let entry = self.history_entry(index);
@@ -165,26 +181,45 @@ impl InputBox {
         self.draft = Prompt::default();
     }
 
-    /// Moves to the next match of the pattern in `dir` and displays the entry
-    /// it lands on. A move with no match keeps the one on screen.
-    fn search_find(&mut self, dir: Direction) {
-        let Some(search) = self.search.as_ref() else {
+    /// Recomputes matching entries (newest-first, case-insensitive) and lands
+    /// on the latest match, or clears the box if nothing matches.
+    fn search_update(&mut self) {
+        let Some(search) = self.search.as_mut() else {
             return;
         };
-        let query = &search.query;
-        let current = search.matched;
-        let len = self.history.len();
-        let mut window = match (dir, current) {
-            (Direction::Backward, _) => 0..current.unwrap_or(len),
-            (Direction::Forward, Some(starts)) => starts + 1..len,
-            (Direction::Forward, None) => 0..len,
+        let needle = search.query.to_lowercase();
+        search.matches.clear();
+        for i in (0..self.history.len()).rev() {
+            if self
+                .history
+                .get(i)
+                .is_some_and(|entry| entry.to_lowercase().contains(&needle))
+            {
+                search.matches.push(i);
+            }
+        }
+        search.hit = (!search.matches.is_empty()).then_some(0);
+        self.display_current_match();
+    }
+
+    fn search_step(&mut self, dir: Direction) {
+        let Some(search) = self.search.as_mut() else {
+            return;
         };
-        let found = match dir {
-            Direction::Backward => window.rev().find(|&i| self.matches(i, query)),
-            Direction::Forward => window.find(|&i| self.matches(i, query)),
+        let Some(hit) = search.hit else {
+            return;
         };
-        let matched = found.or(current);
-        self.search.as_mut().unwrap().matched = matched;
+        let next = match dir {
+            Direction::Older if hit + 1 < search.matches.len() => hit + 1,
+            Direction::Newer if hit > 0 => hit - 1,
+            _ => return,
+        };
+        search.hit = Some(next);
+        self.display_current_match();
+    }
+
+    fn display_current_match(&mut self) {
+        let matched = self.search.as_ref().and_then(HistorySearch::matched_index);
         match matched {
             Some(index) => {
                 let entry = self.history_entry(index);
@@ -194,12 +229,6 @@ impl InputBox {
             None => self.buffer.clear(),
         }
         self.follow_cursor = true;
-    }
-
-    fn matches(&self, index: usize, query: &str) -> bool {
-        self.history
-            .get(index)
-            .is_some_and(|entry| entry.contains(query))
     }
 }
 
@@ -248,69 +277,100 @@ mod tests {
         assert_eq!(input.buffer.value(), "draft");
     }
 
-    /// An empty pattern matches every entry, so `Ctrl+R` walks one entry
-    /// back per press; typing a query keeps the newest match it can find.
-    /// `Ctrl+R` walks the whole history newest-first, typing narrows the
-    /// pattern searching older than the match on screen, and `Up` walks
-    /// forward through it.
     #[test]
-    fn history_search_types_a_query_and_walks_the_matches() {
+    fn history_search_types_a_query_and_walks_matches_newest_first() {
         let mut input = InputBox::new(InputHistory::default(), 20);
-        submit_text(&mut input, "fix the bug");
-        submit_text(&mut input, "read the book");
-        submit_text(&mut input, "fix the build");
+        submit_text(&mut input, "abc defg oldest");
+        submit_text(&mut input, "unrelated prompt");
+        submit_text(&mut input, "ABC DEFG middle");
+        submit_text(&mut input, "something about a");
+        submit_text(&mut input, "prefix AbC dEfG latest");
 
         input.history_search_start();
-        assert_eq!(input.buffer.value(), "fix the build");
-        input.history_search_key(ctrl(KeyCode::Char('r')));
-        assert_eq!(input.buffer.value(), "read the book");
-        input.history_search_key(ctrl(KeyCode::Char('r')));
-        assert_eq!(input.buffer.value(), "fix the bug");
+        search_to(&mut input, "abc defg");
+        assert_eq!(input.buffer.value(), "prefix AbC dEfG latest");
 
-        search_to(&mut input, "the book");
-        assert_eq!(
-            input.buffer.value(),
-            "fix the bug",
-            "typing searches older than the match"
-        );
-        input.history_search_key(ctrl(KeyCode::Char('r')));
-        assert_eq!(input.buffer.value(), "fix the bug", "no older match");
+        input.history_search_key(key(KeyCode::Down));
+        assert_eq!(input.buffer.value(), "ABC DEFG middle");
+
+        input.history_search_key(key(KeyCode::Down));
+        assert_eq!(input.buffer.value(), "abc defg oldest");
+
+        input.history_search_key(key(KeyCode::Down));
+        assert_eq!(input.buffer.value(), "abc defg oldest", "clamps at oldest");
+
+        input.history_search_key(key(KeyCode::Up));
+        assert_eq!(input.buffer.value(), "ABC DEFG middle");
+
+        input.history_search_key(key(KeyCode::Up));
+        assert_eq!(input.buffer.value(), "prefix AbC dEfG latest");
+
         input.history_search_key(key(KeyCode::Up));
         assert_eq!(
             input.buffer.value(),
-            "read the book",
-            "walking forward refinds it"
+            "prefix AbC dEfG latest",
+            "clamps at newest"
         );
+
+        input.history_search_key(ctrl(KeyCode::Char('r')));
+        assert_eq!(input.buffer.value(), "ABC DEFG middle");
     }
 
-    /// Backspacing widens the pattern, which searches older than the match on
-    /// screen: the last match holds while the widening finds nothing older.
     #[test]
-    fn history_search_editing_the_query_rematches() {
+    fn history_search_accepts_shifted_and_utf8_characters() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, "café Hello?");
+        submit_text(&mut input, "other");
+
+        input.history_search_start();
+        for c in "café ".chars() {
+            input.history_search_key(key(KeyCode::Char(c)));
+        }
+        input.history_search_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+        for c in "ello".chars() {
+            input.history_search_key(key(KeyCode::Char(c)));
+        }
+        input.history_search_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT));
+        assert_eq!(input.buffer.value(), "café Hello?");
+
+        input.history_search_key(key(KeyCode::Left));
+        input.history_search_key(key(KeyCode::Delete));
+        assert_eq!(input.buffer.value(), "café Hello?");
+
+        for _ in 0..6 {
+            input.history_search_key(key(KeyCode::Left));
+        }
+        input.history_search_key(key(KeyCode::Backspace));
+        assert_eq!(input.buffer.value(), "");
+    }
+
+    #[test]
+    fn history_search_editing_the_query_rematches_from_latest() {
         let mut input = InputBox::new(InputHistory::default(), 20);
         submit_text(&mut input, "alpha");
         submit_text(&mut input, "beta");
 
         input.history_search_start();
-        search_to(&mut input, "beta");
-        assert_eq!(input.buffer.value(), "beta");
-        for _ in 0..3 {
-            input.history_search_key(key(KeyCode::Backspace));
-            assert_eq!(
-                input.buffer.value(),
-                "beta",
-                "the widening finds no older match"
-            );
-        }
+        search_to(&mut input, "alpha");
+        assert_eq!(input.buffer.value(), "alpha");
+
+        search_to(&mut input, "z");
+        assert_eq!(input.buffer.value(), "", "no match clears the box");
+
         input.history_search_key(key(KeyCode::Backspace));
+        assert_eq!(input.buffer.value(), "alpha", "deleting restores match");
+
+        for _ in 0..5 {
+            input.history_search_key(key(KeyCode::Backspace));
+        }
         assert_eq!(
             input.buffer.value(),
-            "alpha",
-            "an empty pattern finds the older entry"
+            "beta",
+            "empty query returns to latest entry"
         );
 
         search_to(&mut input, "gamma");
-        assert_eq!(input.buffer.value(), "alpha", "no match keeps the screen");
+        assert_eq!(input.buffer.value(), "");
         assert!(matches!(
             input.history_search_key(ctrl(KeyCode::Char('g'))),
             HistorySearchKey::Abort
@@ -368,14 +428,22 @@ mod tests {
         assert!(input.history_search_hint().is_none());
         submit_text(&mut input, "one");
         submit_text(&mut input, "two");
+        submit_text(&mut input, "twenty");
         input.history_search_start();
         search_to(&mut input, "t");
-        let hint = input.history_search_hint().unwrap();
-        let drawn = hint
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect::<String>();
-        assert_eq!(drawn, format!("{SEARCH_PROMPT}t 2/2"));
+        let render = |input: &InputBox| {
+            input
+                .history_search_hint()
+                .unwrap()
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        assert_eq!(render(&input), format!("{SEARCH_PROMPT}t 1/2"));
+        input.history_search_key(key(KeyCode::Down));
+        assert_eq!(render(&input), format!("{SEARCH_PROMPT}t 2/2"));
+        search_to(&mut input, "zzz");
+        assert_eq!(render(&input), format!("{SEARCH_PROMPT}tzzz 0/0"));
     }
 }
