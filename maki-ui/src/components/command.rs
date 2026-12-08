@@ -258,6 +258,20 @@ pub struct ParsedCommand {
     pub bang: bool,
 }
 
+impl ParsedCommand {
+    pub fn as_input(&self) -> String {
+        let mut out = self.name.clone();
+        if self.bang {
+            out.push('!');
+        }
+        if !self.args.is_empty() {
+            out.push(' ');
+            out.push_str(&self.args);
+        }
+        out
+    }
+}
+
 pub enum CommandAction {
     Consumed,
     Execute(ParsedCommand),
@@ -394,7 +408,7 @@ impl CommandPalette {
             return CommandAction::Passthrough;
         }
         if matches!(key.code, KeyCode::Up | KeyCode::Down)
-            && (input.line_count() > 1 || !key.modifiers.is_empty())
+            && (input.line_count() > 1 || !key.modifiers.is_empty() || self.filtered.len() <= 1)
         {
             return CommandAction::Passthrough;
         }

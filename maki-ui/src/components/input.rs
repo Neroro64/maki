@@ -31,6 +31,7 @@ use crate::selection::ScreenSelection;
 const CHEVRON: &str = super::CHEVRON;
 const NEWLINE_PAD: &str = "  ";
 const PREFIX_WIDTH: u16 = 2;
+const COMMAND_HISTORY_LIMIT: usize = 20;
 /// The box's top and bottom border. A box shorter than this plus one row
 /// shows the user none of what it holds.
 pub(crate) const BORDER_ROWS: u16 = 2;
@@ -439,10 +440,14 @@ impl InputBox {
         }
     }
 
-    fn is_untouched_recall(&self) -> bool {
+    pub fn is_untouched_recall(&self) -> bool {
         self.history_index
             .and_then(|i| self.history.get(i))
             .is_some_and(|entry| entry == self.buffer.value())
+    }
+
+    pub fn push_history(&mut self, text: String) {
+        self.history.push(text);
     }
 
     /// The marks go with the text they were made for, so under an untouched
@@ -596,10 +601,59 @@ impl InputBox {
         true
     }
 
+    /// Command prefix when browsing history for a `/` command, e.g. `"/review "`
+    /// or `"/skill"`. `None` for normal (non-command) drafts or empty input.
+    fn command_history_prefix(&self) -> Option<&str> {
+        let source = if self.history_index.is_some() {
+            self.draft.text.as_str()
+        } else {
+            self.buffer.value()
+        };
+        let trimmed = source.trim_start();
+        trimmed.starts_with(COMMAND_PREFIX).then_some(trimmed)
+    }
+
+    /// Indices of up to [`COMMAND_HISTORY_LIMIT`] most recent history entries
+    /// starting with `prefix` (case-insensitive), ordered newest-first.
+    fn command_history_matches(&self, prefix: &str) -> Vec<usize> {
+        let needle = prefix.to_lowercase();
+        let mut matches = Vec::new();
+        for index in (0..self.history.len()).rev() {
+            if let Some(entry) = self.history.get(index)
+                && entry.to_lowercase().starts_with(&needle)
+            {
+                matches.push(index);
+                if matches.len() == COMMAND_HISTORY_LIMIT {
+                    break;
+                }
+            }
+        }
+        matches
+    }
+
     /// Where a history key goes from here, older or newer: `Some` entry, or
     /// `None` for the draft a recall covers. The outer `None` when it goes
     /// nowhere.
     fn recall_target(&self, older: bool) -> Option<Option<usize>> {
+        if let Some(prefix) = self.command_history_prefix() {
+            let matches = self.command_history_matches(prefix);
+            return match (older, self.history_index) {
+                (true, None) => matches.first().copied().map(Some),
+                (true, Some(index)) => matches
+                    .iter()
+                    .position(|&i| i == index)
+                    .and_then(|pos| matches.get(pos + 1).copied())
+                    .map(Some),
+                (false, None) => None,
+                (false, Some(index)) => Some(
+                    matches
+                        .iter()
+                        .position(|&i| i == index)
+                        .and_then(|pos| pos.checked_sub(1))
+                        .map(|prev| matches[prev]),
+                ),
+            };
+        }
         match (older, self.history_index) {
             (true, None) => self.history.len().checked_sub(1).map(Some),
             (true, Some(index)) => index.checked_sub(1).map(Some),
@@ -1088,6 +1142,46 @@ mod tests {
 
         input.history_down();
         assert_eq!(input.buffer.value(), "");
+    }
+
+    #[test]
+    fn command_history_cycles_recent_20_matching_prefix() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        for i in 1..=25 {
+            input.push_history(format!("/review HEAD~{i}"));
+        }
+        input.push_history("unrelated prompt".into());
+        input.push_history("/review".into());
+        input.push_history("/skill:code refactor".into());
+        input.push_history("/skill:test unit tests".into());
+
+        type_text(&mut input, "/review ");
+        for expected in (6..=25).rev() {
+            assert!(input.history_up());
+            assert_eq!(input.buffer.value(), format!("/review HEAD~{expected}"));
+        }
+        // Capped at the 20 most recent matching commands; HEAD~5 is excluded.
+        assert!(!input.history_up());
+        assert_eq!(input.buffer.value(), "/review HEAD~6");
+
+        for expected in 7..=25 {
+            assert!(input.history_down());
+            assert_eq!(input.buffer.value(), format!("/review HEAD~{expected}"));
+        }
+        assert!(input.history_down());
+        assert_eq!(input.buffer.value(), "/review ");
+
+        input.buffer.clear();
+        type_text(&mut input, "/skill");
+        assert!(input.history_up());
+        assert_eq!(input.buffer.value(), "/skill:test unit tests");
+        assert!(input.history_up());
+        assert_eq!(input.buffer.value(), "/skill:code refactor");
+        assert!(!input.history_up());
+        assert!(input.history_down());
+        assert_eq!(input.buffer.value(), "/skill:test unit tests");
+        assert!(input.history_down());
+        assert_eq!(input.buffer.value(), "/skill");
     }
 
     const DRAFT: &str = "draft";

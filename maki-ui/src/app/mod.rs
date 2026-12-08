@@ -1824,7 +1824,9 @@ impl App {
             return PaletteKey::Passthrough;
         }
         if matches!(key.code, KeyCode::Up | KeyCode::Down)
-            && (!self.input_box.is_at_first_line() || !self.input_box.is_at_last_line())
+            && (!self.input_box.is_at_first_line()
+                || !self.input_box.is_at_last_line()
+                || self.input_box.is_untouched_recall())
         {
             return PaletteKey::Passthrough;
         }
@@ -1845,6 +1847,9 @@ impl App {
                 // Commands act on the session, so the main chat comes to
                 // front. Clear the box first, or the command would stay
                 // behind as the subagent chat's draft.
+                if caller.is_none() && self.input_box.buffer.writers().is_empty() {
+                    self.input_box.push_history(cmd.as_input());
+                }
                 self.input_box.discard();
                 if cmd.name != "/review" {
                     self.set_active_chat(MAIN_CHAT);

@@ -7,7 +7,7 @@ use super::tests::{
 use super::{App, MCP_AUTH_USAGE, Msg};
 use crate::agent::shared_queue::QueuedMessage;
 use crate::components::keybindings::key as kb;
-use crate::components::{Action, ExitRequest, Status, key};
+use crate::components::{Action, ExitRequest, Overlay, Status, key};
 use crate::repaint::Cadence;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::{AgentEvent, SharedBuf, TurnCompleteEvent};
@@ -397,4 +397,41 @@ fn ctrl_c_inside_a_search_clears_then_quits() {
 
     press_ctrl(&mut app, KeyCode::Char('c'));
     assert_eq!(app.exit_request, ExitRequest::Success);
+}
+
+#[test]
+fn command_history_completion_records_and_cycles_executed_commands() {
+    let mut app = test_app();
+    app.status = Status::Idle;
+
+    for cmd in ["/review HEAD~2", "/review HEAD~1"] {
+        type_and_submit(&mut app, cmd);
+        app.review.close();
+    }
+    type_and_submit(&mut app, "regular prompt");
+    type_and_submit(&mut app, "/skill:alpha first");
+    type_and_submit(&mut app, "/skill:beta second");
+
+    type_text(&mut app, "/review ");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.input_box.buffer.value(), "/review HEAD~1");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.input_box.buffer.value(), "/review HEAD~2");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.input_box.buffer.value(), "/review HEAD~2");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.input_box.buffer.value(), "/review HEAD~1");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.input_box.buffer.value(), "/review ");
+
+    app.input_box.discard();
+    type_text(&mut app, "/skill");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.input_box.buffer.value(), "/skill:beta second");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.input_box.buffer.value(), "/skill:alpha first");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.input_box.buffer.value(), "/skill:beta second");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.input_box.buffer.value(), "/skill");
 }
