@@ -49,7 +49,9 @@ use crate::components::command::{CommandAction, CommandPalette, PluginAccess, SU
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
 use crate::components::input::HistorySearchKey;
-use crate::components::input::{InputAction, InputBox, Placeholder, Submission, sent_text};
+use crate::components::input::{
+    COMMAND_PREFIX, InputAction, InputBox, Placeholder, Submission, sent_text,
+};
 use crate::components::keybindings::key;
 use crate::components::list_picker::ListPicker;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
@@ -1199,7 +1201,19 @@ impl App {
         let sub = if matches!(sending, Sending::AuthRetry) {
             Submission::default()
         } else {
-            self.input_box.submit().unwrap_or_default()
+            let record_history = self.input_box.buffer.writers().is_empty()
+                || !sent_text(self.input_box.buffer.value()).starts_with(COMMAND_PREFIX)
+                || !self
+                    .command_palette
+                    .matches_input(self.input_box.buffer.value());
+            let sub = self
+                .input_box
+                .submit_with_history(record_history)
+                .unwrap_or_default();
+            if record_history && !sub.text.is_empty() {
+                self.save_input_history();
+            }
+            sub
         };
         Ok(self.handle_submit(sub))
     }
@@ -1847,8 +1861,9 @@ impl App {
                 // Commands act on the session, so the main chat comes to
                 // front. Clear the box first, or the command would stay
                 // behind as the subagent chat's draft.
-                if caller.is_none() && self.input_box.buffer.writers().is_empty() {
+                if caller.is_none() {
                     self.input_box.push_history(cmd.as_input());
+                    self.save_input_history();
                 }
                 self.input_box.discard();
                 if cmd.name != "/review" {

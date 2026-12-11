@@ -324,6 +324,33 @@ local function earlier_note(log, dropped)
   return EARLIER_IN_LOG:format(dropped)
 end
 
+-- Registers the call's output with the session and names it for the reply.
+-- A log is registered in place, so the file is not copied. Without a log,
+-- `unlogged` (the raw capture) is stored as text when it needs keeping.
+local function retain_line(log_obj, unlogged, ctx)
+  local session = ctx:session_id()
+  if log_obj and log_obj.path then
+    if session and not log_obj.broken then
+      local stored = maki.output.store({ session = session, path = log_obj.path, tool = "bash", call_id = ctx:tool_use_id() })
+      if stored then
+        return command_output.format_ref(stored.id)
+      end
+    end
+    return FULL_OUTPUT_LINE:format(log_obj.path)
+  end
+  if not unlogged then
+    return nil
+  end
+  if session then
+    local stored = maki.output.store({ session = session, text = unlogged, tool = "bash", call_id = ctx:tool_use_id() })
+    if stored then
+      return command_output.format_ref(stored.id)
+    end
+  end
+  local path = maki.fn.retain_output(unlogged)
+  return path and FULL_OUTPUT_LINE:format(path)
+end
+
 local function receipt(tail, path, max_bytes)
   local text, count = bash_log.tail_text(tail, RECEIPT_TAIL_LINES)
   local progress = FULL_OUTPUT_LINE:format(path)
@@ -603,7 +630,7 @@ Commands run in the session's working directory (see Environment) by default.
 - Do NOT use to communicate text to the user.
 - Chain dependent commands with `&&`. Use batch for independent ones.
 - Provide a short `description` (3-5 words).
-- Output beyond 2000 lines or 50KB, or hidden by `tail`, is retained in the reported `Full output` log. Read that capture instead of rerunning.
+- Output beyond 2000 lines or 50KB, or hidden by `tail`, is stored as an output ref (`out_XX`). Use `output_search` to inspect it instead of rerunning.
 - Run builds/tests once, unfiltered (no shell tail/grep). Use the tool's `tail` for a bounded view; use a test logger/result artifact for diagnostics the runner does not print.
 - Interactive commands (sudo, ssh prompts) fail immediately.]]
 
@@ -869,12 +896,12 @@ maki.api.register_tool({
         local output = input.tail and output_limits.tail(raw, input.tail) or raw
         local reduced = collected:truncated() or output ~= raw
         -- `capture` opens the log before the collector drops a line, so
-        -- this only runs where none could be opened.
-        local retained_path
+        -- `unlogged` only has a value where none could be opened.
+        local unlogged
         if (reduced or (interrupted and raw ~= "")) and not log then
-          retained_path = maki.fn.retain_output(raw)
+          unlogged = raw
         end
-        return output, reduced, retained_path
+        return output, reduced, unlogged
       end
       local text = output_limits.cut_middle(bash_log.tail_text(tail, input.tail), max_lines, max_bytes)
       local dropped = bash_log.tail_dropped(tail)
@@ -886,12 +913,10 @@ maki.api.register_tool({
 
     -- The view ends on the reply's last line: the UI repeats an error reply
     -- under a view that lacks it.
-    local function reply_text(llm_output, retained_path)
-      local path = (log and log.path) or retained_path
-      if path then
-        local log_line = FULL_OUTPUT_LINE:format(path)
-        view:append({ { log_line, "dim" } })
-        llm_output = llm_output .. "\n" .. log_line
+    local function reply_text(llm_output, ref_line)
+      if ref_line then
+        view:append({ { ref_line, "dim" } })
+        llm_output = llm_output .. "\n" .. ref_line
       end
       -- The model acts on the note, so the user gets to see what it was told.
       if file_note then
@@ -914,7 +939,7 @@ maki.api.register_tool({
         return
       end
       finished = true
-      local output, reduced, retained_path = final_output(false)
+      local output, reduced, unlogged = final_output(false)
       -- Full mode promises the whole output, so a cut there is an error, the
       -- way a `maki.fs` read past its limit is one.
       local over_full_limit = collected ~= nil and not max_bytes and collected:truncated()
@@ -925,8 +950,9 @@ maki.api.register_tool({
         view:append({ { "No output", "dim" } })
       end
 
-      local reply = reply_text(output, retained_path)
-      reply = command_output.exited(reply, exit_code, reduced or log ~= nil or retained_path ~= nil)
+      local ref_line = retain_line(log, unlogged, ctx)
+      local reply = reply_text(output, ref_line)
+      reply = command_output.exited(reply, exit_code, reduced or ref_line ~= nil)
       if exit_code ~= 0 then
         view:append({ { "Exit code: " .. exit_code, "dim" } })
       end
@@ -976,8 +1002,8 @@ maki.api.register_tool({
         return
       end
       finished = true
-      local out, _, retained_path = final_output(true)
-      ctx:finish(partial.cut(view, reply_text(out, retained_path), reason, timeout_secs, started_at))
+      local out, _, unlogged = final_output(true)
+      ctx:finish(partial.cut(view, reply_text(out, retain_line(log, unlogged, ctx)), reason, timeout_secs, started_at))
     end)
 
     -- Fails where background work is off (a zero --background-timeout), and

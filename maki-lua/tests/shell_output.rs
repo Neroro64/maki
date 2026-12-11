@@ -1,21 +1,22 @@
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use maki_agent::output_store::{OutputQuery, query_outputs};
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender, ToolOutput};
 use maki_lua::PluginHost;
 use maki_lua::test_support::runtime;
 use maki_storage::id::SessionRef;
+use maki_storage::paths::{session_data_dir, session_outputs_dir, state_dir};
 use serde_json::{Value, json};
 use test_case::test_case;
 use tokio::sync::mpsc::unbounded_channel;
 
-const LOG_PREFIX: &str = "Full output: ";
+const REF_PREFIX: &str = "Full output: ";
 const DIAGNOSTIC: &str = "original-diagnostic";
 const PARTIAL: &str = "partial-capture";
 const EXIT_FAILURE: &str = "Exit code: 7";
@@ -36,6 +37,11 @@ fn setup() -> (Arc<ToolRegistry>, PluginHost, ToolContext) {
         .unwrap();
     host.load_source("read", include_str!("../../plugins/read/init.lua"))
         .unwrap();
+    host.load_source(
+        "output_search",
+        include_str!("../../plugins/output_search/init.lua"),
+    )
+    .unwrap();
     let mut ctx = stub_ctx(&AgentMode::Build);
     ctx.session_id = Some(SessionRef::generate());
     ctx.config.rtk = false;
@@ -59,14 +65,23 @@ fn run(
     }
 }
 
-fn log_path(output: &str) -> PathBuf {
-    let path = output
+fn output_ref(output: &str) -> &str {
+    let id = output
         .lines()
-        .find_map(|line| line.strip_prefix(LOG_PREFIX))
-        .unwrap_or_else(|| panic!("missing retained log: {output}"));
-    let path = PathBuf::from(path);
-    assert!(path.is_absolute(), "{path:?}");
-    path
+        .find_map(|line| line.strip_prefix(REF_PREFIX))
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap_or_else(|| panic!("missing output ref: {output}"));
+    assert!(id.starts_with("out_"), "{id}");
+    id
+}
+
+fn search(registry: &ToolRegistry, ctx: &ToolContext, input: Value) -> String {
+    run(registry, "output_search", input, ctx).unwrap()
+}
+
+fn remove_session_data(ctx: &ToolContext) {
+    let session = ctx.session_id.as_ref().unwrap().id();
+    fs::remove_dir_all(session_data_dir(&state_dir().unwrap(), session)).unwrap();
 }
 
 #[test_case("bash", BASH_FAILURE; "bash")]
@@ -77,23 +92,27 @@ fn failing_shell_keeps_original_diagnostics_readable(tool: &str, command: &str) 
     assert!(output.contains("[truncated"), "{output}");
     assert!(!output.contains(DIAGNOSTIC), "{output}");
     assert!(output.ends_with(EXIT_FAILURE), "{output}");
-    let path = log_path(&output);
-    let diagnostic = run(
+    let id = output_ref(&output);
+    let diagnostic = search(
         &registry,
-        "read",
-        json!({ "path": path, "offset": 13, "limit": 1 }),
         &ctx,
-    )
-    .unwrap();
+        json!({ "ref": id, "offset": 13, "limit": 1 }),
+    );
     assert!(diagnostic.contains(DIAGNOSTIC), "{diagnostic}");
     drop(host);
-    let capture = fs::read_to_string(&path).unwrap();
-    // bash's log ends every line with a newline, pwsh's capture joins them.
-    let lines: Vec<&str> = capture.lines().collect();
-    assert_eq!(lines.first(), Some(&"first"), "{capture}");
-    assert!(lines.contains(&DIAGNOSTIC), "{capture}");
-    assert_eq!(lines.last(), Some(&"last"), "{capture}");
-    fs::remove_file(path).unwrap();
+    let outputs_dir =
+        session_outputs_dir(&state_dir().unwrap(), ctx.session_id.as_ref().unwrap().id());
+    let capture = query_outputs(
+        &outputs_dir,
+        &OutputQuery {
+            target: Some(id.to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(capture.lines().any(|line| line == "1: first"), "{capture}");
+    assert!(capture.lines().any(|line| line == "26: last"), "{capture}");
+    remove_session_data(&ctx);
 }
 
 #[test_case("bash", "printf '1\\n2\\n3\\n4\\n5\\n6'"; "bash")]
@@ -109,13 +128,12 @@ fn shell_tail_preserves_the_earlier_output(tool: &str, command: &str) {
     .unwrap();
     assert!(output.starts_with("5\n6\n"), "{output}");
     assert!(output.ends_with(EXIT_SUCCESS), "{output}");
-    let path = log_path(&output);
-    let capture = fs::read_to_string(&path).unwrap();
+    let capture = search(&registry, &ctx, json!({ "ref": output_ref(&output) }));
     assert_eq!(
-        capture.lines().collect::<Vec<_>>(),
-        ["1", "2", "3", "4", "5", "6"]
+        capture.lines().take(6).collect::<Vec<_>>(),
+        ["1: 1", "2: 2", "3: 3", "4: 4", "5: 5", "6: 6"]
     );
-    fs::remove_file(path).unwrap();
+    remove_session_data(&ctx);
 }
 
 #[test_case("bash", "exit 7"; "bash")]
@@ -151,9 +169,9 @@ fn shell_timeout_retains_partial_diagnostics(tool: &str, command: &str) {
     .unwrap_err();
     assert!(output.contains("timed out after 5s"), "{output}");
     assert!(!output.contains(EXIT_SUCCESS), "{output}");
-    let path = log_path(&output);
-    assert!(fs::read_to_string(&path).unwrap().contains(PARTIAL));
-    fs::remove_file(path).unwrap();
+    let capture = search(&registry, &ctx, json!({ "ref": output_ref(&output) }));
+    assert!(capture.contains(PARTIAL), "{capture}");
+    remove_session_data(&ctx);
 }
 
 #[test_case("bash", BASH_PARTIAL; "bash")]
@@ -168,9 +186,10 @@ fn shell_cancellation_retains_streamed_diagnostics(tool: &'static str, command: 
         ctx.event_tx = event_tx;
         ctx.tool_use_id = Some(tool.into());
         ctx.cancel = token;
-        result_tx
-            .send(run(&registry, tool, json!({ "command": command }), &ctx))
-            .unwrap();
+        let output = run(&registry, tool, json!({ "command": command }), &ctx).unwrap_err();
+        let capture = search(&registry, &ctx, json!({ "ref": output_ref(&output) }));
+        remove_session_data(&ctx);
+        result_tx.send((output, capture)).unwrap();
     });
     let deadline = Instant::now() + WAIT_TIMEOUT;
     let body = loop {
@@ -197,14 +216,11 @@ fn shell_cancellation_retains_streamed_diagnostics(tool: &'static str, command: 
         thread::sleep(POLL_INTERVAL);
     }
     trigger.cancel();
-    let output = results
+    let (output, capture) = results
         .recv_timeout(WAIT_TIMEOUT)
-        .expect("cancelled shell must settle")
-        .unwrap_err();
+        .expect("cancelled shell must settle");
     assert!(output.contains("[cancelled by user after "), "{output}");
     assert!(!output.contains(EXIT_SUCCESS), "{output}");
-    let path = log_path(&output);
-    assert!(fs::read_to_string(&path).unwrap().contains(PARTIAL));
-    fs::remove_file(path).unwrap();
+    assert!(capture.contains(PARTIAL), "{capture}");
     worker.join().unwrap();
 }

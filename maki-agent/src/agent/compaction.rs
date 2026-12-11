@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::env;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,8 +10,10 @@ use maki_providers::{
     ContentBlock, ContextGauge, IMAGE_PLACEHOLDER, Message, Model, RequestOptions, Role,
     StreamResponse,
 };
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
+use maki_storage::paths::session_outputs_dir;
 use serde_json::{Value, json};
+use tokio::task::spawn_blocking;
 use tracing::{info, warn};
 
 use super::frame::{RunContextBuilder, fit_frame};
@@ -19,6 +22,7 @@ use super::hook::{AgentHooks, AgentSlot};
 use super::snapcompact;
 use super::streaming::{StreamError, StreamRequest, min_output, stream_with_retry};
 use crate::mcp::McpSession;
+use crate::output_store::format_compaction_manifest;
 use crate::prompt::COMPACTION_USER;
 use crate::tools::hook::Verdict;
 use crate::tools::truncate_bytes;
@@ -435,6 +439,22 @@ fn finish_compact(
     Ok((summary, history.len() - summary_len))
 }
 
+fn live_outputs_dir(session_id: MakiId) -> Option<PathBuf> {
+    let seed = crate::AgentSeed::live(session_id)?;
+    Some(session_outputs_dir(
+        seed.state_dir.as_ref()?.path(),
+        session_id,
+    ))
+}
+
+pub(super) async fn outputs_manifest(outputs_dir: PathBuf) -> Option<Message> {
+    spawn_blocking(move || format_compaction_manifest(&outputs_dir))
+        .await
+        .ok()
+        .flatten()
+        .map(Message::synthetic)
+}
+
 /// `context` builds what the session would start with now. The summary goes
 /// out under a fresh frame built from it, for the session's own model in `hooks`, so the
 /// gauge measures the prompt the next request really sends and the frame never
@@ -543,6 +563,12 @@ pub async fn compact(
             "{}\n{notes}",
             super::notes::INJECTED
         )));
+    }
+    if let Some(session_id) = hooks.session_id
+        && let Some(outputs_dir) = live_outputs_dir(session_id.id())
+        && let Some(manifest) = outputs_manifest(outputs_dir).await
+    {
+        history.push(manifest);
     }
     fit_frame(history, next, mcp, hooks.model);
     if let Some((system, tools)) = history.request_prefix() {
@@ -784,6 +810,7 @@ pub(super) fn auto_compact_enabled() -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use std::fs;
     use std::future::{pending, ready};
     use std::iter;
     use std::sync::{Arc, Mutex};
@@ -2294,5 +2321,34 @@ pub(super) mod tests {
         assert!(
             matches!(&messages[0].content[..], [ContentBlock::Text { text }] if text == "keep me")
         );
+    }
+
+    const STORED_TEXT: &str = "stored payload";
+    const MANIFEST_FILE: &str = "manifest.jsonl";
+
+    #[test_case(true, true ; "injected_when_outputs_are_stored")]
+    #[test_case(false, false ; "absent_when_nothing_is_stored")]
+    #[tokio::test]
+    async fn outputs_manifest_injected_only_when_outputs_exist(stored: bool, injected: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        if stored {
+            crate::output_store::store_output(&outputs, "bash", "call", STORED_TEXT, false, 1024)
+                .unwrap();
+        }
+
+        let manifest = outputs_manifest(outputs).await;
+
+        assert_eq!(manifest.is_some(), injected);
+    }
+
+    #[tokio::test]
+    async fn outputs_manifest_absent_when_manifest_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        fs::create_dir_all(&outputs).unwrap();
+        fs::write(outputs.join(MANIFEST_FILE), "").unwrap();
+
+        assert!(outputs_manifest(outputs).await.is_none());
     }
 }

@@ -35,6 +35,19 @@ pub mod providers;
 
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 50 * 1024;
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 2000;
+pub const DEFAULT_SPILL_THRESHOLD_BYTES: usize = 12 * 1024;
+pub const DEFAULT_SPILL_THRESHOLD_LINES: usize = 250;
+pub const DEFAULT_SPILL_PREVIEW_BYTES: usize = 1536;
+pub const DEFAULT_SPILL_EXCLUDE_TOOLS: &[&str] = &[
+    "read",
+    "index",
+    "edit",
+    "multiedit",
+    "write",
+    "todo_write",
+    "question",
+    "output_search",
+];
 pub const DEFAULT_FLASH_DURATION_MS: u64 = 1500;
 pub const DEFAULT_TYPEWRITER_MS_PER_CHAR: u64 = 4;
 /// macOS terminals already send more wheel events the faster you scroll, so
@@ -86,6 +99,7 @@ pub const DEFAULT_INPUT_HISTORY_SIZE: usize = 100;
 
 pub const MIN_OUTPUT_BYTES: usize = 1024;
 pub const MIN_OUTPUT_LINES: usize = 10;
+pub const MIN_SPILL_PREVIEW_BYTES: usize = 256;
 pub const MIN_MAX_CONTINUATION_TURNS: u32 = 1;
 pub const MIN_COMPACTION_BUFFER: u32 = 1_000;
 pub const MIN_MAX_TURN_OUTPUT: u32 = 1_024;
@@ -122,6 +136,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "memory",
     "mistral",
     "openrouter",
+    "output_search",
     "pwsh",
     "question",
     "read",
@@ -846,6 +861,10 @@ pub struct AgentFileConfig {
     pub checkpoint: Option<bool>,
     pub context_notes: Option<bool>,
     pub cache_keepalive_secs: Option<u64>,
+    pub spill_threshold_bytes: Option<usize>,
+    pub spill_threshold_lines: Option<usize>,
+    pub spill_preview_bytes: Option<usize>,
+    pub spill_exclude_tools: Option<Vec<String>>,
     pub shell: Option<ShellPreference>,
 }
 
@@ -1517,6 +1536,33 @@ pub struct AgentConfig {
     pub cache_keepalive_secs: u64,
 
     #[config(
+        default = DEFAULT_SPILL_THRESHOLD_BYTES,
+        desc = "Tool output larger than this many bytes is stored on disk and the model gets a preview plus an `output_search` reference (0 to disable spilling)"
+    )]
+    pub spill_threshold_bytes: usize,
+
+    #[config(
+        default = DEFAULT_SPILL_THRESHOLD_LINES,
+        desc = "Tool output with more lines than this is stored on disk like oversized output (0 to disable the line threshold)"
+    )]
+    pub spill_threshold_lines: usize,
+
+    #[config(
+        default = DEFAULT_SPILL_PREVIEW_BYTES,
+        min = MIN_SPILL_PREVIEW_BYTES,
+        desc = "Bytes of a spilled tool output kept inline as its preview"
+    )]
+    pub spill_preview_bytes: usize,
+
+    #[config(
+        default = default_spill_exclude_tools(),
+        ty = "string[]",
+        default_doc = "read, index, edit, multiedit, write, todo_write, question, output_search",
+        desc = "Tools whose output is never stored on disk"
+    )]
+    pub spill_exclude_tools: Vec<String>,
+
+    #[config(
         default = ShellPreference::Auto,
         ty = "string",
         default_doc = "auto",
@@ -1548,6 +1594,13 @@ pub struct AgentConfig {
     pub instructions: InstructionsConfig,
 }
 
+fn default_spill_exclude_tools() -> Vec<String> {
+    DEFAULT_SPILL_EXCLUDE_TOOLS
+        .iter()
+        .map(|tool| (*tool).to_owned())
+        .collect()
+}
+
 impl AgentConfig {
     fn from_file(file: AgentFileConfig) -> Self {
         Self {
@@ -1568,6 +1621,18 @@ impl AgentConfig {
             cache_keepalive_secs: file
                 .cache_keepalive_secs
                 .unwrap_or(DEFAULT_CACHE_KEEPALIVE_SECS),
+            spill_threshold_bytes: file
+                .spill_threshold_bytes
+                .unwrap_or(DEFAULT_SPILL_THRESHOLD_BYTES),
+            spill_threshold_lines: file
+                .spill_threshold_lines
+                .unwrap_or(DEFAULT_SPILL_THRESHOLD_LINES),
+            spill_preview_bytes: file
+                .spill_preview_bytes
+                .unwrap_or(DEFAULT_SPILL_PREVIEW_BYTES),
+            spill_exclude_tools: file
+                .spill_exclude_tools
+                .unwrap_or_else(default_spill_exclude_tools),
             shell: file.shell.unwrap_or_default(),
             max_turns: None,
             max_budget_usd: None,
@@ -3498,15 +3563,56 @@ mod tests {
     #[test_case("max_output_bytes",  0 ; "zero_output_bytes")]
     #[test_case("max_output_lines",  0 ; "zero_output_lines")]
     #[test_case("max_output_bytes",  500 ; "below_min_output_bytes")]
+    #[test_case("spill_preview_bytes", MIN_SPILL_PREVIEW_BYTES - 1 ; "below_min_spill_preview_bytes")]
     fn validate_rejects_invalid_agent(field: &str, value: usize) {
         let mut config = AgentConfig::default();
         match field {
             "max_output_bytes" => config.max_output_bytes = value,
             "max_output_lines" => config.max_output_lines = value,
+            "spill_preview_bytes" => config.spill_preview_bytes = value,
             _ => unreachable!(),
         }
         let err = config.validate().unwrap_err();
         assert!(matches!(err, ConfigError::BelowMinimum { field: f, .. } if f == field));
+    }
+
+    #[test]
+    fn spill_defaults_match_constants() {
+        let config = RawConfig::default().into_config(&[]).unwrap().agent;
+        assert_eq!(config.spill_threshold_bytes, DEFAULT_SPILL_THRESHOLD_BYTES);
+        assert_eq!(config.spill_threshold_lines, DEFAULT_SPILL_THRESHOLD_LINES);
+        assert_eq!(config.spill_preview_bytes, DEFAULT_SPILL_PREVIEW_BYTES);
+        assert_eq!(
+            config.spill_exclude_tools,
+            DEFAULT_SPILL_EXCLUDE_TOOLS
+                .iter()
+                .map(|tool| tool.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn zero_spill_thresholds_disable_and_validate() {
+        let config = AgentConfig {
+            spill_threshold_bytes: 0,
+            spill_threshold_lines: 0,
+            ..AgentConfig::default()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn spill_exclude_tools_override_replaces_defaults() {
+        const OVERRIDE_TOOL: &str = "bash";
+        let raw = RawConfig {
+            agent: AgentFileConfig {
+                spill_exclude_tools: Some(vec![OVERRIDE_TOOL.into()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let config = raw.into_config(&[]).unwrap();
+        assert_eq!(config.agent.spill_exclude_tools, [OVERRIDE_TOOL]);
     }
 
     #[test]

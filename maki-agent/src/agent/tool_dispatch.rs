@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::{Future, pending};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use crate::mcp::transport::ToolReply;
 use crate::mcp::{
     McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
 };
+use crate::output_store::{SpillPolicy, should_spill, store_output};
 use crate::permissions::{LayerAnswer, PermissionCheck, PromptLayers};
 use crate::tools::hook::{
     Authority, ChainCut, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT, Verdict, bounded,
@@ -29,7 +31,7 @@ use crate::tools::registry::{
 };
 use crate::tools::{
     CallOrigin, FileKey, LocalTool, LocalToolFn, MovedCall, MovedLand, PermissionScopes,
-    ToolAudience, ToolContext, ToolExecResult, ToolLive, truncate_bytes,
+    ToolAudience, ToolContext, ToolExecResult, ToolLive, ToolOutputMode, truncate_bytes,
 };
 use crate::{
     AgentError, AgentEvent, AgentSeed, CallRecord, TextOutput, ToolDoneEvent, ToolOutput,
@@ -37,8 +39,10 @@ use crate::{
 };
 use maki_config::{Permission, ToolKey};
 use maki_storage::id::SessionRef;
+use maki_storage::paths::session_outputs_dir;
 
 const DOOM_LOOP_THRESHOLD: usize = 3;
+const SPILL_ANNOTATION_SEPARATOR: &str = " · ";
 const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
 const INVALID_ARGUMENTS_PREFIX: &str = "invalid tool input: the arguments were not valid JSON";
@@ -269,12 +273,93 @@ impl OutputPipeline<'_> {
             hook.filter_output(done, input, matches!(filtered, Filtered::Receipt))
                 .await;
         }
+        self.maybe_spill(done, filtered).await;
         if self.origin.is_model() {
             attach_call_instructions(self.ctx, done);
         }
         if let (Some(source), Filtered::Final(took)) = (&self.source, filtered) {
             report(done, self.tool, source, input, took);
         }
+    }
+
+    /// Only the final result is long enough to be worth a file, and a moved
+    /// call's receipt already tells the model where it went. The stub keeps
+    /// `state`, `loaded_tools` and images, so a batch's restore still works.
+    async fn maybe_spill(&self, done: &mut ToolDoneEvent, filtered: Filtered) {
+        let Filtered::Final(_) = filtered else {
+            return;
+        };
+        if self.ctx.output_mode == ToolOutputMode::Full || !self.origin.is_model() {
+            return;
+        }
+        let (Some(session_ref), Some(state_dir)) = (&self.ctx.session_id, &self.ctx.state_dir)
+        else {
+            return;
+        };
+        let (text_output, is_markdown) = match done.output.as_ref() {
+            ToolOutput::Plain(text_output) => (text_output, false),
+            ToolOutput::Markdown(text_output) => (text_output, true),
+            _ => return,
+        };
+        let config = &self.ctx.config;
+        let policy = SpillPolicy {
+            threshold_bytes: config.spill_threshold_bytes,
+            threshold_lines: config.spill_threshold_lines,
+            preview_bytes: config.spill_preview_bytes,
+            exclude_tools: &config.spill_exclude_tools,
+        };
+        if !should_spill(self.tool, &text_output.text, &policy) {
+            return;
+        }
+        let outputs_dir = session_outputs_dir(state_dir.path(), session_ref.id());
+        let text = text_output.text.clone();
+        let tool = self.tool.to_owned();
+        let call_id = done.id.clone();
+        let preview_bytes = policy.preview_bytes;
+        let spilled = match spawn_blocking(move || {
+            store_output(
+                &outputs_dir,
+                &tool,
+                &call_id,
+                &text,
+                is_markdown,
+                preview_bytes,
+            )
+        })
+        .await
+        {
+            Ok(Ok(spilled)) => spilled,
+            Ok(Err(error)) => {
+                warn!(tool = %self.tool, %error, "failed to spill tool output, keeping inline");
+                return;
+            }
+            Err(error) => {
+                warn!(tool = %self.tool, %error, "failed to spill tool output, keeping inline");
+                return;
+            }
+        };
+        debug!(
+            tool = %self.tool,
+            id = %spilled.id,
+            bytes = spilled.bytes,
+            lines = spilled.lines,
+            "spilled tool output"
+        );
+        let (ToolOutput::Plain(text_output) | ToolOutput::Markdown(text_output)) =
+            Arc::make_mut(&mut done.output)
+        else {
+            return;
+        };
+        text_output.text = spilled.stub;
+        done.annotation = Some(match done.annotation.take() {
+            Some(existing) if !existing.is_empty() => {
+                format!(
+                    "{existing}{SPILL_ANNOTATION_SEPARATOR}{}",
+                    spilled.annotation
+                )
+            }
+            _ => spilled.annotation,
+        });
     }
 
     /// The call's own cancel belongs to its turn: a stop fires it before the
@@ -1511,7 +1596,7 @@ pub(super) async fn process_tool_calls(
 
     // In the order the model issued the calls, whatever order they finished in.
     let joined_calls = {
-        let wait_calls = join_all(calls);
+        let mut wait_calls = pin!(join_all(calls));
         if keepalive_interval.is_zero() {
             wait_calls.await
         } else {
@@ -1530,8 +1615,8 @@ pub(super) async fn process_tool_calls(
             );
             tokio::select! {
                 biased;
-                res = wait_calls => res,
-                () = ping => unreachable!("keepalive_loop only exits on cancel or zero interval"),
+                res = &mut wait_calls => res,
+                () = ping => wait_calls.await,
             }
         }
     };
@@ -1646,8 +1731,9 @@ mod tests {
     };
     use maki_storage::id::MakiId;
     use test_case::test_case;
-    use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+    use tokio::sync::{Mutex as AsyncMutex, Notify};
+    use tokio::task::yield_now;
     use tokio::time::sleep;
 
     use super::*;
@@ -3933,6 +4019,64 @@ mod tests {
 
         assert!(views[0].cancelled_while_running);
     }
+
+    #[tokio::test]
+    async fn cancelling_a_call_with_keepalive_enabled_waits_for_the_call_to_finish() {
+        const CANCELLED_OUTPUT: &str = "partial output after cancel";
+        const KEEPALIVE_SECS: u64 = 60;
+
+        let (tx, _rx) = unbounded_channel::<Envelope>();
+        let event_tx = EventSender::new(tx, 0);
+        let (run_trigger, run) = CancelToken::new();
+        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
+        ctx.cancel = run;
+        ctx.config.cache_keepalive_secs = KEEPALIVE_SECS;
+
+        let started = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let started_tool = Arc::clone(&started);
+        let finish_tool = Arc::clone(&finish);
+        ctx.local_tools = Arc::new(HashMap::from([(
+            PROBE_TOOL.to_owned(),
+            local_tool(ToolAudience::all(), move |_input, call_ctx| {
+                let started_tool = Arc::clone(&started_tool);
+                let finish_tool = Arc::clone(&finish_tool);
+                Box::pin(async move {
+                    started_tool.notify_one();
+                    call_ctx.cancel.cancelled().await;
+                    finish_tool.notified().await;
+                    Ok(CANCELLED_OUTPUT.to_owned())
+                })
+            }),
+        )]));
+
+        let mut history = History::new(Vec::new());
+        let mut recent = RecentCalls::new();
+        let cancel_and_release = async {
+            started.notified().await;
+            run_trigger.cancel();
+            yield_now().await;
+            finish.notify_one();
+        };
+        let (result, ()) = tokio::join!(
+            process_tool_calls(
+                probe_turn(&PARALLEL_IDS[..1]),
+                &mut recent,
+                &mut history,
+                &event_tx,
+                &ctx,
+                None,
+            ),
+            cancel_and_release,
+        );
+
+        result.unwrap();
+        let tool_msg = history.as_slice().last().unwrap();
+        assert!(matches!(
+            tool_msg.content.first(),
+            Some(ContentBlock::ToolResult { content, .. }) if content == CANCELLED_OUTPUT
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -4004,5 +4148,160 @@ mod layer_mark_tests {
             .collect();
         assert_eq!(rows, marked_rows);
         assert_eq!(sent, streamed);
+    }
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use std::fs;
+
+    use maki_config::DEFAULT_SPILL_THRESHOLD_BYTES;
+    use maki_providers::{ImageMediaType, ImageSource};
+    use maki_storage::StateDir;
+    use maki_storage::id::MakiId;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::AgentMode;
+    use crate::tools::test_support::stub_ctx;
+
+    const TEST_ID: &str = "t1";
+    const SPILL_TOOL: &str = "spill_probe";
+    const SPILL_EXCLUDED_TOOL: &str = "read";
+    const SPILL_LINE: &str = "a line of tool output long enough to add up quickly\n";
+    const SPILL_LINES: usize = 400;
+    const SPILL_ID: &str = "out_01";
+    const SPILL_LOADED_TOOL: &str = "srv__loaded";
+    const SPILL_PIXELS: &str = "aGVsbG8=";
+
+    fn spill_text() -> String {
+        SPILL_LINE.repeat(SPILL_LINES)
+    }
+
+    fn spill_ctx(state: &TempDir) -> ToolContext {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.session_id = Some(SessionRef::from(MakiId::generate()));
+        ctx.state_dir = Some(StateDir::from_path(state.path().to_path_buf()));
+        ctx
+    }
+
+    async fn pipe(
+        ctx: &ToolContext,
+        origin: CallOrigin,
+        filtered: Filtered,
+        mut done: ToolDoneEvent,
+    ) -> ToolDoneEvent {
+        let tool = Arc::clone(&done.tool);
+        OutputPipeline {
+            hook: None,
+            ctx,
+            origin,
+            tool: &tool,
+            source: None,
+        }
+        .apply(&mut done, &serde_json::json!({}), filtered)
+        .await;
+        done
+    }
+
+    fn plain_done(tool: &str, text: String, is_error: bool) -> ToolDoneEvent {
+        ToolDoneEvent::new(
+            TEST_ID.into(),
+            Arc::from(tool),
+            ToolOutput::Plain(text.into()),
+            is_error,
+        )
+    }
+
+    #[test_case(SPILL_TOOL, CallOrigin::Model, ToolOutputMode::Compact, Filtered::Final(Duration::ZERO), DEFAULT_SPILL_THRESHOLD_BYTES, true ; "final_model_output_spills")]
+    #[test_case(SPILL_TOOL, CallOrigin::Model, ToolOutputMode::Compact, Filtered::Receipt, DEFAULT_SPILL_THRESHOLD_BYTES, false ; "receipt_stays_inline")]
+    #[test_case(SPILL_TOOL, CallOrigin::Model, ToolOutputMode::Full, Filtered::Final(Duration::ZERO), DEFAULT_SPILL_THRESHOLD_BYTES, false ; "full_mode_stays_inline")]
+    #[test_case(SPILL_TOOL, CallOrigin::Nested, ToolOutputMode::Compact, Filtered::Final(Duration::ZERO), DEFAULT_SPILL_THRESHOLD_BYTES, false ; "nested_call_stays_inline")]
+    #[test_case(SPILL_EXCLUDED_TOOL, CallOrigin::Model, ToolOutputMode::Compact, Filtered::Final(Duration::ZERO), DEFAULT_SPILL_THRESHOLD_BYTES, false ; "excluded_tool_stays_inline")]
+    #[test_case(SPILL_TOOL, CallOrigin::Model, ToolOutputMode::Compact, Filtered::Final(Duration::ZERO), 0, false ; "zero_threshold_disables_spilling")]
+    #[tokio::test]
+    async fn spill_follows_the_dispatch_policy(
+        tool: &str,
+        origin: CallOrigin,
+        mode: ToolOutputMode,
+        filtered: Filtered,
+        threshold: usize,
+        spills: bool,
+    ) {
+        let state = TempDir::new().unwrap();
+        let mut ctx = spill_ctx(&state);
+        ctx.output_mode = mode;
+        ctx.config.spill_threshold_bytes = threshold;
+        let done = pipe(
+            &ctx,
+            origin,
+            filtered,
+            plain_done(tool, spill_text(), false),
+        )
+        .await;
+        assert_eq!(done.annotation.is_some(), spills);
+    }
+
+    #[tokio::test]
+    async fn spilled_output_is_stored_and_replaced_by_a_stub() {
+        let state = TempDir::new().unwrap();
+        let ctx = spill_ctx(&state);
+        let text = spill_text();
+        let done = pipe(
+            &ctx,
+            CallOrigin::Model,
+            Filtered::Final(Duration::ZERO),
+            plain_done(SPILL_TOOL, text.clone(), false),
+        )
+        .await;
+
+        let outputs_dir = session_outputs_dir(state.path(), ctx.session_id.as_ref().unwrap().id());
+        assert_eq!(
+            fs::read_to_string(outputs_dir.join(format!("{SPILL_ID}.txt"))).unwrap(),
+            text
+        );
+        assert!(done.output.as_text().contains(SPILL_ID));
+        assert!(done.output.as_text().len() < text.len());
+        assert!(
+            done.annotation
+                .unwrap()
+                .contains(&format!("stored as {SPILL_ID}"))
+        );
+    }
+
+    #[tokio::test]
+    async fn spill_keeps_state_loaded_tools_images_and_the_error_flag() {
+        let state = TempDir::new().unwrap();
+        let ctx = spill_ctx(&state);
+        let output = ToolOutput::Plain(TextOutput {
+            text: spill_text(),
+            instructions: None,
+            state: Some(serde_json::json!({ "batch": "state" })),
+            loaded_tools: vec![SPILL_LOADED_TOOL.to_owned()],
+            images: vec![ImageSource::new(
+                ImageMediaType::Jpeg,
+                Arc::from(SPILL_PIXELS),
+            )],
+        });
+        let done = pipe(
+            &ctx,
+            CallOrigin::Model,
+            Filtered::Final(Duration::ZERO),
+            ToolDoneEvent::new(TEST_ID.into(), Arc::from(SPILL_TOOL), output, true),
+        )
+        .await;
+
+        let ToolOutput::Plain(text_output) = done.output.as_ref() else {
+            panic!("spilling changed the output shape");
+        };
+        assert!(done.is_error);
+        assert!(text_output.text.contains(SPILL_ID));
+        assert_eq!(
+            text_output.state,
+            Some(serde_json::json!({ "batch": "state" }))
+        );
+        assert_eq!(text_output.loaded_tools, vec![SPILL_LOADED_TOOL.to_owned()]);
+        assert_eq!(text_output.images.len(), 1);
     }
 }

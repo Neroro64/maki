@@ -1356,6 +1356,7 @@ async fn session(
             tool_output_lines: maki_config::ToolOutputLines::default(),
             permissions: Arc::clone(&agent_ctx.permissions),
             session_id: agent_ctx.session_id.clone(),
+            state_dir: agent_ctx.state_dir.clone(),
             request_session_id: Some(SessionRef::from(cancellation.mailbox.session_id())),
             // Once the call moves nobody watches its writes, so they honour
             // plan mode from then on, as other background work does.

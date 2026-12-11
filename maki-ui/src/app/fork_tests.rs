@@ -13,7 +13,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::{AgentEvent, SharedBuf, TurnCompleteEvent};
 use maki_config::PluginsConfig;
 use maki_lua::test_support::wait_next;
-use maki_lua::{FloatConfig, InputRequest, UiAction, WinCommand, WinEvent};
+use maki_lua::{
+    FloatConfig, InputRequest, PluginPermissions, PluginReach, UiAction, WinCommand, WinEvent,
+};
 use maki_providers::{Model, ModelTier};
 use std::fs;
 use std::sync::Arc;
@@ -434,4 +436,33 @@ fn command_history_completion_records_and_cycles_executed_commands() {
     assert_eq!(app.input_box.buffer.value(), "/skill:beta second");
     press(&mut app, KeyCode::Down);
     assert_eq!(app.input_box.buffer.value(), "/skill");
+}
+
+#[test]
+fn plugin_completed_skill_and_review_commands_cycle_with_up_arrow() {
+    let mut app = test_app();
+    app.status = Status::Idle;
+    let completer = PluginReach::new(PluginPermissions::trusted());
+
+    let write_and_submit = |app: &mut App, text: &str| {
+        let before = app.input_box.buffer.version();
+        type_text(app, text);
+        app.input_box.buffer.written_by(&completer, before);
+        press(app, KeyCode::Enter);
+    };
+
+    write_and_submit(&mut app, "/review HEAD~1");
+    app.review.close();
+    write_and_submit(&mut app, "/skill:alpha first");
+
+    type_text(&mut app, "/skill:");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.input_box.buffer.value(), "/skill:alpha first");
+
+    for _ in 0.."/skill:alpha first".len() {
+        press(&mut app, KeyCode::Backspace);
+    }
+    type_text(&mut app, "/review ");
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.input_box.buffer.value(), "/review HEAD~1");
 }

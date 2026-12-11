@@ -15,6 +15,7 @@ pub(crate) mod log;
 pub(crate) mod model;
 pub(crate) mod net;
 pub(crate) mod options;
+pub(crate) mod output;
 pub(crate) mod pack;
 pub(crate) mod plan;
 pub(crate) mod provider;
@@ -101,6 +102,10 @@ pub(crate) fn create_maki_global(
         fs::create_fs_table(lua, permissions, Arc::clone(&plugin))?,
     )?;
     maki.set("log", log::create_log_table(lua, Arc::clone(&plugin))?)?;
+    maki.set(
+        "output",
+        output::create_output_table(lua, permissions, Arc::clone(&plugin))?,
+    )?;
     maki.set("lsp", lsp::create_lsp_table(lua, permissions)?)?;
     maki.set("review", review::create_review_table(lua, permissions)?)?;
     maki.set("treesitter", treesitter::create_treesitter_table(lua)?)?;

@@ -467,6 +467,12 @@ impl CommandPalette {
             })
     }
 
+    pub fn matches_input(&mut self, input: &str) -> bool {
+        self.synced_version = None;
+        self.sync(input);
+        self.is_open()
+    }
+
     fn is_open(&self) -> bool {
         !self.filtered.is_empty()
     }

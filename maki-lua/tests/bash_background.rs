@@ -7,13 +7,14 @@ mod common;
 use std::collections::HashMap;
 use std::fs;
 use std::iter;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
 use common::{Chat, Gate, WAIT, done_result, poll_until, request_move};
 use maki_agent::agent::tool_dispatch;
+use maki_agent::output_store::{OutputQuery, query_outputs};
 use maki_agent::template::Vars;
 use maki_agent::tools::{
     CallOrigin, DescriptionContext, ToolAudience, ToolFilter, ToolOutputMode, ToolRegistry,
@@ -27,7 +28,7 @@ use maki_lua::test_support::runtime;
 use maki_lua::{EventHandle, MoveOutcome, PluginHost};
 use maki_providers::test_support::isolated_home;
 use maki_storage::id::MakiId;
-use maki_storage::paths::{session_data_dir, state_dir};
+use maki_storage::paths::{session_data_dir, session_outputs_dir, state_dir};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -36,6 +37,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 const RECEIPT_HEAD: &str = "Running in the background.";
 const LOG_LABEL: &str = "Full output: ";
+const REF_PREFIX: &str = "out_";
 const BASH_DIR: &str = "bash";
 /// The runtime's move note follows the plugin's receipt after a blank line.
 const MOVE_NOTE_SEPARATOR: &str = "\n\n";
@@ -265,6 +267,30 @@ fn progress_line(run: &Run) -> String {
     format!("{LOG_LABEL}{}", run.log_path().display())
 }
 
+/// The `out_XX` ref a finished call names its log by.
+fn stored_ref(text: &str) -> &str {
+    text.lines()
+        .find_map(|line| line.strip_prefix(LOG_LABEL))
+        .and_then(|rest| rest.split(' ').next())
+        .filter(|id| id.starts_with(REF_PREFIX))
+        .unwrap_or_else(|| panic!("no output ref in {text}"))
+}
+
+fn ref_line(id: &str) -> String {
+    format!("{LOG_LABEL}{id} (use output_search with ref=\"{id}\")")
+}
+
+/// The numbered lines `output_search` shows for a stored ref.
+fn stored_lines(session: MakiId, id: &str, offset: usize, limit: usize) -> String {
+    let query = OutputQuery {
+        target: Some(id.to_owned()),
+        offset: Some(offset),
+        limit: Some(limit),
+        ..Default::default()
+    };
+    query_outputs(&session_outputs_dir(&state_dir().unwrap(), session), &query).unwrap()
+}
+
 #[test]
 fn log_keeps_growing_after_the_move_and_the_final_reply_names_it() {
     let mut run = Run::start(
@@ -290,12 +316,17 @@ fn log_keeps_growing_after_the_move_and_the_final_reply_names_it() {
 
     run.release();
     let notice = run.final_notice();
+    let id = stored_ref(&notice);
 
     assert!(
         notice.contains(&format!("before\n{READY_LINE}\nafter-1\nafter-2")),
         "{notice}"
     );
-    assert!(notice.contains(&progress_line(&run)), "{notice}");
+    assert!(notice.contains(&ref_line(id)), "{notice}");
+    assert!(
+        stored_lines(run.session, id, 1, 4).contains("4: after-2"),
+        "{notice}"
+    );
     assert_eq!(
         run.log(),
         format!("before\n{READY_LINE}\nafter-1\nafter-2\n")
@@ -391,7 +422,9 @@ fn a_cut_foreground_reply_names_a_log_with_every_line() {
     let reply = run.reply().expect("the command succeeds");
 
     assert!(reply.contains(TRUNCATED), "{reply}");
-    assert!(reply.ends_with(&progress_line(&run)), "{reply}");
+    let id = stored_ref(&reply);
+    assert!(reply.contains(&ref_line(id)), "{reply}");
+    assert!(stored_lines(run.session, id, 1, 1).contains("1: late-1"));
     let every_line: String = (1..=LATE_LINES)
         .map(|i| format!("late-{i}\n"))
         .chain([format!("{long_line}\n")])
@@ -523,15 +556,21 @@ fn a_bash_in_a_moved_batch_logs_the_output_it_prints_after_the_move() {
     run.release();
     let notice = run.final_notice();
 
+    let id = stored_ref(&notice);
+    assert!(notice.contains(&ref_line(id)), "{notice}");
     let logs = session_data_dir(&state_dir().unwrap(), run.session).join(BASH_DIR);
-    let log_path = notice
-        .split_once(LOG_LABEL)
-        .and_then(|(_, rest)| rest.lines().next())
-        .unwrap_or_else(|| panic!("no log path in {notice}"));
-    assert!(Path::new(log_path).starts_with(&logs), "{log_path}");
+    let log = fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .next()
+        .unwrap_or_else(|| panic!("no log in {}", logs.display()));
     assert_eq!(
-        fs::read_to_string(log_path).unwrap(),
+        fs::read_to_string(&log).unwrap(),
         format!("before\n{READY_LINE}\nafter-1\nafter-2\n")
+    );
+    assert!(
+        stored_lines(run.session, id, 1, 4).contains("4: after-2"),
+        "{notice}"
     );
     assert!(notice.contains("after-1\nafter-2"), "{notice}");
 }
@@ -604,7 +643,7 @@ fn the_view_ends_on_the_line_the_final_reply_ends_on(stop: bool) {
     }
     let notice = run.final_notice();
 
-    let log_line = progress_line(&run);
+    let log_line = ref_line(stored_ref(&notice));
     let status = notice.lines().last().expect("the reply ends on a status");
     assert!(notice.contains(&log_line), "{notice}");
     assert_ne!(status, log_line.as_str(), "{notice}");

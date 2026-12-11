@@ -11,6 +11,7 @@ use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_providers::model::Model;
 use maki_providers::provider::{self, Provider};
 use maki_providers::{Message, RequestOptions, Timeouts};
+use maki_storage::StateDir;
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
@@ -588,6 +589,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         .session
         .as_ref()
         .and_then(|s| s.meta.context_notes.clone());
+    let state_dir = StateDir::resolve().ok();
     let spend = Arc::new(
         params
             .config
@@ -619,6 +621,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                 params.timeouts,
                 Arc::clone(&params.model_policy),
                 initial_notes.clone(),
+                state_dir.clone(),
             )
         });
         let notes = match &seed {
@@ -744,6 +747,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
                             tool_output_lines: ToolOutputLines::default(),
                             permissions: Arc::clone(&task_permissions),
                             session_id: Some(session_ref_clone.clone()),
+                            state_dir: state_dir.clone(),
                             request_session_id: None,
                             background_for: BackgroundFor::None,
                             task_id: None,

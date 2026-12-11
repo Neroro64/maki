@@ -45,7 +45,7 @@ The PowerShell process stays alive for the whole agent session: variables, funct
 - Multiline commands and here-strings are supported, including blank lines.
 - PowerShell errors and nonzero native exit codes are reported as failures. Ordinary errors leave the session usable.
 - A running command that times out kills the process. The next call starts fresh with no state. A timeout while queued leaves the running command alone.
-- Output beyond 2000 lines or 50KB, or hidden by `tail`, is retained in the reported `Full output` log. Read that capture instead of rerunning.
+- Output beyond 2000 lines or 50KB, or hidden by `tail`, is stored as an output ref (`out_XX`). Use `output_search` to inspect it instead of rerunning.
 - Run builds/tests once, unfiltered (no shell tail/filter). Use the tool's `tail` for a bounded view; use a test logger/result artifact for diagnostics the runner does not print.
 - Provide a short `description` (3-5 words).
 - Use the `tail` param to return the last N output lines without changing the command.]]
@@ -151,8 +151,9 @@ maki.api.register_tool({
     local output_parts = {}
     local has_output = false
     local finished = false
+    local store_opts = { session = session, tool = "pwsh", call_id = ctx:tool_use_id() }
     local function final_output(interrupted)
-      return command_output.render(table.concat(output_parts, "\n"), max_lines, max_bytes, input.tail, interrupted)
+      return command_output.render(table.concat(output_parts, "\n"), max_lines, max_bytes, input.tail, interrupted, store_opts)
     end
 
     maki.async.on_cancel(function(reason)

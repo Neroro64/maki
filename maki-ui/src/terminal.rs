@@ -536,6 +536,7 @@ impl TerminalGuard {
         // errors and the panic message reach the screen.
         let restore_hook = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
+            pop_terminal_modes();
             stderr::unmute();
             restore_hook(info);
         }));

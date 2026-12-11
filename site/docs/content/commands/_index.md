@@ -36,7 +36,6 @@ Type `/` in the input box to open the command palette.
 | `/packdel` | Remove undeclared packages (++all, or a name) |
 | `/review` | Explore call-graph diffs (`[source] [target]`), annotate changes, and send review notes to the agent |
 | `/checkpoint` | Toggle git-based checkpoints for this session |
-| `/copy` | Select an agent response to copy to the clipboard |
 | `/orchestrate` | Toggle ledger-based multi-agent mode, or `/orchestrate <objective>` to start |
 | `/design` | Toggle the native UI/UX design workflow. Accepts on, off or toggle. |
 | `/design-note` | Append human design feedback and notify the current session. |
@@ -151,7 +150,7 @@ Aliasing adds a name, so both stay in the palette. Any command works as a target
 - Needs `fs_read`, `fs_write`, `net`, `run`, `session_write`: `/design`, `/design-note`, `/design-view`.
 - Needs `agent`: `/btw`, `/orchestrate`.
 - Needs `agent`, `session_write`: `/compact`, custom commands, MCP prompts.
-- Needs `session_read`: `/copy`, `/copy`.
+- Needs `session_read`: `/copy`.
 - Needs `session_write`: `/new`, `/fork`, `/checkpoint`.
 - Needs `session_write`, `session_settings`: `/rename`, `/sessions`.
 - Needs `session_settings`: `/model`, `/cd`, `/fast`, `/workflow`, `/thinking`.

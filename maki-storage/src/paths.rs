@@ -11,6 +11,7 @@ const FALLBACK_DIR: &str = ".maki";
 const APP_NAME: &str = "maki";
 const PROJECTS_DIR: &str = "projects";
 const TASK_LOGS_DIR: &str = "tasks";
+pub const OUTPUTS_DIR: &str = "outputs";
 pub(crate) const GIT_MARKER: &str = ".git";
 const UNNAMED_PROJECT: &str = "root";
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
@@ -282,6 +283,12 @@ pub fn session_data_dir(state: &Path, session: MakiId) -> PathBuf {
         .join(crate::sessions::SESSIONS_DIR)
         .join(crate::sessions::DATA_DIR)
         .join(session.to_string())
+}
+
+/// The directory under `state` holding one session's spilled tool outputs.
+/// Not created: the output store makes it on the first spill.
+pub fn session_outputs_dir(state: &Path, session: MakiId) -> PathBuf {
+    session_data_dir(state, session).join(OUTPUTS_DIR)
 }
 
 pub fn logs_dir() -> Result<PathBuf, std::io::Error> {

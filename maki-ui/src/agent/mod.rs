@@ -17,6 +17,7 @@ use maki_agent::{
 };
 use maki_config::ModelPolicy;
 use maki_lua::EventHandle;
+use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
@@ -84,6 +85,7 @@ impl AgentDeps {
             self.timeouts,
             Arc::clone(&self.model_policy),
             notes,
+            StateDir::resolve().ok(),
         )
     }
 }

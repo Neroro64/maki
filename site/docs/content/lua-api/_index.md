@@ -145,6 +145,7 @@ The rules:
 | [`maki.model`](#maki-model) | The model behind the focused session. |
 | [`maki.net`](#maki-net) | HTTP, plain TCP, and Unix sockets for plugins. |
 | [`maki.net.Conn`](#maki-net-Conn) | A TCP or Unix socket connection, from `maki.net.connect`, `maki.net.connect_unix` or `Listener:accept`. |
+| [`maki.output`](#maki-output) | Reads, searches and stores outputs that were kept on disk instead of inline. |
 | [`maki.provider`](#maki-provider) | Providers implemented in Lua. |
 | [`maki.pwsh`](#maki-pwsh) | Persistent PowerShell sessions: `maki.pwsh.exec` runs a command in a process that stays alive across tool calls, so variables and cwd persist. |
 | [`maki.provider.auth`](#maki-provider-auth) | Credential storage for the providers this plugin registered. |
@@ -3466,6 +3467,8 @@ Retain captured command output in a private, uniquely named OS-temp log.
 The file survives this call and plugin/session shutdown; OS temp cleanup
 determines its lifetime. Only call when output would otherwise be lost.
 This synchronous helper also works from non-yielding cancellation hooks.
+With an active session, prefer `maki.output.store`, which keeps the output
+in the session's searchable outputs instead of a loose OS-temp file.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -5595,6 +5598,82 @@ Conn:close()
 
 Close the connection. A read or write in flight ends with an error.
 Extra calls do nothing.
+
+
+## maki.output {#maki-output}
+
+Reads, searches and stores outputs that were kept on disk instead of inline.
+
+---
+
+### `maki.output.search()` {#maki-output-search}
+
+```lua
+maki.output.search({opts?})
+```
+
+Searches the outputs a session stored to disk when a tool result was too
+large to keep inline. Each output has an id such as `out_03`. With no `ref`
+and no `query`, lists every output of the session. With `ref` alone, reads
+lines from that output. With `query`, ranks chunks by BM25, or matches lines
+with context when `regex` is true. Results are capped at 8 KiB, and the
+search runs off the Lua thread.
+
+Requires the `session_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts?}` (`table?`) Fields:
+  - `session` (`string?`) session id; defaults to the session of the calling task.
+  - `ref` (`string?`) output id to scope to, or "list" to list outputs.
+  - `query` (`string?`) keyword query, or a regex when `regex` is true.
+  - `regex` (`boolean?`) treat `query` as a regular expression, default false.
+  - `offset` (`integer?`) 1-based first line of a `ref` read.
+  - `limit` (`integer?`) max lines returned, default 80.
+
+**Returns:** (`string|nil`, `string|nil`) Matching lines or listing, or nil and an error.
+
+**Example:**
+
+```lua
+local text, err = maki.output.search({ ref = "out_03", offset = 120, limit = 40 })
+local hits, err2 = maki.output.search({ query = "timeout error", regex = false })
+```
+
+---
+
+### `maki.output.store()` {#maki-output-store}
+
+```lua
+maki.output.store({opts})
+```
+
+Stores a tool's output for a session, so the model can read it later with
+`maki.output.search`. Pass `text` to write new output into the session, or
+`path` to register a file already inside the session data dir without
+copying it. Returns the id such as `out_03`, the absolute path on disk, a
+short stub for the model, and the size. Synchronous, so it also works from
+non-yielding `maki.async.on_cancel` hooks.
+
+**Parameters:**
+
+- `{opts}` (`table`) Fields:
+  - `session` (`string?`) session id; defaults to the session of the calling task.
+  - `text` (`string?`) full output to store. Pass exactly one of `text` or `path`.
+  - `path` (`string?`) existing regular file inside the session data dir, linked in place.
+  - `tool` (`string?`) tool name recorded with the output, default the plugin name.
+  - `call_id` (`string?`) tool call id recorded with the output, default "".
+  - `markdown` (`boolean?`) store as markdown, default false.
+  - `preview_bytes` (`integer?`) size of the stub preview, default the configured spill preview.
+
+**Returns:** (`table|nil`, `string|nil`) `{ id, path, stub, bytes, lines, annotation }`, or nil and an error.
+
+**Example:**
+
+```lua
+local stored, err = maki.output.store({ text = raw, tool = "pwsh", call_id = ctx:tool_use_id() })
+local linked, err2 = maki.output.store({ path = log_path, tool = "bash" })
+```
 
 
 ## maki.provider {#maki-provider}
@@ -10512,9 +10591,11 @@ return M
 ### `require("maki.command_output")`
 
 ```lua
+function M.format_ref(id)
+
 --- Keep the original capture whenever presentation hides output. Interrupted
 --- commands also retain their partial capture, even when it fits on screen.
-function M.render(text, max_lines, max_bytes, tail, interrupted)
+function M.render(text, max_lines, max_bytes, tail, interrupted, store_opts)
 function M.exited(output, code, reduced)
 ```
 

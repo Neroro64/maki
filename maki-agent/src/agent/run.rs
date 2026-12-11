@@ -44,7 +44,9 @@ use crate::{
     SteerKind, TurnCompleteEvent,
 };
 use maki_config::{ModelPolicy, ToolOutputLines};
+use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
+use maki_storage::paths::session_outputs_dir;
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
 /// One compaction is the whole remedy for an overflowing prompt, so a second
@@ -127,6 +129,7 @@ pub struct AgentParams {
     pub tool_output_lines: ToolOutputLines,
     pub permissions: Arc<PermissionManager>,
     pub session_id: Option<SessionRef>,
+    pub state_dir: Option<StateDir>,
     /// Cache-affinity key sent to the provider on LLM requests (`None` falls
     /// back to `session_id`). Subagents set their own stable key here so a
     /// task child's distinct system prompt and tool set never evict the
@@ -200,6 +203,7 @@ pub struct Agent<'h> {
     permissions: Arc<PermissionManager>,
     opts: RequestOptions,
     session_id: Option<SessionRef>,
+    state_dir: Option<StateDir>,
     request_session_id: Option<SessionRef>,
     background_for: BackgroundFor,
     /// The task whose tool call opened this run: `Some` only for a task
@@ -259,6 +263,7 @@ impl<'h> Agent<'h> {
                 .request_session_id
                 .or_else(|| params.session_id.clone()),
             session_id: params.session_id,
+            state_dir: params.state_dir,
             background_for: params.background_for,
             task_id: params.task_id,
             mailbox: params.mailbox,
@@ -1199,6 +1204,7 @@ impl<'h> Agent<'h> {
             event_tx: self.event_tx.clone(),
             mode: self.mode.clone(),
             session_id: self.session_id.clone(),
+            state_dir: self.state_dir.clone(),
             background_for: self.background_for.clone(),
             task_id: self.task_id.clone(),
             context_size: self.gauge.size(),
@@ -1386,6 +1392,14 @@ impl<'h> Agent<'h> {
             self.history.push(Message::synthetic(text));
         }
         self.notes.inject(&self.config, self.history);
+        if let Some(session) = &self.session_id
+            && let Some(state_dir) = &self.state_dir
+            && let Some(manifest) =
+                compaction::outputs_manifest(session_outputs_dir(state_dir.path(), session.id()))
+                    .await
+        {
+            self.history.push(manifest);
+        }
         // The measurement the gauge holds describes the transcript that was
         // just summarized away, so what is left is all it may count.
         if let Some((system, tools)) = self.history.request_prefix() {
@@ -1518,6 +1532,7 @@ pub(crate) mod testing {
                 Arc::default(),
             )),
             session_id: None,
+            state_dir: None,
             request_session_id: None,
             background_for: BackgroundFor::None,
             task_id: None,
@@ -1565,6 +1580,7 @@ mod tests {
     use maki_storage::frame::{FactsUpdate, PlanChange};
     use maki_storage::id::MakiId;
     use serde_json::Value;
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::Mutex as AsyncMutex;
     use tokio::sync::mpsc::UnboundedSender;
@@ -1579,6 +1595,7 @@ mod tests {
     use crate::agent::hook::testing::{Seen, script};
     use crate::mcp::test_support::stub_session;
     use crate::mcp::tool_names;
+    use crate::output_store::{COMPACTION_MANIFEST_HEADER, store_output};
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
     use crate::template::Vars;
@@ -4814,6 +4831,93 @@ mod tests {
         assert_eq!(nudges, expected_nudges);
     }
 
+    const SPILL_TOOL: &str = "spill_probe";
+    const SPILL_LINE: &str = "a line of a tool output that keeps going and going\n";
+    const SPILL_REPEAT: usize = 400;
+    const SPILL_ID: &str = "out_01";
+
+    struct SpillingTool;
+
+    struct SpillingInvocation;
+
+    impl ToolInvocation for SpillingInvocation {
+        fn start_header(&self) -> HeaderFuture {
+            HeaderFuture::Ready(HeaderResult::plain(SPILL_TOOL.into()))
+        }
+        fn execute<'a>(self: Box<Self>, _ctx: &'a ToolContext) -> ExecFuture<'a> {
+            Box::pin(async {
+                ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(
+                    SPILL_LINE.repeat(SPILL_REPEAT).into(),
+                )))
+            })
+        }
+    }
+
+    impl Tool for SpillingTool {
+        fn name(&self) -> &str {
+            SPILL_TOOL
+        }
+        fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+            SPILL_TOOL.into()
+        }
+        fn schema(&self) -> Value {
+            json!({ "type": "object" })
+        }
+        fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+            Ok(Box::new(SpillingInvocation))
+        }
+    }
+
+    fn spill_setup(agent: &mut Agent<'_>, state: &Path, session: &SessionRef) {
+        agent.session_id = Some(session.clone());
+        agent.state_dir = Some(StateDir::from_path(state.to_path_buf()));
+        let registry = ToolRegistry::new();
+        registry
+            .register(
+                Arc::new(SpillingTool),
+                ToolSource {
+                    plugin: SPILL_TOOL.into(),
+                },
+            )
+            .unwrap();
+        agent.registry = Arc::new(registry);
+    }
+
+    /// The stub is written into the history on the turn that made it, so the
+    /// next request only appends to what the model already saw.
+    #[tokio::test]
+    async fn spilled_output_is_appended_and_never_rewritten() {
+        let state = TempDir::new().unwrap();
+        let session = SessionRef::from(MakiId::generate());
+        let mut h = Harness::new(Vec::new());
+        *h.world.tool.lock().unwrap() = SPILL_TOOL;
+        let responses = vec![
+            tool_call_response(SPILL_TOOL, "t1"),
+            text_response(StopReason::EndTurn),
+        ];
+        h.run(default_input(), responses, |agent| {
+            spill_setup(agent, state.path(), &session);
+        })
+        .await;
+        h.run(
+            default_input(),
+            vec![text_response(StopReason::EndTurn)],
+            |agent| spill_setup(agent, state.path(), &session),
+        )
+        .await;
+
+        h.assert_append_only();
+        let requests = h.requests.lock().unwrap();
+        let last = requests.last().unwrap();
+        assert!(
+            last.messages
+                .iter()
+                .any(|m| m.to_string().contains(SPILL_ID)),
+            "expected {SPILL_ID} in messages: {:#?}",
+            last.messages
+        );
+    }
+
     /// Wiring this to `None` to make the struct literal compile would
     /// silently reintroduce the bug the field exists to fix.
     #[test]
@@ -6087,6 +6191,44 @@ mod tests {
             without_clock(&messages[agent.carry_from..]),
             without_clock(&expected_tail)
         );
+    }
+
+    const STORED_TOOL: &str = "bash";
+    const STORED_CALL: &str = "call_1";
+    const STORED_PAYLOAD: &str = "stored payload";
+    const STORED_PREVIEW_BYTES: usize = 1024;
+
+    #[test_case(true, true ; "injected_when_outputs_are_stored")]
+    #[test_case(false, false ; "absent_when_nothing_is_stored")]
+    #[tokio::test]
+    async fn compaction_injects_stored_outputs_manifest(stored: bool, injected: bool) {
+        let state = TempDir::new().unwrap();
+        let session = SessionRef::generate();
+        if stored {
+            store_output(
+                &session_outputs_dir(state.path(), session.id()),
+                STORED_TOOL,
+                STORED_CALL,
+                STORED_PAYLOAD,
+                false,
+                STORED_PREVIEW_BYTES,
+            )
+            .unwrap();
+        }
+        let mut history = History::new(vec![Message::user("go".into())]);
+        let (mut agent, _event_rx) =
+            make_agent(MockProvider::new(vec![summary_response()]), &mut history);
+        agent.session_id = Some(session);
+        agent.state_dir = Some(StateDir::from_path(state.path().to_path_buf()));
+
+        agent.do_compact(CompactSteer::default()).await.unwrap();
+
+        let has_manifest = agent.history.as_slice().iter().any(|message| {
+            message
+                .first_text_content()
+                .is_some_and(|text| text.starts_with(COMPACTION_MANIFEST_HEADER))
+        });
+        assert_eq!(has_manifest, injected);
     }
 
     /// Lands its command once the stop layer has spent the allowance, keyed on

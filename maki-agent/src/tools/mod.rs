@@ -53,6 +53,7 @@ use maki_config::{ModelPolicy, ToolOutputLines};
 use maki_providers::Model;
 use maki_providers::RequestOptions;
 use maki_providers::provider::Provider;
+use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 
 pub(crate) const TOOL_NAME_FIELD: &str = "name";
@@ -379,6 +380,9 @@ pub struct ToolContext {
     /// so a tool can always tell which conversation it is serving. `None`
     /// when there is no session at all, like the `maki index` one-shot.
     pub session_id: Option<SessionRef>,
+    /// Where spilled tool output lands, under the session's outputs dir. `None`
+    /// keeps every output inline, as in tests and one-shots.
+    pub state_dir: Option<StateDir>,
     /// See [`crate::AgentParams::background_for`]. Every nested call clones
     /// this context, so batch and code_execution children carry it too.
     pub background_for: BackgroundFor,
@@ -678,6 +682,7 @@ pub fn interpreter_ctx(
         event_tx: event_tx.clone(),
         mode: mode.clone(),
         session_id: None,
+        state_dir: None,
         background_for: BackgroundFor::None,
         task_id: None,
         tool_use_id: None,
@@ -912,6 +917,7 @@ pub mod test_support {
             None,
             Timeouts::default(),
             Arc::default(),
+            None,
             None,
         )
     }

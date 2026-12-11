@@ -165,6 +165,10 @@ declare maki: {
     request: @checked (url: string, opts: any) -> (any, string?),
     connect: @checked (host: string, port: number, opts: any) -> (any, string?),
   },
+  output: {
+    search: @checked (opts: any) -> (string?, string?),
+    store: @checked (opts: any) -> (any, string?),
+  },
   pack: {
     add: @checked (specs: any, opts: any) -> (),
     get: @checked (names: any, opts: any) -> (any, string?),

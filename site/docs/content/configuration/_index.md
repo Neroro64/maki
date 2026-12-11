@@ -156,6 +156,10 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `checkpoint` | bool | `false` | - | Save turn-end filesystem checkpoints outside Git repositories; Git projects use hidden per-turn snapshot refs automatically |
 | `context_notes` | bool | `false` | - | Give the agent a context_notes notebook that survives compaction, with reminders near the compaction threshold |
 | `cache_keepalive_secs` | u64 | `240` | - | Seconds between lightweight prompt-cache keepalive pings while waiting on non-sleep tools or background tasks (0 to disable) |
+| `spill_threshold_bytes` | usize | `12288` | - | Tool output larger than this many bytes is stored on disk and the model gets a preview plus an `output_search` reference (0 to disable spilling) |
+| `spill_threshold_lines` | usize | `250` | - | Tool output with more lines than this is stored on disk like oversized output (0 to disable the line threshold) |
+| `spill_preview_bytes` | usize | `1536` | 256 | Bytes of a spilled tool output kept inline as its preview |
+| `spill_exclude_tools` | string[] | `read, index, edit, multiedit, write, todo_write, question, output_search` | - | Tools whose output is never stored on disk |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
 
 ### `provider`

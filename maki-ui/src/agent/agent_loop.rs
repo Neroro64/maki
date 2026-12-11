@@ -360,6 +360,7 @@ impl AgentLoop {
                 tool_output_lines: self.seed.tool_output_lines,
                 permissions: Arc::clone(&self.seed.permissions),
                 session_id: Some(self.seed.session_id.clone()),
+                state_dir: self.seed.state_dir.clone(),
                 request_session_id: None,
                 background_for: BackgroundFor::None,
                 task_id: None,

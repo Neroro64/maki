@@ -92,6 +92,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::net::unix::DOCS,
         #[cfg(unix)]
         &api::net::unix::LISTENER_DOCS,
+        &api::output::DOCS,
         &api::provider::DOCS,
         &api::pwsh::DOCS,
         &api::provider::AUTH_DOCS,

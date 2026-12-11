@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 35 built-in tools in this reference (34 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 36 built-in tools in this reference (35 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -366,6 +366,20 @@ Read the newest normalized messages of a stored session, without opening or resu
 |-----------|------|----------|-------------|
 | `id` | string | yes | Stored session id or unique prefix. |
 | `last` | integer | no | Newest message count, default 4. |
+
+### `output_search` {#output_search}
+
+Read or search a tool output that was stored because it was too large to keep inline.
+
+**Permission:** undeclared
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `limit` | integer | no | Max lines returned, default 80. |
+| `offset` | integer | no | 1-based first line when reading a ref. |
+| `query` | string | no | Keyword query, or regex when regex is true. |
+| `ref` | string | no | Stored output id such as out_03, or "list". |
+| `regex` | boolean | no | Treat query as a regular expression, default false. |
 
 ## Web & Design
 

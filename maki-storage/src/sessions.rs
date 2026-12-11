@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::checkpoint::StoredCheckpoint;
 use crate::frame::StoredFrame;
 use crate::id::{MakiId, MakiIdParseError};
-use crate::paths::{canonical_key, session_task_logs_dir};
+use crate::paths::{canonical_key, session_outputs_dir, session_task_logs_dir};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -339,6 +339,25 @@ impl ClaimInner {
             ClaimOrigin::Existing => locate_session_file(&self.dir, self.id).is_some(),
         }
     }
+}
+
+/// A missing source outputs dir means nothing was ever spilled, so there is
+/// nothing to copy and no destination dir is made.
+fn copy_outputs(storage: &StateDir, from: MakiId, to: MakiId) -> Result<(), StorageError> {
+    let entries = match fs::read_dir(session_outputs_dir(storage.path(), from)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let dst_dir = session_outputs_dir(storage.path(), to);
+    fs::create_dir_all(&dst_dir)?;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), dst_dir.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
 }
 
 fn locks_dir(dir: &Path) -> PathBuf {
@@ -2222,6 +2241,7 @@ where
             }
             *plan_path = own_path.to_string_lossy().into_owned();
         }
+        copy_outputs(storage, self.id, id)?;
         self.id = id;
         self.cwd = cwd.into();
         self.token_usage = U::default();
@@ -2775,7 +2795,7 @@ mod tests {
     use crate::StateDir;
     use crate::frame::PromptFacts;
     use crate::id::MakiId;
-    use crate::paths::session_task_logs_dir;
+    use crate::paths::{session_outputs_dir, session_task_logs_dir};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, HashMap};
     use std::fs::{self, OpenOptions};
@@ -3360,6 +3380,58 @@ mod tests {
         let fork_plan = PathBuf::from(forked.meta.plan_path.unwrap());
         assert_ne!(fork_plan, original_plan);
         assert_eq!(fs::read_to_string(&fork_plan).ok().as_deref(), plan);
+    }
+
+    const MANIFEST: &str = "manifest.jsonl";
+    const MANIFEST_LINE: &str = "{\"id\":\"out_01\"}\n";
+    const SPILLED: &str = "out_01.txt";
+    const SPILLED_BODY: &str = "spilled body";
+    const FORK_SPILLED_BODY: &str = "rewritten by the fork";
+    const FORK_ONLY: &str = "out_02.txt";
+
+    #[test]
+    fn fork_copies_spilled_outputs_and_isolates_them() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let original: TestSession = Session::new("m", "/project");
+        let original_id = original.id;
+        let original_outputs = session_outputs_dir(storage.path(), original_id);
+        fs::create_dir_all(&original_outputs).unwrap();
+        fs::write(original_outputs.join(MANIFEST), MANIFEST_LINE).unwrap();
+        fs::write(original_outputs.join(SPILLED), SPILLED_BODY).unwrap();
+
+        let fork_id = MakiId::generate();
+        original.fork(fork_id, "/project", &storage).unwrap();
+
+        let fork_outputs = session_outputs_dir(storage.path(), fork_id);
+        assert_eq!(
+            fs::read_to_string(fork_outputs.join(MANIFEST)).unwrap(),
+            MANIFEST_LINE
+        );
+        assert_eq!(
+            fs::read_to_string(fork_outputs.join(SPILLED)).unwrap(),
+            SPILLED_BODY
+        );
+
+        fs::write(fork_outputs.join(SPILLED), FORK_SPILLED_BODY).unwrap();
+        fs::write(fork_outputs.join(FORK_ONLY), SPILLED_BODY).unwrap();
+        assert_eq!(
+            fs::read_to_string(original_outputs.join(SPILLED)).unwrap(),
+            SPILLED_BODY
+        );
+        assert!(!original_outputs.join(FORK_ONLY).exists());
+    }
+
+    #[test]
+    fn fork_without_spilled_outputs_creates_no_outputs_dir() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let original: TestSession = Session::new("m", "/project");
+        let fork_id = MakiId::generate();
+
+        original.fork(fork_id, "/project", &storage).unwrap();
+
+        assert!(!session_outputs_dir(storage.path(), fork_id).exists());
     }
 
     #[test]
