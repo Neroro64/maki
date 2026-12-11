@@ -1450,6 +1450,29 @@ fn streaming_with_cached_segments_shows_end_on_auto_scroll() {
 }
 
 #[test]
+fn answer_start_pins_viewport_instead_of_following_bottom() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::new(
+        DisplayRole::User,
+        "a\n".repeat(20).trim().into(),
+    ));
+    let answer = (0..50)
+        .map(|i| format!("answer_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    panel.text_delta("answer_0");
+    render(&mut panel, 80, 10);
+    panel.streaming_text.set_buffer(&answer);
+
+    let terminal = render(&mut panel, 80, 10);
+    assert!(!panel.auto_scroll);
+
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("answer_0"), "should show answer start");
+    assert!(!screen.contains("answer_49"), "should not follow the end");
+}
+
+#[test]
 fn search_text_includes_truncated_bash_output() {
     let full_output = (0..100)
         .map(|i| format!("line {i}"))

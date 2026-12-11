@@ -136,6 +136,11 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
+    /// A text block just started streaming and `view` has yet to find its segment.
+    text_start_pending: bool,
+    /// Segment of the streaming answer, kept on screen instead of following the
+    /// bottom until the reader scrolls, a tool starts or a new prompt is sent.
+    text_pin: Option<usize>,
 }
 
 impl MessagesPanel {
@@ -187,6 +192,8 @@ impl MessagesPanel {
             session_id: None,
             task_id: None,
             live_start: 0,
+            text_start_pending: false,
+            text_pin: None,
         }
     }
 
@@ -288,6 +295,9 @@ impl MessagesPanel {
 
     pub fn text_delta(&mut self, text: &str) {
         self.flush_thinking();
+        if self.streaming_text.is_empty() {
+            self.text_start_pending = true;
+        }
         self.streaming_text.push(text);
     }
 
@@ -298,6 +308,7 @@ impl MessagesPanel {
     }
 
     pub fn tool_pending(&mut self, id: String, name: &str) {
+        self.text_pin = None;
         self.flush();
         let role = DisplayRole::Tool(Box::new(ToolRole {
             id,
@@ -848,6 +859,7 @@ impl MessagesPanel {
     fn scroll_to(&mut self, pos: ScrollPos) {
         self.scroll = pos;
         self.auto_scroll = false;
+        self.text_pin = None;
     }
 
     pub fn auto_scroll(&self) -> bool {
@@ -860,6 +872,7 @@ impl MessagesPanel {
 
     pub fn enable_auto_scroll(&mut self) {
         self.auto_scroll = true;
+        self.text_pin = None;
     }
 
     pub fn scroll_to_segment(&mut self, segment_index: usize) {
@@ -878,6 +891,7 @@ impl MessagesPanel {
     pub fn restore_scroll(&mut self, scroll: ScrollPos, auto_scroll: bool) {
         self.scroll = scroll;
         self.auto_scroll = auto_scroll;
+        self.text_pin = None;
     }
 
     pub fn set_highlight_segment(&mut self, idx: Option<usize>) {
@@ -1168,6 +1182,9 @@ impl MessagesPanel {
         }
 
         self.rebuild_live_segments(width);
+        if std::mem::take(&mut self.text_start_pending) && !self.streaming_text.is_empty() {
+            self.text_pin = Some(self.cache.len() - 1);
+        }
 
         // The reflow window is picked from `scroll` and the bottom pin, and
         // the reflow changes the heights both are derived from: resolve
@@ -1175,6 +1192,10 @@ impl MessagesPanel {
         self.resolve_scroll(has_selection);
         self.reflow_viewport(width);
         self.resolve_scroll(has_selection);
+        if let Some(seg) = self.text_pin {
+            self.scroll = ScrollPos { seg, row: 0 };
+            self.auto_scroll = false;
+        }
 
         let viewport = Rect::new(area.x, area.y, width, area.height);
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
