@@ -235,13 +235,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         plugin_access: WRITES_SESSION,
     },
     BuiltinCommand {
-        name: "/copy",
-        description: "Select an agent response to copy to the clipboard",
-        max_args: 0,
-        bang: false,
-        plugin_access: PluginAccess::Needs(&[Permission::SessionRead]),
-    },
-    BuiltinCommand {
         name: "/orchestrate",
         description: "Toggle ledger-based multi-agent mode, or `/orchestrate <objective>` to start",
         max_args: usize::MAX,
