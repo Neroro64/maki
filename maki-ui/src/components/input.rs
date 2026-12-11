@@ -5,6 +5,7 @@ pub use history_search::{HistorySearch, HistorySearchKey};
 
 use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use self::decor::{LangCache, LineDecor};
@@ -199,7 +200,10 @@ impl InputBox {
             self.buffer.handle_motion_key(key, false)
         };
         match result {
-            EditResult::Changed => InputAction::Changed,
+            EditResult::Changed => {
+                self.clear_recall();
+                InputAction::Changed
+            }
             EditResult::Moved | EditResult::Ignored => InputAction::None,
         }
     }
@@ -207,6 +211,7 @@ impl InputBox {
     pub fn handle_paste(&mut self, text: &str) -> InputAction {
         self.follow_cursor = true;
         self.buffer.insert_text(text);
+        self.clear_recall();
         InputAction::Changed
     }
 
@@ -250,17 +255,26 @@ impl InputBox {
     /// terminals that deliver it; Alt+Z is the portable spelling.
     pub fn undo(&mut self) -> bool {
         self.follow_cursor = true;
-        self.buffer.undo()
+        let changed = self.buffer.undo();
+        if changed {
+            self.clear_recall();
+        }
+        changed
     }
 
     pub fn redo(&mut self) -> bool {
         self.follow_cursor = true;
-        self.buffer.redo()
+        let changed = self.buffer.redo();
+        if changed {
+            self.clear_recall();
+        }
+        changed
     }
 
     pub fn newline(&mut self) {
         self.follow_cursor = true;
         self.buffer.add_line();
+        self.clear_recall();
     }
 
     pub fn new(history: InputHistory, max_input_lines: u32) -> Self {
@@ -382,19 +396,27 @@ impl InputBox {
             buf.remove_char();
             buf.add_line();
         });
+        self.clear_recall();
     }
 
     /// A recall opens the command palette on a `/` text with nobody holding
     /// it to the plugins that wrote it, and the palette matches loosely, so
     /// a `/yol` a plugin wrote would come back as the user's `/yolo`. Such a
     /// text stays out of history.
+    #[cfg(test)]
     pub fn submit(&mut self) -> Option<Submission> {
+        let record_history = !(sent_text(self.buffer.value()).starts_with(COMMAND_PREFIX)
+            && !self.buffer.writers().is_empty());
+        self.submit_with_history(record_history)
+    }
+
+    pub fn submit_with_history(&mut self, record_history: bool) -> Option<Submission> {
         let text = sent_text(self.buffer.value()).to_string();
         let images = mem::take(&mut self.pending_images);
         if text.is_empty() && images.is_empty() {
             return None;
         }
-        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
+        if record_history {
             self.history.push(text.clone());
         }
         self.discard();
@@ -533,10 +555,14 @@ impl InputBox {
         self.layout.get_mut().relayout(&self.buffer, &moved);
         self.follow_cursor = true;
         if self.buffer.version() != before {
-            self.history_index = None;
-            self.draft = Prompt::default();
+            self.clear_recall();
         }
         Ok(caret)
+    }
+
+    fn clear_recall(&mut self) {
+        self.history_index = None;
+        self.draft = Prompt::default();
     }
 
     /// A whole prompt no plugin wrote: a restored draft, a rewind prompt. The
@@ -546,6 +572,7 @@ impl InputBox {
     /// [`TextBuffer::swap_prompt`].
     pub fn set_input(&mut self, s: &str) {
         self.buffer.set_value(s);
+        self.clear_recall();
     }
 
     /// [`Self::set_input`] for text made from what the input holds: a
@@ -558,6 +585,7 @@ impl InputBox {
             writers,
             ..Prompt::default()
         });
+        self.clear_recall();
     }
 
     /// `false` when there is no older entry to recall.
@@ -566,9 +594,11 @@ impl InputBox {
         let Some(Some(new_index)) = self.recall_target(true) else {
             return false;
         };
+        let was_recall = self.is_untouched_recall();
         let entry = self.history_entry(new_index);
         let shown = self.buffer.swap_prompt(entry);
-        if self.history_index.replace(new_index).is_none() {
+        self.history_index = Some(new_index);
+        if !was_recall {
             self.draft = shown;
         }
         self.buffer.move_to_end();
@@ -604,7 +634,7 @@ impl InputBox {
     /// Command prefix when browsing history for a `/` command, e.g. `"/review "`
     /// or `"/skill"`. `None` for normal (non-command) drafts or empty input.
     fn command_history_prefix(&self) -> Option<&str> {
-        let source = if self.history_index.is_some() {
+        let source = if self.is_untouched_recall() {
             self.draft.text.as_str()
         } else {
             self.buffer.value()
@@ -613,14 +643,16 @@ impl InputBox {
         trimmed.starts_with(COMMAND_PREFIX).then_some(trimmed)
     }
 
-    /// Indices of up to [`COMMAND_HISTORY_LIMIT`] most recent history entries
-    /// starting with `prefix` (case-insensitive), ordered newest-first.
+    /// Indices of up to [`COMMAND_HISTORY_LIMIT`] most recent distinct history
+    /// entries starting with `prefix` (case-insensitive), ordered newest-first.
     fn command_history_matches(&self, prefix: &str) -> Vec<usize> {
         let needle = prefix.to_lowercase();
+        let mut seen = HashSet::new();
         let mut matches = Vec::new();
         for index in (0..self.history.len()).rev() {
             if let Some(entry) = self.history.get(index)
                 && entry.to_lowercase().starts_with(&needle)
+                && seen.insert(entry)
             {
                 matches.push(index);
                 if matches.len() == COMMAND_HISTORY_LIMIT {
@@ -635,9 +667,10 @@ impl InputBox {
     /// `None` for the draft a recall covers. The outer `None` when it goes
     /// nowhere.
     fn recall_target(&self, older: bool) -> Option<Option<usize>> {
+        let active_index = self.is_untouched_recall().then_some(self.history_index).flatten();
         if let Some(prefix) = self.command_history_prefix() {
             let matches = self.command_history_matches(prefix);
-            return match (older, self.history_index) {
+            return match (older, active_index) {
                 (true, None) => matches.first().copied().map(Some),
                 (true, Some(index)) => matches
                     .iter()
@@ -654,7 +687,7 @@ impl InputBox {
                 ),
             };
         }
-        match (older, self.history_index) {
+        match (older, active_index) {
             (true, None) => self.history.len().checked_sub(1).map(Some),
             (true, Some(index)) => index.checked_sub(1).map(Some),
             (false, None) => None,
@@ -1182,6 +1215,30 @@ mod tests {
         assert_eq!(input.buffer.value(), "/skill:test unit tests");
         assert!(input.history_down());
         assert_eq!(input.buffer.value(), "/skill");
+    }
+
+    #[test]
+    fn command_history_deduplicates_and_resets_after_edit() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.push_history("/review HEAD~2".into());
+        input.push_history("unrelated".into());
+        input.push_history("/review HEAD~1".into());
+        input.push_history("unrelated 2".into());
+        input.push_history("/review HEAD~1".into());
+
+        // Recall latest entry, then backspace it and type a command prefix.
+        assert!(input.history_up());
+        assert_eq!(input.buffer.value(), "/review HEAD~1");
+        for _ in 0.."/review HEAD~1".len() {
+            input.handle_key(KeyCode::Backspace.into(), InputMode::Insert);
+        }
+        type_text(&mut input, "/review ");
+
+        assert!(input.history_up());
+        assert_eq!(input.buffer.value(), "/review HEAD~1");
+        assert!(input.history_up());
+        assert_eq!(input.buffer.value(), "/review HEAD~2");
+        assert!(!input.history_up());
     }
 
     const DRAFT: &str = "draft";

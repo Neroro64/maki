@@ -4,6 +4,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use arc_swap::ArcSwap;
 use maki_config::ModelPolicy;
 use maki_providers::{Message, RequestOptions, TaskAnswer, TaskEnd, TaskSettled, Timeouts};
+use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -323,6 +324,7 @@ pub struct SessionMailbox {
 /// to clone, so it builds one from this.
 pub struct AgentSeed {
     pub session_id: SessionRef,
+    pub state_dir: Option<StateDir>,
     pub model_slot: Arc<ArcSwap<ModelSlot>>,
     pub config: AgentConfig,
     pub tool_output_lines: ToolOutputLines,
@@ -726,9 +728,11 @@ impl AgentSeed {
         timeouts: Timeouts,
         model_policy: Arc<ModelPolicy>,
         notes: Option<String>,
+        state_dir: Option<StateDir>,
     ) -> Self {
         Self {
             session_id,
+            state_dir,
             model_slot,
             config,
             tool_output_lines,
@@ -790,6 +794,7 @@ impl AgentSeed {
             provider: Arc::clone(&slot.provider),
             model: Arc::new(slot.model.clone()),
             session_id: Some(self.session_id.clone()),
+            state_dir: self.state_dir.clone(),
             background_for: BackgroundFor::Chat(self.session_id.id()),
             mcp: self.mcp.clone(),
             config: self.config.clone(),

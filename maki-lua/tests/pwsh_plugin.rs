@@ -1,3 +1,4 @@
+use std::fs;
 use std::sync::Arc;
 
 use maki_agent::tools::test_support::stub_ctx;
@@ -6,11 +7,13 @@ use maki_agent::{AgentMode, ToolOutput};
 use maki_lua::PluginHost;
 use maki_lua::test_support::runtime;
 use maki_storage::id::SessionRef;
+use maki_storage::paths::{session_data_dir, state_dir};
 use serde_json::{Value, json};
 use test_case::test_case;
 
 const PWSH_PLUGIN_SRC: &str = include_str!("../../plugins/pwsh/init.lua");
 const BATCH_PLUGIN_SRC: &str = include_str!("../../plugins/batch/init.lua");
+const OUTPUT_SEARCH_SRC: &str = include_str!("../../plugins/output_search/init.lua");
 
 const SESSION_A: &str = "01965087-4c71-7f00-8000-000000000000";
 const SESSION_B: &str = "01965087-4c71-7f00-8000-000000000001";
@@ -31,6 +34,8 @@ fn load_pwsh_host() -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     host.load_source("pwsh", PWSH_PLUGIN_SRC).unwrap();
+    host.load_source("output_search", OUTPUT_SEARCH_SRC)
+        .unwrap();
     (reg, host)
 }
 
@@ -41,10 +46,15 @@ fn session_ctx(id: &str) -> ToolContext {
     ctx
 }
 
-fn exec_result(reg: &ToolRegistry, input: Value, ctx: &ToolContext) -> Result<String, String> {
+fn call_tool(
+    reg: &ToolRegistry,
+    name: &str,
+    input: Value,
+    ctx: &ToolContext,
+) -> Result<String, String> {
     let entry = reg
-        .get("pwsh")
-        .unwrap_or_else(|| panic!("tool pwsh not registered"));
+        .get(name)
+        .unwrap_or_else(|| panic!("tool {name} not registered"));
     let inv = entry.tool.parse(&input).expect("parse failed");
     let res = runtime().block_on(async { inv.execute(ctx).await }).output;
     match res {
@@ -52,6 +62,18 @@ fn exec_result(reg: &ToolRegistry, input: Value, ctx: &ToolContext) -> Result<St
         Ok(other) => panic!("unexpected output: {other:?}"),
         Err(e) => Err(e),
     }
+}
+
+fn exec_result(reg: &ToolRegistry, input: Value, ctx: &ToolContext) -> Result<String, String> {
+    call_tool(reg, "pwsh", input, ctx)
+}
+
+fn strip_line_numbers(numbered: &str) -> String {
+    numbered
+        .lines()
+        .map(|line| line.split_once(": ").map_or(line, |(_, text)| text))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn exec(reg: &ToolRegistry, input: Value, ctx: &ToolContext) -> String {
@@ -108,23 +130,30 @@ fn pwsh_missing_command_is_rejected() {
     );
 }
 
-#[test_case("1..5", 2, "4\n5"; "last_two_lines")]
-#[test_case("1..5", 1, "5"; "last_line")]
-#[test_case("1..2", 5, "1\n2"; "fewer_lines_than_requested")]
-#[test_case("$null", 2, EXIT_SUCCESS; "empty_output")]
-#[test_case("Write-Output \"first`n`nlast\"", 2, "\nlast"; "blank_line")]
-fn pwsh_tail_returns_the_last_lines(command: &str, tail: usize, expected: &str) {
+#[test_case("1..5", 2, "4\n5", "1\n2\n3\n4\n5"; "last_two_lines")]
+#[test_case("1..5", 1, "5", "1\n2\n3\n4\n5"; "last_line")]
+#[test_case("1..2", 5, "1\n2", "1\n2"; "fewer_lines_than_requested")]
+#[test_case("$null", 2, EXIT_SUCCESS, ""; "empty_output")]
+#[test_case("Write-Output \"first`n`nlast\"", 2, "\nlast", "first\n\nlast"; "blank_line")]
+fn pwsh_tail_returns_the_last_lines(command: &str, tail: usize, expected: &str, full: &str) {
     let (reg, _host) = load_pwsh_host();
-    let ctx = session_ctx(SESSION_A);
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    let session = SessionRef::generate();
+    ctx.session_id = Some(session.clone());
     let out = exec_result(&reg, json!({ "command": command, "tail": tail }), &ctx).unwrap();
     if let Some((visible, retained)) = out.split_once("\nFull output: ") {
         assert_eq!(visible, expected);
-        let (path, status) = retained.rsplit_once('\n').unwrap();
+        let (reference, status) = retained.rsplit_once('\n').unwrap();
         assert_eq!(status, EXIT_SUCCESS);
-        let capture = std::fs::read_to_string(path).unwrap();
-        assert!(capture.ends_with(expected), "{capture}");
-        assert_ne!(capture, expected);
-        std::fs::remove_file(path).unwrap();
+        let id = reference.split(' ').next().unwrap();
+        assert!(id.starts_with("out_"), "{id}");
+        assert_eq!(
+            reference,
+            format!("{id} (use output_search with ref=\"{id}\")")
+        );
+        let capture = call_tool(&reg, "output_search", json!({ "ref": id }), &ctx).unwrap();
+        assert_eq!(strip_line_numbers(&capture), full);
+        fs::remove_dir_all(session_data_dir(&state_dir().unwrap(), session.id())).unwrap();
     } else {
         assert_eq!(out, expected);
     }

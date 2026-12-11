@@ -20,6 +20,7 @@ pub use mcp::{
     McpCommand, McpHandle, McpPromptArg, McpPromptInfo, McpSession, McpSnapshot, McpSnapshotReader,
     ToolDeferral,
 };
+pub mod output_store;
 pub mod session;
 mod session_control;
 pub use session_control::{Activity, Delivery, EndReason, SessionControl};

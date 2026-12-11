@@ -181,6 +181,10 @@ static BUNDLED_PLUGINS: &[BundledPlugin] = &[
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/session_index"),
     },
     BundledPlugin {
+        name: "output_search",
+        dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/output_search"),
+    },
+    BundledPlugin {
         name: "review",
         dir: include_dir!("$CARGO_MANIFEST_DIR/../plugins/review"),
     },

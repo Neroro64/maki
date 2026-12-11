@@ -26,6 +26,7 @@ use maki_config::{
 use maki_lua::test_support::runtime;
 use maki_lua::{PluginHost, set_allowed_private_hosts};
 use maki_storage::id::SessionRef;
+use maki_storage::paths::{session_outputs_dir, state_dir};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -38,6 +39,7 @@ const TOOLS: &[&str] = &[
     "glob",
     "batch",
     "webfetch",
+    "output_search",
 ];
 const NO_OUTPUT: &str = "(no output)";
 const GREP_NOTE_TWO_LEFT: &str = "[limit of 1 reached, 2 more match groups from 2 files not shown]";
@@ -66,14 +68,15 @@ const LANDMARK_PAGE: &[u8] =
     br#"<nav><a href="/">Home</a></nav><main><p>body</p></main><footer>legal</footer>"#;
 const PLAIN_TYPE: &str = "text/plain; charset=utf-8";
 const ONE_LINE_BYTES: usize = 4 * 1024 * 1024;
-const SAVED_PREFIX: &str = "Page saved to ";
+const SAVED_PREFIX: &str = "Page stored as ";
 const LAST_HEADING: &str = "## End";
 const READ_LINE_BYTES: usize = 500;
 const OUTLINE_HEADINGS: usize = 100;
 const HEADING_ENTRY: &str = ": #";
 const TOP_HEADING_ENTRY: &str = ": # ";
-const GREP_HINT: &str = "Search it with grep";
-const LEFT_OUT_NOTE: &str = " more headings, grep for '^#' to list them]";
+const SEARCH_HINT: &str = "Use output_search with ref=\"";
+const LEFT_OUT_NOTE: &str =
+    " more headings; use output_search with query=\"^#\" and regex=true to list them]";
 const LATIN1_E_ACUTE: u8 = 0xe9;
 const BINARY_TYPE: &str = "application/pdf";
 const BINARY_PAYLOAD: &[u8] = b"%PDF-1.7\n\0\x01\x02";
@@ -114,6 +117,22 @@ maki.api.register_tool({
     end,
 })
 "#;
+
+/// The `out_XX` ref of a saved page reply.
+fn saved_ref(output: &str) -> &str {
+    output
+        .strip_prefix(SAVED_PREFIX)
+        .and_then(|rest| rest.split(' ').next())
+        .filter(|id| id.starts_with("out_"))
+        .expect(output)
+}
+
+/// The stored text behind a ref, read from its file.
+fn stored_output(ctx: &ToolContext, id: &str) -> String {
+    let session = ctx.session_id.as_ref().unwrap().id();
+    let path = session_outputs_dir(&state_dir().unwrap(), session).join(format!("{id}.txt"));
+    fs::read_to_string(path).unwrap()
+}
 
 fn setup() -> (Arc<ToolRegistry>, PluginHost, ToolContext) {
     let registry = Arc::new(ToolRegistry::new());
@@ -642,11 +661,7 @@ fn webfetch_saves_a_long_page_and_replies_with_its_outline(word: &str, joiner: &
     server.join().unwrap();
 
     assert!(output.len() < MODEL_BYTES, "{output}");
-    let (path, _) = output
-        .strip_prefix(SAVED_PREFIX)
-        .and_then(|rest| rest.split_once(" ("))
-        .expect(&output);
-    let saved = fs::read_to_string(path).unwrap();
+    let saved = stored_output(&ctx, saved_ref(&output));
     let lines: Vec<&str> = saved.lines().collect();
     assert!(lines.iter().all(|line| line.len() <= READ_LINE_BYTES));
     assert!(saved.replace('\n', joiner).contains(paragraph.trim()));
@@ -691,7 +706,7 @@ fn webfetch_outline_keeps_the_levels_that_fit(
     let output = run(&ctx, "webfetch", json!({ "url": url })).unwrap();
     server.join().unwrap();
 
-    assert!(output.contains(GREP_HINT), "{output}");
+    assert!(output.contains(SEARCH_HINT), "{output}");
     let shown = |marker: &str| output.lines().filter(|line| line.contains(marker)).count();
     let left_out = output
         .lines()
@@ -709,6 +724,8 @@ fn webfetch_wraps_a_one_line_file_of_megabytes() {
     let output = run(&ctx, "webfetch", json!({ "url": url })).unwrap();
     server.join().unwrap();
     assert!(output.starts_with(SAVED_PREFIX), "{output}");
+    let saved = stored_output(&ctx, saved_ref(&output));
+    assert!(saved.lines().all(|line| line.len() <= READ_LINE_BYTES));
 }
 
 #[test]

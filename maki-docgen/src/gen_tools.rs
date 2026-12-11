@@ -57,6 +57,7 @@ pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
             "context_notes",
             "session_index",
             "session_read",
+            "output_search",
         ],
     ),
     (

@@ -71,6 +71,8 @@ return {
   ["maki.model.tier"] = true,
   ["maki.net.connect"] = true,
   ["maki.net.request"] = true,
+  ["maki.output.search"] = true,
+  ["maki.output.store"] = true,
   ["maki.pack.get"] = true,
   ["maki.plan.read"] = true,
   ["maki.provider.auth.clear"] = true,

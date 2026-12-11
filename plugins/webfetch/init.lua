@@ -11,15 +11,14 @@ local FENCE = "^%s*[`~][`~][`~]"
 local HEADING = "^#+ "
 local UNWRAPPED = "^[|#]"
 local NO_SESSION_ERR = "the call has no session"
-local PAGE_EXT = ".md"
 local PREVIEW_LINES = 20
 local PREVIEW_BYTES = 2048
 local OUTLINE_HEADINGS = 100
 local SAVED =
-  "Page saved to %s (%d bytes, %d lines). Search it with grep, or read the part you need with offset and limit. "
+  'Page stored as %s (%d bytes, %d lines). Use output_search with ref="%s" (query="..." or offset/limit) to inspect. '
 local SAVED_OUTLINE = SAVED .. "Headings by line:\n%s"
 local SAVED_PREVIEW = SAVED .. "It starts with:\n%s"
-local HEADINGS_LEFT_OUT = "\n[%d more headings, grep for '^#' to list them]"
+local HEADINGS_LEFT_OUT = '\n[%d more headings; use output_search with query="^#" and regex=true to list them]'
 local ACCEPT_HEADERS = {
   html = "text/html,*/*;q=0.5",
   text = "text/plain,text/html;q=0.9,*/*;q=0.5",
@@ -121,43 +120,28 @@ local function outline(headings: { Heading }): string
   return table.concat(entries, "\n") .. (left_out > 0 and HEADINGS_LEFT_OUT:format(left_out) or "")
 end
 
-local fallback_page_seq = 0
-
-local function page_name(ctx): string
-  local call_id = ctx:tool_use_id()
-  -- A call nested in a batch has no id of its own.
-  if not call_id then
-    fallback_page_seq = fallback_page_seq + 1
-    call_id = ("webfetch-%d-%d"):format(os.time(), fallback_page_seq)
-  end
-  return (call_id:gsub("[^%w_%-]", "_")) .. PAGE_EXT
-end
-
 -- Returns the reply that stands in for a saved page, or nil plus an error.
 local function save_page(ctx, text: string, max_lines: number?, max_bytes: number): (string?, string?)
   local session = ctx:session_id()
   if not session then
     return nil, NO_SESSION_ERR
   end
-  local dir, dir_err = maki.session.data_dir({ session = session })
-  if not dir then
-    return nil, dir_err
-  end
-  local made, mkdir_err = maki.fs.mkdir(dir, { parents = true })
-  if not made then
-    return nil, mkdir_err
-  end
-  local path = maki.fs.joinpath(dir, page_name(ctx))
   local lines, headings = lay_out(text)
   local page = table.concat(lines, "\n")
-  local written, write_err = maki.fs.write(path, page)
-  if not written then
-    return nil, write_err
+  local stored, store_err = maki.output.store({
+    session = session,
+    tool = "webfetch",
+    call_id = ctx:tool_use_id(),
+    text = page,
+    markdown = true,
+  })
+  if not stored then
+    return nil, store_err
   end
   if #headings > 0 then
-    return SAVED_OUTLINE:format(path, #page, #lines, truncate(outline(headings), max_lines, max_bytes))
+    return SAVED_OUTLINE:format(stored.id, stored.bytes, stored.lines, stored.id, truncate(outline(headings), max_lines, max_bytes))
   end
-  return SAVED_PREVIEW:format(path, #page, #lines, truncate(page, PREVIEW_LINES, PREVIEW_BYTES))
+  return SAVED_PREVIEW:format(stored.id, stored.bytes, stored.lines, stored.id, truncate(page, PREVIEW_LINES, PREVIEW_BYTES))
 end
 
 maki.api.register_tool({

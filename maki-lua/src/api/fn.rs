@@ -578,6 +578,8 @@ fn wait_result(
 /// The file survives this call and plugin/session shutdown; OS temp cleanup
 /// determines its lifetime. Only call when output would otherwise be lost.
 /// This synchronous helper also works from non-yielding cancellation hooks.
+/// With an active session, prefer `maki.output.store`, which keeps the output
+/// in the session's searchable outputs instead of a loose OS-temp file.
 ///
 /// @param output string Complete command output captured so far.
 /// @return (string?, string?) Readable absolute log path, or nil plus an error.
