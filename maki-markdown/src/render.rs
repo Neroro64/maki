@@ -119,6 +119,38 @@ pub struct Renderer {
     theme_gen: u64,
     wrap_paragraphs: bool,
     incremental: bool,
+    highlight: bool,
+    stream: Option<StreamState>,
+}
+
+/// The already-rendered head of a growing message. A streaming text only ever
+/// gets bytes appended, so every block before the one a chunk is still typing
+/// renders to the same lines forever. `prefix` holds those lines, and `tail`
+/// re-renders just the unfinished end, keeping its own highlighter so a long
+/// block still pays one line per frame.
+struct StreamState {
+    width: u16,
+    theme_gen: u64,
+    prefix_len: usize,
+    prefix: Vec<Line>,
+    /// The prefix ends on a block that separates itself from what follows (a
+    /// code block or a table). Its blank was trimmed with the rest of the
+    /// trailing whitespace, so the tail has to put one back.
+    prefix_trailing_blank: bool,
+    tail: Box<Renderer>,
+}
+
+impl StreamState {
+    fn new(width: u16, theme_gen: u64, wrap_paragraphs: bool, highlight: bool) -> Self {
+        Self {
+            width,
+            theme_gen,
+            prefix_len: 0,
+            prefix: Vec::new(),
+            prefix_trailing_blank: false,
+            tail: Box::new(Renderer::tail(wrap_paragraphs, highlight)),
+        }
+    }
 }
 
 impl Default for Renderer {
@@ -129,6 +161,8 @@ impl Default for Renderer {
             theme_gen: maki_highlight::theme_generation(),
             wrap_paragraphs: true,
             incremental: false,
+            highlight: true,
+            stream: None,
         }
     }
 }
@@ -166,12 +200,119 @@ impl Renderer {
         }
     }
 
+    /// Code blocks keep their source text with no syntect pass. The layout is
+    /// the same as [`Self::unwrapped`] whatever the caller does with the
+    /// paragraph wrapping, so a caller can paint these at once and splice the
+    /// highlighted lines in when its render thread answers.
+    pub fn plain() -> Self {
+        Self {
+            wrap_paragraphs: false,
+            highlight: false,
+            ..Self::default()
+        }
+    }
+
+    /// A renderer for a piece of a streaming message: incremental like
+    /// [`Self::streaming`] but without a prefix cache of its own.
+    fn tail(wrap_paragraphs: bool, highlight: bool) -> Self {
+        Self {
+            wrap_paragraphs,
+            incremental: true,
+            highlight,
+            ..Self::default()
+        }
+    }
+
     pub fn render(&mut self, text: &str, width: u16) -> Vec<Line> {
+        if self.incremental {
+            self.render_streaming(text, width)
+        } else {
+            self.render_full(text, width)
+        }
+    }
+
+    /// Renders a growing text as the cached stable prefix plus a fresh render
+    /// of the end a chunk can still change. The prefix only moves forward, and
+    /// each step is the same blocks a full render would put there.
+    fn render_streaming(&mut self, text: &str, width: u16) -> Vec<Line> {
+        self.adopt_theme();
+        let cut = crate::stable_prefix_len(text);
+        let reusable = self.stream.as_ref().is_some_and(|stream| {
+            stream.width == width && stream.theme_gen == self.theme_gen && cut >= stream.prefix_len
+        });
+        if !reusable {
+            self.stream = Some(StreamState::new(
+                width,
+                self.theme_gen,
+                self.wrap_paragraphs,
+                self.highlight,
+            ));
+        }
+        let prefix_len = self.stream.as_ref().unwrap().prefix_len;
+        if cut > prefix_len {
+            let after_blank = self.stream.as_ref().unwrap().prefix_trailing_blank;
+            let (gap, separator, content) = if prefix_len == 0 {
+                render_piece(self, &text[..cut], width, after_blank)
+            } else {
+                render_piece(
+                    &mut self.gap_renderer(),
+                    &text[prefix_len..cut],
+                    width,
+                    after_blank,
+                )
+            };
+            let tail = Renderer::tail(self.wrap_paragraphs, self.highlight);
+            let stream = self.stream.as_mut().unwrap();
+            stream.prefix.extend(gap);
+            stream.prefix_len = cut;
+            stream.prefix_trailing_blank = if content {
+                separator
+            } else {
+                stream.prefix_trailing_blank || separator
+            };
+            *stream.tail = tail;
+        }
+        let stream = self.stream.as_mut().unwrap();
+        let mut lines = stream.prefix.clone();
+        let (tail, _, _) = render_piece(
+            &mut stream.tail,
+            &text[cut..],
+            width,
+            stream.prefix_trailing_blank,
+        );
+        lines.extend(tail);
+        lines
+    }
+
+    /// Renders a gap between two stable boundaries. Its blocks are finished,
+    /// so it starts from a fresh per-block state whatever the width.
+    fn gap_renderer(&self) -> Renderer {
+        Renderer {
+            wrap_paragraphs: self.wrap_paragraphs,
+            highlight: self.highlight,
+            ..Self::default()
+        }
+    }
+
+    fn adopt_theme(&mut self) {
         let theme_gen = maki_highlight::theme_generation();
         if theme_gen != self.theme_gen {
             self.highlighters.clear();
             self.theme_gen = theme_gen;
         }
+    }
+
+    fn render_full(&mut self, text: &str, width: u16) -> Vec<Line> {
+        let (mut lines, _) = self.render_blocks(text, width);
+        finalize_lines(&mut lines);
+        lines
+    }
+
+    /// Renders every block of `text` and reports whether the unfinished vector
+    /// ends with a blank line, which is what a following piece must account
+    /// for once [`finalize_lines`] trims it.
+    fn render_blocks(&mut self, text: &str, width: u16) -> (Vec<Line>, bool) {
+        self.adopt_theme();
         let text = text.trim_start_matches('\n');
         let blocks = parse(text);
         let mut lines: Vec<Line> = Vec::new();
@@ -185,6 +326,7 @@ impl Renderer {
         let ctx = RenderCtx {
             width,
             wrap_paragraphs: self.wrap_paragraphs,
+            highlight: self.highlight,
         };
 
         for block in &blocks {
@@ -193,14 +335,50 @@ impl Renderer {
 
         state.highlighters.truncate(state.code_idx);
         state.table_col_widths.truncate(state.table_idx);
-        finalize_lines(&mut lines);
-        lines
+        // Only a code block or a table leaves a blank line behind that the
+        // next piece has to own once `finalize_lines` trims the tail.
+        let trailing_blank = matches!(
+            blocks.last(),
+            Some(Block::Code { .. } | Block::Table { .. })
+        );
+        (lines, trailing_blank)
     }
+}
+
+/// [`Renderer::render_blocks`] for a piece that starts at a line boundary of a
+/// larger text. The parser drops leading newlines, so the blank line that was
+/// separating this piece from the prefix is put back: the prefix kept a blank
+/// of its own when it ends on a code block or table, otherwise the separator
+/// came from an empty source line, which classifies as an empty paragraph.
+fn render_piece(
+    renderer: &mut Renderer,
+    text: &str,
+    width: u16,
+    after_blank: bool,
+) -> (Vec<Line>, bool, bool) {
+    let (mut lines, separator) = renderer.render_blocks(text, width);
+    let content = lines.iter().any(|line| !line.is_blank());
+    if !lines.is_empty() {
+        if after_blank {
+            lines.insert(0, Line::blank());
+        } else if text.starts_with('\n') {
+            lines.insert(
+                0,
+                Line {
+                    kind: LineKind::Paragraph,
+                    spans: Vec::new(),
+                },
+            );
+        }
+    }
+    finalize_lines(&mut lines);
+    (lines, separator, content)
 }
 
 struct RenderCtx {
     width: u16,
     wrap_paragraphs: bool,
+    highlight: bool,
 }
 
 struct RenderState<'a> {
@@ -211,20 +389,55 @@ struct RenderState<'a> {
     incremental: bool,
 }
 
+/// What a code block highlights to, handed back borrowed: a finished block is
+/// served from the shared content cache and the block being streamed from its
+/// own highlighter, so no frame deep-clones a block's segments.
+enum CodeSegments<'a> {
+    Streamed(&'a [Vec<StyledSegment>]),
+    Shared(maki_highlight::BlockSegments),
+    Owned(Vec<Vec<StyledSegment>>),
+}
+
+impl CodeSegments<'_> {
+    fn as_slice(&self) -> &[Vec<StyledSegment>] {
+        match self {
+            Self::Streamed(segments) => segments,
+            Self::Shared(segments) => segments,
+            Self::Owned(segments) => segments,
+        }
+    }
+}
+
 impl RenderState<'_> {
     /// A streaming block keeps growing, so it advances its own highlighter and
     /// pays only for the lines that just arrived. Everyone else renders text
     /// that is already finished, where the shared content cache turns a
     /// re-render at a new width into a lookup.
-    fn code_segments(&mut self, lang: &str, code: &str) -> Vec<Vec<StyledSegment>> {
+    fn code_segments<'a>(&'a mut self, lang: &str, code: &str) -> CodeSegments<'a> {
         if !self.incremental {
-            return maki_highlight::highlight_block(lang, code).as_ref().clone();
+            return CodeSegments::Shared(maki_highlight::highlight_block(lang, code));
         }
         if self.code_idx >= self.highlighters.len() {
             self.highlighters.push(CodeHighlighter::new(lang));
         }
-        self.highlighters[self.code_idx].update(code).to_vec()
+        CodeSegments::Streamed(self.highlighters[self.code_idx].update(code))
     }
+}
+
+/// One plain segment per code line. The line count matches syntect's
+/// `LinesWithEndings` split, so wrapping is identical to a highlighted render.
+fn plain_code_segments(code: &str) -> Vec<Vec<StyledSegment>> {
+    code.lines()
+        .map(|line| {
+            vec![StyledSegment {
+                text: line.to_owned(),
+                fg: SegmentColor::Default,
+                bold: false,
+                italic: false,
+                underline: false,
+            }]
+        })
+        .collect()
 }
 
 /// Streaming can split tokens differently than a oneshot render because the
@@ -264,13 +477,17 @@ fn render_block(
         }
         Block::Code { lang, code } => {
             ensure_blank_line(lines);
-            let segments = state.code_segments(lang, code);
+            let segments = if ctx.highlight {
+                state.code_segments(lang, code)
+            } else {
+                CodeSegments::Owned(plain_code_segments(code))
+            };
             let start = lines.len();
-            for segs in segments {
+            for segs in segments.as_slice() {
                 let mut spans = vec![Span::new(CODE_BAR, StyleToken::CodeBar)];
                 for seg in segs {
                     spans.push(Span::new(
-                        seg.text,
+                        seg.text.clone(),
                         StyleToken::Highlight {
                             fg: seg.fg,
                             bold: seg.bold,
@@ -374,7 +591,7 @@ fn render_line_block(lb: &LineBlock, lines: &mut Vec<Line>, ctx: &RenderCtx) {
         (marker, indent, width - marker_width)
     };
 
-    let wrapped = wrap_spans(content_spans, content_width);
+    let wrapped = wrap_spans(&content_spans, content_width);
 
     if wrapped.is_empty() {
         if let Some(m) = first_row_marker {
@@ -540,10 +757,6 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
     result
 }
 
-fn cell_display_width(cell: &str) -> usize {
-    parse_inline(cell).iter().map(|s| s.text.width()).sum()
-}
-
 fn constrain_col_widths(col_widths: &mut [usize], available: usize) {
     let total: usize = col_widths.iter().sum();
     if total <= available {
@@ -571,9 +784,9 @@ fn constrain_col_widths(col_widths: &mut [usize], available: usize) {
 }
 
 /// Soft-break on spaces, hard-break on cluster boundaries for long runs.
-fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
+fn wrap_spans(spans: &[Span], max_width: usize) -> Vec<Vec<Span>> {
     if max_width == 0 {
-        return vec![spans];
+        return vec![spans.to_vec()];
     }
     let mut result: Vec<Vec<Span>> = Vec::new();
     let mut current: Vec<Span> = Vec::new();
@@ -674,10 +887,19 @@ fn render_table(
         return render_table_compact(rows, header_end, width);
     }
 
+    let parsed: Vec<Vec<Vec<Span>>> = rows
+        .iter()
+        .enumerate()
+        .map(|(ri, row)| {
+            let header = ri < header_end;
+            row.iter().map(|cell| cell_spans(cell, header)).collect()
+        })
+        .collect();
+
     let mut col_widths = vec![0usize; col_count];
-    for row in rows {
-        for (c, cell) in row.iter().enumerate() {
-            col_widths[c] = col_widths[c].max(cell_display_width(cell));
+    for row in &parsed {
+        for (c, spans) in row.iter().enumerate() {
+            col_widths[c] = col_widths[c].max(spans_width(spans));
         }
     }
 
@@ -710,13 +932,13 @@ fn render_table(
 
     lines.push(border("╭", "┬", "╮", "─"));
 
-    for (ri, row) in rows.iter().enumerate() {
+    for (ri, row) in parsed.iter().enumerate() {
         let header = ri < header_end;
 
         let wrapped_cells: Vec<Vec<Vec<Span>>> = (0..col_count)
             .map(|c| {
-                let cell = row.get(c).map(String::as_str).unwrap_or("");
-                wrap_spans(cell_spans(cell, header), col_widths[c])
+                let cell = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
+                wrap_spans(cell, col_widths[c])
             })
             .collect();
 
@@ -812,7 +1034,7 @@ fn render_table_compact(rows: &[Vec<String>], header_end: usize, width: u16) -> 
             }
             spans.extend(cell_spans(cell, header));
         }
-        for row_spans in wrap_spans(spans, width as usize) {
+        for row_spans in wrap_spans(&spans, width as usize) {
             lines.push(Line {
                 kind: LineKind::TableRow,
                 spans: row_spans,
@@ -863,6 +1085,7 @@ mod tests {
         "- item\n\n  ```rust\n  fn nested() {}\n  ```\n\n- next",
         "text\n\n```python\ndef f():\n    return 1\n```\n\ntail",
         "```rust\nfn a() {}\nlet x = 1;\n```\n\n```python\nx = 1\n```",
+        "prose\n```\ncode\n```tail continues the line\nrest",
     ];
 
     /// The syntax theme is a process global. Nextest gives every test its own
@@ -1234,6 +1457,38 @@ mod tests {
         }
     }
 
+    /// Every frame of a stream must equal a full render of the same prefix,
+    /// not just the last one. The renderer keeps the blocks before the one a
+    /// chunk is typing, so a seam that drops a blank line or wraps a block with
+    /// the wrong width would only show for one frame.
+    #[test]
+    fn every_streamed_frame_renders_like_a_full_render_of_its_prefix() {
+        const WIDTHS: &[u16] = &[20, 40, TEST_WIDTH];
+        let _theme = exclusive_theme();
+        use_colored_theme();
+        let wrapping_block = format!("```rust\nlet x = [{}];\n```", "\"aa\", ".repeat(40));
+        let corpus = AGREEMENT_CORPUS
+            .iter()
+            .copied()
+            .chain(iter::once(wrapping_block.as_str()));
+
+        for text in corpus {
+            for &width in WIDTHS {
+                let mut streamer = Renderer::streaming();
+                for end in 1..=text.len() {
+                    if !text.is_char_boundary(end) {
+                        continue;
+                    }
+                    assert_eq!(
+                        streamer.render(&text[..end], width),
+                        Renderer::unwrapped().render(&text[..end], width),
+                        "{STALE_REUSE}: text={text:?} width={width} end={end}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A theme change lands while a message is still arriving. Adopting the new
     /// generation is not enough: the highlighter still holds `completed_lines`
     /// of segments in the old palette, and unless the flush really drops them
@@ -1337,7 +1592,7 @@ mod tests {
     #[test]
     fn wrap_spans_hard_breaks_unbreakable_run() {
         let long_word = "x".repeat(30);
-        let wrapped = wrap_spans(vec![Span::new(long_word.clone(), StyleToken::Text)], 10);
+        let wrapped = wrap_spans(&[Span::new(long_word.clone(), StyleToken::Text)], 10);
         assert!(wrapped.len() >= 3);
         assert_eq!(joined(&wrapped), long_word);
         assert!(wrapped.iter().all(|row| spans_width(row) <= 10));
@@ -1347,11 +1602,11 @@ mod tests {
     #[test_case(&["call", " collapsed"], 12 => vec!["call", "collapsed"] ; "span_starting_with_a_space")]
     #[test_case(&["abcd efgh"], 4 => vec!["abcd", "efgh"] ; "space_right_after_the_fit")]
     fn wrap_spans_keeps_words_whole(spans: &[&str], width: usize) -> Vec<String> {
-        let spans = spans
+        let spans: Vec<Span> = spans
             .iter()
             .map(|text| Span::new(*text, StyleToken::Text))
             .collect();
-        wrap_spans(spans, width)
+        wrap_spans(&spans, width)
             .iter()
             .map(|row| {
                 let text: String = row.iter().map(|s| s.text.as_str()).collect();
@@ -1402,7 +1657,7 @@ mod tests {
     fn wrap_spans_never_splits_a_cluster(cluster: &str) {
         let text = format!("word {cluster} word");
         for max_width in cluster.width()..=text.width() + 1 {
-            let rows = wrap_spans(vec![Span::new(text.clone(), StyleToken::Text)], max_width);
+            let rows = wrap_spans(&[Span::new(text.clone(), StyleToken::Text)], max_width);
             assert!(
                 rows.iter().all(|row| spans_width(row) <= max_width),
                 "{OVER_BUDGET} (max_width={max_width})"

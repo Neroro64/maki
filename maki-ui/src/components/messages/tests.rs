@@ -135,6 +135,25 @@ fn panel_with_tools(ids: &[(&str, &'static str)]) -> MessagesPanel {
     panel
 }
 
+/// Reveals every streamed char at once, so a test can read the frame instead
+/// of racing the typewriter.
+fn panel_without_typewriter() -> MessagesPanel {
+    MessagesPanel::new(
+        UiConfig {
+            typewriter_ms_per_char: 0,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    )
+}
+
+fn numbered_rows(prefix: &str, rows: u16) -> String {
+    (0..rows)
+        .map(|i| format!("{prefix}{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn done(id: &str) -> ToolDoneEvent {
     ToolDoneEvent {
         call: None,
@@ -348,6 +367,46 @@ fn render(panel: &mut MessagesPanel, width: u16, height: u16) -> ratatui::Termin
 
 fn rebuild(panel: &mut MessagesPanel) {
     render(panel, 80, 24);
+}
+
+/// The live text segment must take the cache's lines and keep its measured
+/// height across a frame that changed nothing, instead of being dropped and
+/// re-wrapped every 16 ms.
+#[test]
+fn a_frame_that_changes_nothing_keeps_the_live_segment() {
+    let mut panel = panel_without_typewriter();
+    panel.streaming_text.push("hello\nworld");
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    let width = VIEW_WIDTH - 1;
+    let lines = panel.streaming_text.shared_lines(width);
+    let index = panel.cache.len() - 1;
+    let segment = panel.cache.get(index).unwrap();
+    assert!(
+        segment.shares_lines(&lines),
+        "the segment must take the cached lines, not a copy"
+    );
+    assert_eq!(segment.measured_width(), Some(width));
+
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let segment = panel.cache.get(index).unwrap();
+    assert!(
+        segment.shares_lines(&lines),
+        "an unchanged frame must reuse the segment"
+    );
+    assert_eq!(
+        segment.measured_width(),
+        Some(width),
+        "the measured height must survive the frame"
+    );
+
+    panel.streaming_text.push("!");
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+    let segment = panel.cache.get(panel.cache.len() - 1).unwrap();
+    assert!(
+        !segment.shares_lines(&lines),
+        "new text must render new lines"
+    );
 }
 
 #[test]
@@ -667,6 +726,62 @@ fn tick_drains_the_highlight_worker() {
     );
 }
 
+/// Loading used to run syntect for every message before the first frame. The
+/// plain lines must be drawable at once, and the worker's render must land
+/// exactly where a synchronous one would have.
+#[test]
+fn a_loaded_message_highlights_after_the_worker_replies() {
+    const CODE: &str = "```rust\nfn main() { let answer = 42; }\n```";
+
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.load_messages(vec![DisplayMessage::new(
+        DisplayRole::Assistant,
+        CODE.into(),
+    )]);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    let expected = message_view(
+        &panel.messages[0],
+        panel.thinking_lines,
+        panel.viewport_width,
+        true,
+    )
+    .lines;
+    {
+        let seg = message_segment(&panel);
+        assert_ne!(
+            seg.lines(),
+            expected.as_slice(),
+            "a loaded message must not highlight on the UI thread"
+        );
+    }
+
+    let deadline = Instant::now() + HIGHLIGHT_DEADLINE;
+    loop {
+        {
+            let seg = message_segment(&panel);
+            if seg.lines() == expected.as_slice() {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the message highlight worker never delivered a result"
+        );
+        let _ = panel.tick();
+        std::thread::yield_now();
+    }
+}
+
+fn message_segment(panel: &MessagesPanel) -> &Segment {
+    panel
+        .cache
+        .segments()
+        .iter()
+        .find(|seg| seg.msg_index == Some(0))
+        .expect("the loaded message must have a segment")
+}
+
 #[test]
 fn new_tool_after_in_place_update() {
     let mut panel = panel_with_tools(&[("t1", "bash")]);
@@ -834,10 +949,11 @@ fn search_text_instruction_segment_indexes_its_own_blocks() {
 #[test_case("    indented\n# not a heading" ; "indentation_and_hash")]
 fn user_message_shows_as_typed(text: &str) {
     let message = DisplayMessage::new(DisplayRole::User, text.into());
-    let rows: Vec<String> = build_message_lines(&message, &user_style(), VIEW_WIDTH, VIEW_WIDTH)
-        .iter()
-        .map(|row| row.to_string())
-        .collect();
+    let rows: Vec<String> =
+        build_message_lines(&message, &user_style(), VIEW_WIDTH, VIEW_WIDTH, false)
+            .iter()
+            .map(|row| row.to_string())
+            .collect();
     assert_eq!(rows.join("\n"), format!("{}{text}", user_style().label));
 }
 
@@ -1449,27 +1565,296 @@ fn streaming_with_cached_segments_shows_end_on_auto_scroll() {
     assert!(!screen.contains("stream_0 "), "should not show beginning");
 }
 
+/// The answer's start is what the viewport holds on to, but the pin caps
+/// auto-scroll rather than ending it: a short answer still sits at the bottom.
 #[test]
 fn answer_start_pins_viewport_instead_of_following_bottom() {
-    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    const HEIGHT: u16 = 10;
+    const FIRST_ROW: &str = "answer_00";
+    const LAST_ROW: &str = "answer_49";
+    const ROWS: u16 = 50;
+
+    let mut panel = panel_without_typewriter();
     panel.push(DisplayMessage::new(
         DisplayRole::User,
         "a\n".repeat(20).trim().into(),
     ));
-    let answer = (0..50)
-        .map(|i| format!("answer_{i}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    panel.text_delta("answer_0");
-    render(&mut panel, 80, 10);
-    panel.streaming_text.set_buffer(&answer);
+    panel.text_delta(FIRST_ROW);
+    render(&mut panel, VIEW_WIDTH, HEIGHT);
+    panel
+        .streaming_text
+        .set_buffer(&numbered_rows("answer_", ROWS));
 
-    let terminal = render(&mut panel, 80, 10);
-    assert!(!panel.auto_scroll);
+    let terminal = render(&mut panel, VIEW_WIDTH, HEIGHT);
+    assert!(
+        panel.auto_scroll,
+        "the pin caps auto-scroll, it does not end it"
+    );
 
     let screen = buffer_text(&terminal);
-    assert!(screen.contains("answer_0"), "should show answer start");
-    assert!(!screen.contains("answer_49"), "should not follow the end");
+    assert!(screen.contains(FIRST_ROW), "should show answer start");
+    assert!(!screen.contains(LAST_ROW), "should not follow the end");
+    assert!(
+        !panel.follows_bottom(),
+        "the capped view is not at the bottom"
+    );
+}
+
+#[test]
+fn follows_bottom_covers_following_pinned_and_scrolled_up() {
+    const HEIGHT: u16 = 10;
+    const FIRST_ROW: &str = "answer_00";
+    const ROWS: u16 = 50;
+
+    let mut panel = panel_without_typewriter();
+    panel.push(DisplayMessage::new(DisplayRole::User, "short".into()));
+    render(&mut panel, VIEW_WIDTH, HEIGHT);
+    assert!(
+        panel.follows_bottom(),
+        "a transcript that fits sits on the bottom"
+    );
+
+    panel.push(DisplayMessage::new(
+        DisplayRole::User,
+        numbered_rows("prompt_", 20),
+    ));
+    panel.text_delta(FIRST_ROW);
+    render(&mut panel, VIEW_WIDTH, HEIGHT);
+    panel
+        .streaming_text
+        .set_buffer(&numbered_rows("answer_", ROWS));
+    render(&mut panel, VIEW_WIDTH, HEIGHT);
+    assert!(panel.auto_scroll);
+    assert!(
+        !panel.follows_bottom(),
+        "the pin caps the view above the bottom"
+    );
+
+    panel.scroll_to_top();
+    render(&mut panel, VIEW_WIDTH, HEIGHT);
+    assert!(!panel.auto_scroll);
+    assert!(
+        !panel.follows_bottom(),
+        "a scrolled-up reader is not following"
+    );
+}
+
+/// The report's headline. A one-line preamble used to scroll the viewport past
+/// the bottom, painting the preamble alone, and the tool start put it back.
+#[test]
+fn a_short_preamble_never_moves_the_viewport() {
+    const PROMPT_ROW: &str = "prompt_00";
+    const PREAMBLE: &str = "Let me look.";
+    const TOOL_ID: &str = "preamble_tool";
+
+    let mut streamed = panel_without_typewriter();
+    let mut finished = panel_without_typewriter();
+    for panel in [&mut streamed, &mut finished] {
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            numbered_rows("prompt_", 20),
+        ));
+    }
+    finished.push(DisplayMessage::new(DisplayRole::Assistant, PREAMBLE.into()));
+
+    streamed.text_delta(PREAMBLE);
+    let streaming = buffer_text(&render(&mut streamed, VIEW_WIDTH, VIEW_HEIGHT));
+    assert_eq!(
+        streaming,
+        buffer_text(&render(&mut finished, VIEW_WIDTH, VIEW_HEIGHT)),
+        "a streaming preamble has to sit where a finished one does"
+    );
+    assert!(
+        streaming.contains(PROMPT_ROW),
+        "the user prompt has to stay on screen:\n{streaming}"
+    );
+
+    streamed.tool_pending(TOOL_ID.into(), BASH_TOOL_NAME);
+    streamed.tool_done(done(TOOL_ID));
+    let after = buffer_text(&render(&mut streamed, VIEW_WIDTH, VIEW_HEIGHT));
+
+    let mut committed = panel_without_typewriter();
+    committed.load_messages(streamed.messages.clone());
+    assert_eq!(
+        after,
+        buffer_text(&render(&mut committed, VIEW_WIDTH, VIEW_HEIGHT)),
+        "the tool start must not snap the viewport back"
+    );
+}
+
+/// The pin's job: once the answer outgrows the viewport, auto-scroll stops at
+/// its first row instead of following the bottom.
+#[test]
+fn a_tall_answer_holds_its_first_row_on_screen() {
+    const FIRST_ROW: &str = "answer_00";
+    const ROWS: u16 = 40;
+
+    let mut panel = panel_without_typewriter();
+    panel.push(DisplayMessage::new(
+        DisplayRole::User,
+        numbered_rows("prompt_", 20),
+    ));
+    for i in 0..ROWS {
+        panel.text_delta(&format!("answer_{i:02}\n"));
+        let terminal = render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+        if i < VIEW_HEIGHT {
+            continue;
+        }
+        let screen = buffer_text(&terminal);
+        assert!(
+            screen
+                .lines()
+                .next()
+                .is_some_and(|row| row.contains(FIRST_ROW)),
+            "the answer start scrolled away at {i} rows:\n{screen}"
+        );
+    }
+    assert!(
+        panel.auto_scroll,
+        "the pin caps auto-scroll, it does not end it"
+    );
+}
+
+/// A reader who scrolled up is not pulled down when the next answer starts.
+#[test]
+fn a_new_answer_leaves_a_scrolled_up_reader_alone() {
+    const HEIGHT: u16 = 10;
+    const ANSWER: &str = "answer";
+
+    let mut panel = panel_without_typewriter();
+    panel.push(DisplayMessage::new(
+        DisplayRole::User,
+        numbered_rows("prompt_", 30),
+    ));
+    render(&mut panel, VIEW_WIDTH, HEIGHT);
+    panel.scroll(1);
+    render(&mut panel, VIEW_WIDTH, HEIGHT);
+    let before = panel.scroll_pos();
+
+    panel.text_delta(ANSWER);
+    render(&mut panel, VIEW_WIDTH, HEIGHT);
+
+    assert!(!panel.auto_scroll());
+    assert_eq!(
+        panel.scroll_pos(),
+        before,
+        "a new answer yanked the viewport down"
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TranscriptReset {
+    Loaded,
+    Replaced,
+    Reset,
+}
+
+/// A pin outliving the cache that produced it kept pointing past the end and
+/// left the answer at row 0 of a blank viewport.
+#[test_case(TranscriptReset::Loaded ; "load_messages")]
+#[test_case(TranscriptReset::Replaced ; "replace")]
+#[test_case(TranscriptReset::Reset ; "stream_reset")]
+fn replacing_the_transcript_drops_the_pin(reset: TranscriptReset) {
+    const ANSWER: &str = "done";
+    const PROMPT_TAIL: &str = "prompt_29";
+
+    let mut panel = panel_without_typewriter();
+    panel.push(DisplayMessage::new(
+        DisplayRole::User,
+        numbered_rows("prompt_", 30),
+    ));
+    panel.text_delta(ANSWER);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    match reset {
+        TranscriptReset::Loaded => panel.load_messages(vec![DisplayMessage::new(
+            DisplayRole::User,
+            numbered_rows("loaded_", 30),
+        )]),
+        TranscriptReset::Replaced => panel.replace(
+            0,
+            DisplayMessage::new(DisplayRole::User, numbered_rows("replaced_", 30)),
+        ),
+        TranscriptReset::Reset => panel.stream_reset(),
+    }
+
+    let expected = match reset {
+        TranscriptReset::Loaded | TranscriptReset::Replaced => ANSWER,
+        TranscriptReset::Reset => PROMPT_TAIL,
+    };
+    let screen = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(
+        screen
+            .lines()
+            .last()
+            .is_some_and(|row| row.contains(expected)),
+        "{reset:?} left the viewport off the last message:\n{screen}"
+    );
+    assert!(
+        panel.auto_scroll,
+        "{reset:?} left the panel scrolling by hand"
+    );
+}
+
+/// The pin is resolved before the reflow, so the window a resize reflows is
+/// the answer the reader is looking at.
+#[test]
+fn a_resize_while_pinned_keeps_the_answer_start() {
+    const FIRST_ROW: &str = "answer_00";
+    const NARROW: u16 = 40;
+    const ROWS: u16 = 30;
+
+    let mut panel = panel_without_typewriter();
+    panel.push(DisplayMessage::new(
+        DisplayRole::User,
+        numbered_rows("prompt_", 20),
+    ));
+    for i in 0..ROWS {
+        panel.text_delta(&format!("answer_{i:02}\n"));
+    }
+    let wide = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+    assert!(
+        wide.lines()
+            .next()
+            .is_some_and(|row| row.contains(FIRST_ROW)),
+        "the test must start pinned:\n{wide}"
+    );
+
+    let narrow = buffer_text(&render(&mut panel, NARROW, VIEW_HEIGHT));
+    assert!(
+        narrow
+            .lines()
+            .next()
+            .is_some_and(|row| row.contains(FIRST_ROW)),
+        "the resize moved the answer start:\n{narrow}"
+    );
+}
+
+/// A short answer that finishes belongs at the bottom, not at row 0 of a
+/// mostly blank screen.
+#[test]
+fn a_finished_short_answer_lands_at_the_bottom() {
+    const ANSWER: &str = "done";
+
+    let mut panel = panel_without_typewriter();
+    panel.push(DisplayMessage::new(
+        DisplayRole::User,
+        numbered_rows("prompt_", 30),
+    ));
+    panel.text_delta(ANSWER);
+    render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT);
+
+    panel.flush();
+    let screen = buffer_text(&render(&mut panel, VIEW_WIDTH, VIEW_HEIGHT));
+
+    assert!(
+        screen
+            .lines()
+            .last()
+            .is_some_and(|row| row.contains(ANSWER)),
+        "the answer has to end on the last row:\n{screen}"
+    );
+    assert!(panel.auto_scroll);
 }
 
 #[test]
@@ -2550,6 +2935,70 @@ fn height_measures_the_width_asked_for_even_while_stale() {
     );
 }
 
+#[test]
+fn scrollbar_height_reuses_a_stale_segment_measurement() {
+    let mut seg = Segment::with_lines(vec![Line::from("x".repeat(80))], None);
+    assert_eq!(seg.height(80), 1);
+    seg.stale = true;
+
+    assert_eq!(
+        seg.scrollbar_height(),
+        1,
+        "the scrollbar must reuse the last measurement instead of wrapping"
+    );
+    assert_eq!(
+        seg.measured_width(),
+        Some(80),
+        "asking the scrollbar for a height must not measure at the new width"
+    );
+}
+
+/// A resize leaves most of a long transcript stale. The scrollbar's exact
+/// walk used to re-wrap every one of them on every frame; its estimate must
+/// leave them alone without losing the thumb.
+#[test]
+fn the_scrollbar_does_not_wrap_stale_segments_after_a_resize() {
+    const MESSAGES: usize = 40;
+    const WIDE: u16 = 80;
+    const NARROW: u16 = 40;
+    const HEIGHT: u16 = 10;
+
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    for i in 0..MESSAGES {
+        panel.push(DisplayMessage::new(
+            DisplayRole::User,
+            format!("row_{i:02}\nsecond line"),
+        ));
+    }
+    render(&mut panel, WIDE, HEIGHT);
+    let terminal = render(&mut panel, NARROW, HEIGHT);
+
+    let stale: Vec<usize> = panel
+        .cache
+        .segments()
+        .iter()
+        .enumerate()
+        .filter(|(_, seg)| seg.stale)
+        .map(|(idx, _)| idx)
+        .collect();
+    assert!(
+        !stale.is_empty(),
+        "the transcript must leave stale segments outside the reflow window"
+    );
+    for idx in stale {
+        let seg = panel.cache.get(idx).unwrap();
+        assert_ne!(
+            seg.measured_width(),
+            Some(panel.viewport_width),
+            "the scrollbar wrapped a stale segment to size the thumb"
+        );
+    }
+    assert!(
+        buffer_text(&terminal).contains(SCROLLBAR_THUMB),
+        "the scrollbar must still render"
+    );
+}
+
 const ROW_WALK_WIDTH: u16 = 10;
 
 /// Rows at width 10: `a` on 0, `bbb...` on 1-3, `c` on 4, `ddd...` on 5-6.
@@ -3532,7 +3981,7 @@ fn notice_detail_follows_its_format(markdown: bool, text: &str, expected_row: &s
         text: text.into(),
         markdown,
     };
-    let rows: Vec<String> = notice_detail_lines(&detail, VIEW_WIDTH)
+    let rows: Vec<String> = notice_detail_lines(&detail, VIEW_WIDTH, true)
         .map(|row| row.to_string())
         .collect();
     assert!(rows.iter().any(|row| row == expected_row), "{rows:?}");

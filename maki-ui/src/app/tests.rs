@@ -1,3 +1,4 @@
+use super::image_paste::{PasteRead, PastedContent};
 use super::mouse::FLASH_COPIED;
 use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX};
 use super::view::NO_INPUT_TAB_HINT;
@@ -47,11 +48,11 @@ use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
     Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
 };
-use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
     HintWriterHandle, RequestProbe, TestBinding, hint_writer_pair, keymap_reader_from,
     probed_event_handle, runtime, set_mode,
 };
+use maki_lua::test_support::{wait_next, wait_reply};
 use maki_lua::{
     Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
     InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
@@ -65,6 +66,7 @@ use maki_providers::{
     TaskSettled, ThinkingSupport, TokenUsage,
 };
 use maki_storage::id::MakiId;
+use maki_storage::input_history::MAX_ENTRIES;
 use maki_storage::model::read_thinking;
 use maki_storage::sessions::{
     SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredThinking, StoredTokenUsage,
@@ -714,8 +716,24 @@ fn ctrl_c_in_the_chat_input(setup: fn(&mut App), status: Status) -> CtrlC {
     press_ctrl_c(&mut app)
 }
 
+const COPY_NEVER_DONE: &str = "the clipboard write never reported its outcome";
+
+/// The native write runs on its own thread, so a copy only flashes once its
+/// reply is in; this delivers it the way the next tick would.
+fn settle_copy(app: &mut App) {
+    let pending = std::mem::take(&mut app.copy_rx);
+    for read in pending {
+        let reply = wait_reply(read, HANDLER_TIMEOUT).expect(COPY_NEVER_DONE);
+        let (tx, done) = oneshot::channel();
+        tx.send(reply).expect(COPY_NEVER_DONE);
+        app.copy_rx.push(done);
+    }
+    let _ = app.tick();
+}
+
 fn press_ctrl_c(app: &mut App) -> CtrlC {
     let actions = app.update(Msg::Key(kb::QUIT.to_key_event()));
+    settle_copy(app);
     CtrlC {
         left: app.input_box.buffer.value().to_owned(),
         empty: app.input_box.is_empty(),
@@ -736,7 +754,7 @@ fn ctrl_c_after_a_copy(between: &[KeyCode]) -> CtrlC {
     let mut app = test_app();
     app.clipboard = ClipboardState::terminal_only();
     with_selection(&mut app);
-    app.update(Msg::Key(kb::QUIT.to_key_event()));
+    press_ctrl_c(&mut app);
     for code in between {
         app.update(Msg::Key(key(*code)));
     }
@@ -865,6 +883,12 @@ fn paste_normalizes_line_endings(input: &str, expected: &str) {
     assert_eq!(app.input_box.buffer.value(), expected);
 }
 
+const PASTED_LOG: &str = "error: build failed\n/tmp/screenshot.png\nsee the log above";
+const SINGLE_IMAGE_PATH: &str = "file:///tmp/one.png";
+const MISSING_IMAGE: &str = "not-there.png";
+const MISSING_IMAGE_READ: &str = "the image paste never reported its outcome";
+const LOAD_ERROR: &str = "unreadable image";
+
 #[test]
 fn paste_file_path_triggers_image_load() {
     let _runtime = enter_runtime();
@@ -875,14 +899,120 @@ fn paste_file_path_triggers_image_load() {
 }
 
 #[test]
-fn paste_loads_every_image_path_in_the_text() {
+fn paste_loads_a_single_line_image_path() {
     let _runtime = enter_runtime();
     let mut app = test_app();
-    app.update(Msg::Paste(
-        "file:///tmp/one.png\nnot an image\nfile:///tmp/two.jpg".into(),
-    ));
-    assert_eq!(app.paste_rx.len(), 2);
+    app.update(Msg::Paste(SINGLE_IMAGE_PATH.into()));
+    assert_eq!(app.paste_rx.len(), 1);
     assert_eq!(app.input_box.buffer.value(), "");
+}
+
+#[test]
+fn a_multi_line_paste_is_text_even_with_an_image_path_in_it() {
+    let mut app = test_app();
+    app.update(Msg::Paste(PASTED_LOG.into()));
+    assert!(app.paste_rx.is_empty());
+    assert_eq!(app.input_box.buffer.value(), PASTED_LOG);
+}
+
+const FIRST_IMAGE: &str = "first.png";
+const SECOND_IMAGE: &str = "second.png";
+const TWO_IMAGES_NEVER_CAME: &str = "the paste must load both images in one read";
+
+#[test]
+fn a_multi_line_paste_of_existing_images_attaches_them_all() {
+    let _runtime = enter_runtime();
+    let tmp = TempDir::new().unwrap();
+    let first = tmp.path().join(FIRST_IMAGE);
+    let second = tmp.path().join(SECOND_IMAGE);
+    fs::write(&first, b"").unwrap();
+    fs::write(&second, b"").unwrap();
+
+    let mut app = test_app();
+    app.update(Msg::Paste(format!(
+        "{}\n{}",
+        first.display(),
+        second.display()
+    )));
+
+    assert!(app.input_box.buffer.value().is_empty());
+    let read = app.paste_rx.pop().expect(TWO_IMAGES_NEVER_CAME);
+    let Some(Ok(PasteRead::Content(PastedContent::Images(images)))) =
+        wait_reply(read, HANDLER_TIMEOUT)
+    else {
+        panic!("{TWO_IMAGES_NEVER_CAME}");
+    };
+    let (tx, done) = oneshot::channel();
+    let _ = tx.send(Ok(PasteRead::Content(PastedContent::Images(images))));
+    app.paste_rx.push(done);
+    let _ = app.tick();
+
+    assert_eq!(app.input_box.submit().unwrap().images.len(), 2);
+}
+
+#[test]
+fn an_image_path_next_to_a_missing_one_keeps_the_paste_as_text() {
+    let tmp = TempDir::new().unwrap();
+    let existing = tmp.path().join(FIRST_IMAGE);
+    fs::write(&existing, b"").unwrap();
+    let missing = tmp.path().join(MISSING_IMAGE);
+    let text = format!("{}\n{}", existing.display(), missing.display());
+
+    let mut app = test_app();
+    app.update(Msg::Paste(text.clone()));
+
+    assert!(app.paste_rx.is_empty());
+    assert_eq!(app.input_box.buffer.value(), text);
+}
+
+#[test]
+fn an_existing_single_line_image_path_still_becomes_an_image() {
+    let _runtime = enter_runtime();
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join(FIRST_IMAGE);
+    fs::write(&path, b"").unwrap();
+
+    let mut app = test_app();
+    app.update(Msg::Paste(path.display().to_string()));
+
+    assert_eq!(app.paste_rx.len(), 1);
+    assert!(app.input_box.buffer.value().is_empty());
+}
+
+#[test]
+fn an_image_path_that_cannot_be_loaded_becomes_text() {
+    let mut app = test_app();
+    let missing = TempDir::new().unwrap();
+    let path = missing.path().join(MISSING_IMAGE);
+    let text = path.to_str().unwrap().to_owned();
+    {
+        let _runtime = enter_runtime();
+        app.update(Msg::Paste(text.clone()));
+    }
+    let Some(read) = app.paste_rx.pop() else {
+        panic!("{MISSING_IMAGE_READ}");
+    };
+    let Some(Ok(PasteRead::UnreadableImage { text: kept, .. })) = wait_reply(read, HANDLER_TIMEOUT)
+    else {
+        panic!("{MISSING_IMAGE_READ}");
+    };
+    assert_eq!(kept, text);
+}
+
+#[test]
+fn a_paste_read_that_found_no_image_puts_its_text_in_the_input() {
+    let mut app = test_app();
+    let (tx, rx) = oneshot::channel();
+    app.paste_rx.push(rx);
+    let read = PasteRead::UnreadableImage {
+        text: PASTED_LOG.into(),
+        error: LOAD_ERROR.into(),
+    };
+    let _ = tx.send(Ok(read));
+    let _ = app.tick();
+    let flash = format!("Paste failed: {LOAD_ERROR}");
+    assert_eq!(app.input_box.buffer.value(), PASTED_LOG);
+    assert_eq!(app.status_bar.flash_text(), Some(flash.as_str()));
 }
 
 #[test_case(Some(PRIMARY_TEXT), PRIMARY_TEXT ; "selection_inserted")]
@@ -904,8 +1034,10 @@ fn clipboard_text_lands_in_input_and_clears_flash() {
     let (tx, rx) = oneshot::channel();
     app.paste_rx.push(rx);
     assert!(
-        tx.send(Ok(PastedContent::Text(CLIPBOARD_TEXT.into())))
-            .is_ok()
+        tx.send(Ok(PasteRead::Content(PastedContent::Text(
+            CLIPBOARD_TEXT.into(),
+        ))))
+        .is_ok()
     );
     let _ = app.tick();
     assert_eq!(app.input_box.buffer.value(), CLIPBOARD_TEXT);
@@ -5342,6 +5474,27 @@ fn failed_cd_fires_no_cwd_changed() {
     );
 }
 
+const FIRST_SAVED_PROMPT: &str = "first saved prompt";
+const SECOND_SAVED_PROMPT: &str = "second saved prompt";
+
+/// The write leaves the UI thread as a job on the storage writer, so two
+/// submits land in the order they were typed and the file ends on the second.
+/// Nothing ticks or flushes here: the shutdown drain has to carry both.
+#[test]
+fn two_input_history_saves_land_in_the_order_they_were_written() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    let cwd = env::current_dir().unwrap();
+    type_and_submit(&mut app, FIRST_SAVED_PROMPT);
+    type_and_submit(&mut app, SECOND_SAVED_PROMPT);
+
+    drain_writer(app, writer);
+
+    let saved = InputHistory::load(&dir, &cwd, MAX_ENTRIES);
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved.get(0), Some(FIRST_SAVED_PROMPT));
+    assert_eq!(saved.get(1), Some(SECOND_SAVED_PROMPT));
+}
+
 #[test]
 fn cd_swaps_input_history_to_the_new_dir() {
     let (tmp, dir, _writer, mut app) = tempdir_app();
@@ -5362,6 +5515,30 @@ fn cd_swaps_input_history_to_the_new_dir() {
     );
 
     assert_eq!(app.input_box.history().get(0), Some(CD_TARGET_PROMPT));
+}
+
+/// A submit writes the history file of the directory the box loaded, and
+/// `/cd` swaps both together.
+#[test]
+fn a_submit_after_cd_saves_history_to_the_new_project() {
+    let (tmp, dir, writer, mut app) = tempdir_app();
+    let target = tmp.path().join(CD_TARGET_DIR);
+    fs::create_dir(&target).unwrap();
+    let target = maki_storage::paths::canonicalize_clean(&target);
+    app.execute_command(
+        ParsedCommand {
+            name: "/cd".into(),
+            args: target.to_string_lossy().into_owned(),
+            bang: false,
+        },
+        0,
+    );
+
+    type_and_submit(&mut app, CD_TARGET_PROMPT);
+    drain_writer(app, writer);
+
+    let saved = InputHistory::load(&dir, &target, MAX_ENTRIES);
+    assert_eq!(saved.get(0), Some(CD_TARGET_PROMPT));
 }
 
 #[test]

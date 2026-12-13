@@ -1,8 +1,12 @@
 use crossterm::event::KeyEvent;
 
+use crate::clipboard::CopyResult;
 use crate::components::list_picker::{PickerAction, PickerItem};
+use crate::repaint::Dirty;
 
 use super::App;
+use super::image_paste::take_ready;
+use super::mouse::FLASH_COPIED;
 
 pub(super) const COPY_FOOTER: &[(&str, &str)] = &[("Enter", "copy")];
 const TITLE: &str = " Copy agent output ";
@@ -37,6 +41,27 @@ impl PickerItem for CopyEntry {
 }
 
 impl App {
+    /// The native write blocks on the clipboard owner, so it runs on its own
+    /// thread and the flash lands with its answer.
+    pub(super) fn copy(&mut self, text: String) {
+        if !text.is_empty() {
+            self.copy_rx.push(self.clipboard.start_copy(text));
+        }
+    }
+
+    pub(super) fn poll_copy(&mut self) -> Dirty {
+        let mut dirty = Dirty::NO;
+        while let Some((text, native)) = take_ready(&mut self.copy_rx) {
+            dirty = Dirty::YES;
+            match self.clipboard.finish_copy(&text, native) {
+                Ok(CopyResult::Copied) => self.status_bar.flash(FLASH_COPIED.into()),
+                Ok(CopyResult::Noop) => {}
+                Err(e) => self.status_bar.flash(format!("Copy failed: {e}")),
+            }
+        }
+        dirty
+    }
+
     pub(super) fn open_copy_picker(&mut self) {
         let mut entries: Vec<CopyEntry> = self.chats[self.active_chat]
             .assistant_outputs()
@@ -60,7 +85,7 @@ impl App {
             .nth(entry.index)
             .map(str::to_owned);
         if let Some(text) = text {
-            self.copy(&text);
+            self.copy(text);
         }
     }
 }

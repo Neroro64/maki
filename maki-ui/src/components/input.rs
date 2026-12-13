@@ -667,7 +667,10 @@ impl InputBox {
     /// `None` for the draft a recall covers. The outer `None` when it goes
     /// nowhere.
     fn recall_target(&self, older: bool) -> Option<Option<usize>> {
-        let active_index = self.is_untouched_recall().then_some(self.history_index).flatten();
+        let active_index = self
+            .is_untouched_recall()
+            .then_some(self.history_index)
+            .flatten();
         if let Some(prefix) = self.command_history_prefix() {
             let matches = self.command_history_matches(prefix);
             return match (older, active_index) {

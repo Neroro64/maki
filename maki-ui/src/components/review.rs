@@ -125,6 +125,9 @@ pub(crate) struct Review {
     help_viewport: usize,
     theme_gen: Option<u64>,
     editor: Option<Editor>,
+    /// Rows of every batched wheel gesture, so a test sees one arrive whole.
+    #[cfg(test)]
+    scrolls: Vec<i32>,
 }
 #[derive(Clone)]
 struct Location {
@@ -260,7 +263,89 @@ impl Review {
     pub fn handle_paste(&mut self, text: &str) {
         if let Some(editor) = &mut self.editor {
             editor.buffer.insert_text(text);
+            return;
         }
+        let Some(app) = &mut self.app else {
+            return;
+        };
+        if app.search_active || app.detail_search_active {
+            for ch in text.chars() {
+                let ch = if ch == '\n' { ' ' } else { ch };
+                app.handle_event(KeyEvent::from(KeyCode::Char(ch)));
+            }
+        }
+    }
+
+    /// Wheel scrolling, in the wheel delta `App::scroll_at` gets: positive is
+    /// up. A gesture on the diff lands as one `scroll_rows`, so it costs one
+    /// diff rebuild; the panes and boxes over it keep taking the Up/Down keys.
+    pub fn scroll(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        if self.diff_takes_the_wheel() {
+            let Some(app) = &mut self.app else {
+                return;
+            };
+            #[cfg(test)]
+            self.scrolls.push(-delta);
+            app.scroll_rows(-delta);
+            if app.detail_cursor.is_none() {
+                app.detail_cursor = Some(0);
+            }
+            return;
+        }
+        let code = if delta > 0 {
+            KeyCode::Up
+        } else {
+            KeyCode::Down
+        };
+        for _ in 0..delta.unsigned_abs() {
+            self.handle_key(KeyEvent::from(code));
+        }
+    }
+
+    /// Whether the wheel belongs to the diff rather than to the help legend,
+    /// the annotation list, the note editor or a search box, each of which
+    /// takes Up and Down first.
+    fn diff_takes_the_wheel(&self) -> bool {
+        self.open
+            && self.editor.is_none()
+            && !self.show_help
+            && !self.show_annotations
+            && self
+                .app
+                .as_ref()
+                .is_some_and(|app| !app.search_active && !app.detail_search_active)
+    }
+
+    /// Whether the diff has a search the user is typing into or one they
+    /// committed, either of which takes the first `Esc`.
+    fn searching(&self) -> bool {
+        self.app.as_ref().is_some_and(|app| {
+            app.search_active
+                || !app.search_query.is_empty()
+                || app.detail_search_active
+                || (app.focus == Focus::Detail && !app.detail_query.is_empty())
+        })
+    }
+
+    /// Clears the search `Esc` landed on, `false` when there is none left.
+    fn clear_search(&mut self) -> bool {
+        let Some(app) = &mut self.app else {
+            return false;
+        };
+        if app.focus == Focus::Detail && !app.detail_query.is_empty() {
+            app.detail_query.clear();
+        } else if !app.search_query.is_empty() {
+            app.search_query.clear();
+            app.search_active = false;
+            app.search_matches.clear();
+            app.search_index = 0;
+        } else {
+            return false;
+        }
+        true
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<ReviewAction> {
@@ -353,6 +438,9 @@ impl Review {
             if let Some(app) = &mut self.app {
                 app.handle_event(key);
             }
+            return None;
+        }
+        if key.code == KeyCode::Esc && self.clear_search() {
             return None;
         }
         match key.code {
@@ -689,13 +777,7 @@ impl Review {
             );
         }
         let footer = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
-        let searching = self.app.as_ref().is_some_and(|app| {
-            app.search_active
-                || !app.search_query.is_empty()
-                || app.detail_search_active
-                || (app.focus == Focus::Detail && !app.detail_query.is_empty())
-        });
-        if !searching {
+        if !self.searching() {
             let message = self.status.as_ref().map_or_else(
                 || format!(" {} notes · {REVIEW_HELP}", self.annotations.len()),
                 |status| format!(" {status} · a notes ({}) · q close", self.annotations.len()),
@@ -914,6 +996,27 @@ mod tests {
     const COMMENT: &str = "Why is this needed?\nPlease handle errors.";
     const SOURCE: &str = "41: resolve(value)?;";
     const FAILURE: &str = "focused agent is unavailable";
+    const SEARCH_INPUT: &str = "/helper";
+    const SEARCH_QUERY: &str = "helper";
+    const WHEEL_ROWS: i32 = 3;
+    const ONE_BATCH: &str = "one wheel gesture must reach the diff as one batched call";
+    const ROOM_TO_SCROLL: &str = "the fixture needs rows to scroll over";
+
+    fn review_with_symbols() -> Review {
+        let analysis = logidiff::analysis::analyze(&logidiff::analysis::Inputs {
+            files: vec![(
+                "src/app.rs".into(),
+                Some("fn run() { helper(); }\nfn helper() { let x = 1; }\n".into()),
+                Some("fn run() { helper(); }\nfn helper() { let x = 2; }\n".into()),
+            )],
+            extra_head: vec![],
+            include_tests: true,
+        });
+        let roots = analysis.entry_points.clone();
+        let mut review = review();
+        review.app = Some(logidiff::ui::App::new(analysis, roots, false));
+        review
+    }
 
     fn context() -> Context {
         Context {
@@ -995,6 +1098,42 @@ mod tests {
         assert!(app.search_query.is_empty());
         review.handle_key(key(KeyCode::Esc));
         assert!(!review.open);
+    }
+
+    /// `Esc` peels one layer: an open prompt, then a committed search, then
+    /// the review itself.
+    #[test]
+    fn escape_clears_a_committed_search_before_it_closes_the_review() {
+        let mut review = review_with_symbols();
+        for ch in SEARCH_INPUT.chars() {
+            review.handle_key(key(KeyCode::Char(ch)));
+        }
+        review.handle_key(key(KeyCode::Enter));
+        let app = review.app.as_ref().unwrap();
+        assert!(!app.search_active);
+        assert_eq!(app.search_matches.len(), 1);
+
+        review.handle_key(key(KeyCode::Esc));
+        assert!(review.open);
+        let app = review.app.as_ref().unwrap();
+        assert!(app.search_query.is_empty());
+        assert!(!app.search_active);
+        assert!(app.search_matches.is_empty());
+
+        review.handle_key(key(KeyCode::Esc));
+        assert!(!review.open);
+    }
+
+    #[test]
+    fn a_paste_reaches_an_open_search_prompt() {
+        let mut review = review_with_symbols();
+        review.handle_key(key(KeyCode::Char('/')));
+        review.handle_paste(SEARCH_QUERY);
+        assert!(review.open);
+        let app = review.app.as_ref().unwrap();
+        assert!(app.search_active);
+        assert_eq!(app.search_query, SEARCH_QUERY);
+        assert_eq!(app.search_matches.len(), 1);
     }
 
     #[test]
@@ -1098,7 +1237,10 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(text.contains("[1 note]"), "tree symbol should show note count");
+        assert!(
+            text.contains("[1 note]"),
+            "tree symbol should show note count"
+        );
         assert!(text.contains("┃"), "diff panel should mark annotated line");
         assert!(
             text.contains("[#1 check this value]"),
@@ -1427,6 +1569,78 @@ mod tests {
         assert_eq!(context.after.is_some(), after.is_some());
         let location = context.before.as_ref().or(context.after.as_ref()).unwrap();
         assert_eq!((location.line, location.end_line), (1, 2));
+    }
+
+    fn tree_review() -> Review {
+        const BEFORE: &str = "fn run() {}\n";
+        const AFTER: &str = "fn run() { helper(); }\n";
+        let analysis = logidiff::analysis::analyze(&logidiff::analysis::Inputs {
+            files: ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"]
+                .map(|file| (file.into(), Some(BEFORE.into()), Some(AFTER.into())))
+                .to_vec(),
+            extra_head: vec![],
+            include_tests: true,
+        });
+        let roots = analysis.entry_points.clone();
+        Review {
+            app: Some(logidiff::ui::App::new(analysis, roots, false)),
+            ..review()
+        }
+    }
+
+    #[test_case(KeyCode::Down, -WHEEL_ROWS, KeyCode::Char('g') ; "down_from_the_top")]
+    #[test_case(KeyCode::Up, WHEEL_ROWS, KeyCode::Char('G') ; "up_from_the_bottom")]
+    fn a_wheel_gesture_moves_the_tree_like_single_steps(code: KeyCode, delta: i32, start: KeyCode) {
+        let mut batched = tree_review();
+        let mut stepped = tree_review();
+        batched.handle_key(key(start));
+        stepped.handle_key(key(start));
+        let from = batched.app.as_ref().unwrap().sel;
+        batched.scroll(delta);
+        for _ in 0..delta.unsigned_abs() {
+            stepped.handle_key(key(code));
+        }
+        let selected = batched.app.as_ref().unwrap().sel;
+        assert_ne!(selected, from, "{ROOM_TO_SCROLL}");
+        assert_eq!(selected, stepped.app.as_ref().unwrap().sel);
+        assert_eq!(batched.scrolls, [-delta], "{ONE_BATCH}");
+        assert!(stepped.scrolls.is_empty(), "{ONE_BATCH}");
+    }
+
+    #[test]
+    fn a_wheel_gesture_moves_the_detail_pane_like_single_steps() {
+        let source = (1..=60)
+            .map(|line| format!("value {line}\n"))
+            .collect::<String>();
+        let mut batched = diff_review(None, Some(&source));
+        let mut stepped = diff_review(None, Some(&source));
+        let from = batched.app.as_ref().unwrap().detail_cursor;
+        batched.scroll(-WHEEL_ROWS);
+        for _ in 0..WHEEL_ROWS {
+            stepped.handle_key(key(KeyCode::Down));
+        }
+        let batched_app = batched.app.as_ref().unwrap();
+        let stepped_app = stepped.app.as_ref().unwrap();
+        assert_ne!(batched_app.detail_cursor, from, "{ROOM_TO_SCROLL}");
+        assert_eq!(batched_app.detail_cursor, stepped_app.detail_cursor);
+        assert_eq!(batched_app.detail_scroll, stepped_app.detail_scroll);
+        assert_eq!(batched.scrolls, [WHEEL_ROWS], "{ONE_BATCH}");
+        assert!(stepped.scrolls.is_empty(), "{ONE_BATCH}");
+    }
+
+    #[test]
+    fn a_wheel_gesture_over_the_annotation_list_moves_its_selection() {
+        let mut review = review();
+        for _ in 1..=WHEEL_ROWS {
+            review.annotations.push(Annotation {
+                context: context(),
+                text: COMMENT.into(),
+            });
+        }
+        review.show_annotations = true;
+        review.scroll(-WHEEL_ROWS);
+        assert_eq!(review.selected, WHEEL_ROWS as usize);
+        assert!(review.scrolls.is_empty(), "{ONE_BATCH}");
     }
 
     #[test_case(KeyCode::Esc; "escape")]

@@ -142,7 +142,7 @@ impl AgentLoop {
     }
 
     /// While background tasks are still running for this chat, periodically
-    /// sends a 1-token keepalive over the live prefix so the parent's prompt
+    /// sends a keepalive over the live prefix so the parent's prompt
     /// cache stays warm until the background tasks settle.
     async fn wait_for_queue_with_keepalive(&mut self) -> bool {
         let interval = Duration::from_secs(self.seed.config.cache_keepalive_secs);
@@ -160,12 +160,14 @@ impl AgentLoop {
                     }
                     let slot = self.seed.model_slot.load();
                     let event_tx = EventSender::new(self.agent_tx.clone(), 0);
+                    let opts = self.seed.chat_opts();
                     agent::send_keepalive_once(
                         agent::KeepaliveSpec {
                             provider: &*slot.provider,
                             model: &slot.model,
                             history: &self.history,
-                            fast: self.seed.chat_opts().fast,
+                            thinking: opts.thinking,
+                            fast: opts.fast,
                             session_id: Some(&self.seed.session_id),
                             event_tx: &event_tx,
                             ledger: None,

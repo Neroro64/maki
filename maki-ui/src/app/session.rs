@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -19,9 +21,11 @@ use maki_lua::agent_autocmd::{HostEvent, compact_trajectory};
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_providers::{Message, Model, RequestOptions, TokenUsage, estimate_message_tokens};
 use maki_storage::id::MakiId;
+use maki_storage::paths::project_dir;
 use maki_storage::sessions::{
     SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredWriters,
 };
+use maki_storage::{StateDir, StorageError, atomic_write};
 
 use crate::{AppSession, OpenSession};
 
@@ -30,6 +34,10 @@ use super::{App, MAIN_CHAT, Mode, PlanState, Sending, Status};
 
 /// The shortest gap between two writes that carry only UI state.
 const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
+
+/// `InputHistory` names its file privately and is not `Clone`, so a write that
+/// moves off the UI thread has to mirror the path it replaces.
+const INPUT_HISTORY_FILE: &str = "input_history.json";
 
 pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
@@ -88,6 +96,17 @@ fn unknown_writer(writers: StoredWriters) -> PluginReach {
 /// every tab that had one showed up in the picker as another empty session.
 pub(crate) fn session_has_content(session: &AppSession) -> bool {
     !session.messages().is_empty()
+}
+
+/// `InputHistory::save` runs on the storage writer instead, so the prompts of
+/// two quick submits land in the order they were written and the last one is
+/// what the file holds.
+fn write_input_history(dir: &StateDir, cwd: &Path, entries: &[String]) -> Result<(), StorageError> {
+    let file = project_dir(dir, cwd).join(INPUT_HISTORY_FILE);
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    atomic_write(&file, &serde_json::to_vec(entries)?)
 }
 
 /// Cuts the transcript right before `turn_index` and returns what is left of
@@ -279,9 +298,16 @@ impl App {
     }
 
     pub(super) fn save_input_history(&self) {
-        if let Err(e) = self.input_box.history().save() {
-            tracing::warn!(error = %e, "input history save failed");
-        }
+        let history = self.input_box.history();
+        let entries: Vec<String> = (0..history.len())
+            .filter_map(|i| history.get(i).map(str::to_owned))
+            .collect();
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from(&self.state.session.cwd));
+        self.storage_writer.persist(move |dir| {
+            if let Err(e) = write_input_history(dir, &cwd, &entries) {
+                tracing::warn!(error = %e, "input history save failed");
+            }
+        });
     }
 
     /// Call only once `state.session` is final: the chats it builds are

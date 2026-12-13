@@ -29,6 +29,10 @@ impl<'a> Layout<'a> {
         self.cache.get(i).map_or(0, |seg| seg.height(self.width))
     }
 
+    fn estimated_height(&self, i: usize) -> u16 {
+        self.cache.get(i).map_or(0, |seg| seg.scrollbar_height())
+    }
+
     /// One past the last addressable row, so `retreat` from here is "the last
     /// N rows of the document".
     fn end(&self) -> ScrollPos {
@@ -92,11 +96,20 @@ impl<'a> Layout<'a> {
     /// the segments in between are walked, so projecting a position into the
     /// viewport costs what is on screen.
     pub fn rows_from(&self, from: ScrollPos, to: ScrollPos) -> u32 {
+        self.rows_between(from, to, Self::height)
+    }
+
+    fn rows_between(
+        &self,
+        from: ScrollPos,
+        to: ScrollPos,
+        height: impl Fn(&Self, usize) -> u16,
+    ) -> u32 {
         if to <= from {
             return 0;
         }
         (from.seg..to.seg.min(self.len()))
-            .map(|i| u32::from(self.height(i)))
+            .map(|i| u32::from(height(self, i)))
             .fold(u32::from(to.row), u32::saturating_add)
             .saturating_sub(u32::from(from.row))
     }
@@ -109,6 +122,17 @@ impl<'a> Layout<'a> {
 
     pub fn total_rows(&self) -> u32 {
         self.doc_row(self.end())
+    }
+
+    /// [`Self::doc_row`] for the scrollbar: a stale segment contributes its
+    /// last measured height or a line count instead of a fresh wrap, so
+    /// placing the thumb costs what was already known.
+    pub fn estimated_doc_row(&self, pos: ScrollPos) -> u32 {
+        self.rows_between(ScrollPos::default(), pos, Self::estimated_height)
+    }
+
+    pub fn estimated_total_rows(&self) -> u32 {
+        self.estimated_doc_row(self.end())
     }
 
     /// The inverse of [`Self::doc_row`], needed only by `winrestview`.

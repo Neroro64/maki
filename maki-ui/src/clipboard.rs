@@ -1,7 +1,11 @@
+use std::sync::Arc;
+use std::thread;
+
 use crate::terminal::{self, ClipboardRoute};
 use arboard::Clipboard;
 #[cfg(target_os = "linux")]
 use arboard::{GetExtLinux, LinuxClipboardKind, SetExtLinux};
+use tokio::sync::oneshot::{self, Receiver};
 
 pub(crate) enum CopyResult {
     Copied,
@@ -33,15 +37,24 @@ pub(crate) fn read_text() -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// A native write and the text it carried, handed back for the OSC 52
+/// fallback, which writes to the terminal and so stays on the UI thread.
+pub(crate) type CopyReply = (String, Result<(), String>);
+
+#[cfg(test)]
+const NATIVE_UNAVAILABLE: &str = "native clipboard unavailable";
+
+type NativeCopy = dyn Fn(&str) -> Result<(), String> + Send + Sync;
+
 pub(crate) struct ClipboardState {
-    native: Option<Clipboard>,
+    native: Arc<NativeCopy>,
     route: ClipboardRoute,
 }
 
 impl ClipboardState {
     pub(crate) fn new() -> Self {
         Self {
-            native: Clipboard::new().ok(),
+            native: Arc::new(copy_native),
             route: terminal::caps().clipboard,
         }
     }
@@ -51,35 +64,54 @@ impl ClipboardState {
     #[cfg(test)]
     pub(crate) fn terminal_only() -> Self {
         Self {
-            native: None,
+            native: Arc::new(|_| Err(NATIVE_UNAVAILABLE.into())),
             route: ClipboardRoute::NativeElseOsc52,
         }
     }
 
-    pub(crate) fn copy_text(&mut self, text: &str) -> Result<CopyResult, String> {
-        let route = self.route;
-        Self::copy_text_impl(
-            text,
+    #[cfg(test)]
+    pub(crate) fn with_native(
+        route: ClipboardRoute,
+        native: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            native: Arc::new(native),
             route,
-            |t| self.copy_native(t),
-            terminal::copy_to_clipboard,
-        )
+        }
     }
 
-    fn copy_text_impl<F, G>(
+    /// A clipboard owner may be slow or hung, so the native write gets its own
+    /// thread, as the reads do. The text goes with it and comes back out.
+    pub(crate) fn start_copy(&self, text: String) -> Receiver<CopyReply> {
+        let (tx, rx) = oneshot::channel();
+        let native = Arc::clone(&self.native);
+        thread::spawn(move || {
+            let result = native(&text);
+            let _ = tx.send((text, result));
+        });
+        rx
+    }
+
+    pub(crate) fn finish_copy(
+        &self,
+        text: &str,
+        native: Result<(), String>,
+    ) -> Result<CopyResult, String> {
+        Self::copy_text_impl(text, self.route, native, terminal::copy_to_clipboard)
+    }
+
+    fn copy_text_impl<G>(
         text: &str,
         route: ClipboardRoute,
-        native: F,
+        native_result: Result<(), String>,
         osc52: G,
     ) -> Result<CopyResult, String>
     where
-        F: FnOnce(&str) -> Result<(), String>,
         G: FnOnce(&str) -> Result<(), String>,
     {
         if text.is_empty() {
             return Ok(CopyResult::Noop);
         }
-        let native_result = native(text);
         if native_result.is_ok() && route == ClipboardRoute::NativeElseOsc52 {
             return Ok(CopyResult::Copied);
         }
@@ -90,32 +122,30 @@ impl ClipboardState {
             }
         }
     }
+}
 
-    fn copy_native(&mut self, text: &str) -> Result<(), String> {
-        let Some(clipboard) = &mut self.native else {
-            return Err("native clipboard unavailable".into());
-        };
+fn copy_native(text: &str) -> Result<(), String> {
+    let mut clipboard = Clipboard::new().map_err(|e| e.to_string())?;
 
-        #[cfg(target_os = "linux")]
-        {
-            let primary = clipboard
-                .set()
-                .clipboard(LinuxClipboardKind::Primary)
-                .text(text);
-            let system = clipboard
-                .set()
-                .clipboard(LinuxClipboardKind::Clipboard)
-                .text(text);
-            match (primary, system) {
-                (_, Ok(())) | (Ok(()), _) => Ok(()),
-                (Err(p), Err(s)) => Err(format!("primary: {p}; clipboard: {s}")),
-            }
+    #[cfg(target_os = "linux")]
+    {
+        let primary = clipboard
+            .set()
+            .clipboard(LinuxClipboardKind::Primary)
+            .text(text);
+        let system = clipboard
+            .set()
+            .clipboard(LinuxClipboardKind::Clipboard)
+            .text(text);
+        match (primary, system) {
+            (_, Ok(())) | (Ok(()), _) => Ok(()),
+            (Err(p), Err(s)) => Err(format!("primary: {p}; clipboard: {s}")),
         }
+    }
 
-        #[cfg(not(target_os = "linux"))]
-        {
-            clipboard.set_text(text).map_err(|e| e.to_string())
-        }
+    #[cfg(not(target_os = "linux"))]
+    {
+        clipboard.set_text(text).map_err(|e| e.to_string())
     }
 }
 
@@ -124,7 +154,13 @@ mod tests {
     use super::*;
     use crate::terminal::ClipboardRoute::{NativeAndOsc52, NativeElseOsc52};
     use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::time::Duration;
     use test_case::test_case;
+
+    const COPY_TEXT: &str = "copied";
+    const COPY_TIMEOUT: Duration = Duration::from_secs(30);
+    const OFF_THREAD: &str = "the native write must run on its own thread";
 
     fn ok() -> Result<(), String> {
         Ok(())
@@ -146,36 +182,44 @@ mod tests {
         osc52: Result<(), String>,
     ) -> (bool, bool) {
         let osc52_called = Cell::new(false);
-        let result = ClipboardState::copy_text_impl(
-            "hello",
-            route,
-            |_| native,
-            |_| {
-                osc52_called.set(true);
-                osc52
-            },
-        );
+        let result = ClipboardState::copy_text_impl("hello", route, native, |_| {
+            osc52_called.set(true);
+            osc52
+        });
         (matches!(result, Ok(CopyResult::Copied)), osc52_called.get())
+    }
+
+    #[test]
+    fn the_native_write_runs_off_the_calling_thread() {
+        let caller = thread::current().id();
+        let wrote_on = Arc::new(Mutex::new(None));
+        let recorder = Arc::clone(&wrote_on);
+        let clipboard = ClipboardState::with_native(NativeElseOsc52, move |_| {
+            *recorder.lock().unwrap() = Some(thread::current().id());
+            Ok(())
+        });
+
+        let (text, result) = maki_lua::test_support::wait_reply(
+            clipboard.start_copy(COPY_TEXT.into()),
+            COPY_TIMEOUT,
+        )
+        .expect(OFF_THREAD);
+
+        assert_eq!(text, COPY_TEXT);
+        assert!(result.is_ok());
+        assert_ne!(*wrote_on.lock().unwrap(), Some(caller), "{OFF_THREAD}");
     }
 
     #[test_case(NativeElseOsc52 ; "native_else_osc52")]
     #[test_case(NativeAndOsc52  ; "native_and_osc52")]
     fn empty_text_is_noop_and_skips_both_backends(route: ClipboardRoute) {
-        let called = Cell::new(false);
-        let result = ClipboardState::copy_text_impl(
-            "",
-            route,
-            |_| {
-                called.set(true);
-                Ok(())
-            },
-            |_| {
-                called.set(true);
-                Ok(())
-            },
-        );
+        let osc52_called = Cell::new(false);
+        let result = ClipboardState::copy_text_impl("", route, Ok(()), |_| {
+            osc52_called.set(true);
+            Ok(())
+        });
         assert!(matches!(result, Ok(CopyResult::Noop)));
-        assert!(!called.get(), "empty text must not reach a backend");
+        assert!(!osc52_called.get(), "empty text must not reach a backend");
     }
 
     #[test]
@@ -183,7 +227,7 @@ mod tests {
         let result = ClipboardState::copy_text_impl(
             "hello",
             NativeElseOsc52,
-            |_| Err("no display".into()),
+            Err("no display".into()),
             |_| Err("stdout closed".into()),
         );
         let Err(msg) = result else {
@@ -194,19 +238,19 @@ mod tests {
 
     #[test]
     fn whitespace_only_text_is_not_noop() {
-        let native_called = Cell::new(false);
+        let osc52_called = Cell::new(false);
         let result = ClipboardState::copy_text_impl(
             "   \n\t",
             NativeElseOsc52,
+            Err("no display".into()),
             |_| {
-                native_called.set(true);
+                osc52_called.set(true);
                 Ok(())
             },
-            |_| Ok(()),
         );
         assert!(matches!(result, Ok(CopyResult::Copied)));
         assert!(
-            native_called.get(),
+            osc52_called.get(),
             "whitespace-only text must still be copied"
         );
     }

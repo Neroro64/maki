@@ -163,6 +163,71 @@ pub fn code_block_start(text: &str, offset: usize) -> usize {
     offset
 }
 
+/// End of the prefix of a growing text that renders to the same lines forever:
+/// the last block boundary before the construct a new chunk can still change.
+/// Everything from here on is the tail a streaming renderer has to redo.
+pub(crate) fn stable_prefix_len(text: &str) -> usize {
+    let mut fences = CodeFences { text, pos: 0 };
+    for (base, fence) in fences.by_ref() {
+        if !fence.closed {
+            return base + fence.before_end;
+        }
+    }
+    let boundary = if fences.pos >= text.len() {
+        text.len()
+    } else {
+        fences.pos + construct_cut(&text[fences.pos..])
+    };
+    boundary.min(trailing_blank_start(&text[..boundary]))
+}
+
+/// Offset in a run of plain text where its last construct a chunk can still
+/// change starts: the line being typed, or the whole table run it may join.
+fn construct_cut(region: &str) -> usize {
+    let terminated = region.ends_with('\n');
+    let body = if terminated {
+        &region[..region.len() - 1]
+    } else {
+        region
+    };
+    let mut end = body.len();
+    let mut cut = if terminated { region.len() } else { body.len() };
+    let mut first = true;
+    for line in body.rsplit('\n') {
+        let start = end - line.len();
+        end = start.saturating_sub(1);
+        // A row still being typed can start a table, and that retroactively
+        // turns every table row above it into its header.
+        let tableish =
+            is_table_row(line) || (first && !terminated && line.trim_start().starts_with('|'));
+        if !tableish {
+            return if first && !terminated { start } else { cut };
+        }
+        cut = start;
+        first = false;
+    }
+    cut
+}
+
+/// Start of the run of blank lines at the end of `text`. A full render drops
+/// them, so folding them into a cached prefix would lose the separator they
+/// become once a chunk follows.
+fn trailing_blank_start(text: &str) -> usize {
+    if !text.ends_with('\n') {
+        return text.len();
+    }
+    let mut line_end = text.len() - 1;
+    let mut line_start = text[..line_end].rfind('\n').map_or(0, |i| i + 1);
+    while line_start == line_end {
+        if line_start == 0 {
+            return 0;
+        }
+        line_end = line_start - 1;
+        line_start = text[..line_end].rfind('\n').map_or(0, |i| i + 1);
+    }
+    line_end + 1
+}
+
 /// Yields each fence with its base offset, because [`CodeFence`] positions
 /// count from where the search started, not from the start of the text.
 struct CodeFences<'a> {
@@ -432,6 +497,7 @@ struct CodeFence<'a> {
     lang: &'a str,
     code: &'a str,
     block_end: usize,
+    closed: bool,
 }
 
 fn find_code_fence(text: &str) -> Option<CodeFence<'_>> {
@@ -475,6 +541,7 @@ fn find_code_fence(text: &str) -> Option<CodeFence<'_>> {
             }
             offset += line.len() + 1;
         }
+        let closed = close.is_some();
         let (code, block_end) = if let Some((close_off, close_line_len)) = close {
             let raw_end = code_start + close_off;
             let code_end = if raw_end > code_start && bytes[raw_end - 1] == b'\n' {
@@ -498,6 +565,7 @@ fn find_code_fence(text: &str) -> Option<CodeFence<'_>> {
             lang,
             code,
             block_end,
+            closed,
         });
     }
     None
@@ -1155,6 +1223,19 @@ mod tests {
     #[test_case("~~~\nnot code\n", 4 => 4 ; "tildes_are_not_a_fence")]
     fn code_block_start_backs_up_to_the_opening_fence(text: &str, offset: usize) -> usize {
         code_block_start(text, offset)
+    }
+
+    #[test_case("abc" => 0 ; "a_line_still_being_typed_is_tail")]
+    #[test_case("abc\n" => 4 ; "a_complete_line_is_stable")]
+    #[test_case("abc\ndef" => 4 ; "only_the_last_line_is_tail")]
+    #[test_case("a\n\nb" => 2 ; "the_blank_line_before_the_tail_stays_in_the_tail")]
+    #[test_case("a\n\n" => 2 ; "trailing_blank_lines_stay_in_the_tail")]
+    #[test_case("| a |\n| b" => 0 ; "a_partial_row_keeps_its_whole_table")]
+    #[test_case("x\n```\ncode" => 2 ; "an_unclosed_fence_is_tail")]
+    #[test_case("x\n```\ncode\n```" => 14 ; "a_closed_fence_is_stable")]
+    #[test_case("x\n```\ncode\n```\n\n" => 15 ; "a_blank_after_a_fence_stays_in_the_tail")]
+    fn stable_prefix_len_stops_at_the_last_construct_a_chunk_can_change(text: &str) -> usize {
+        stable_prefix_len(text)
     }
 
     #[test]

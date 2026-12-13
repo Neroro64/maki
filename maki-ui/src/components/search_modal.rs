@@ -46,6 +46,9 @@ pub struct SearchModal {
     open: bool,
     saved_scroll: Option<(ScrollPos, bool)>,
     matcher: Matcher,
+    /// The query the current matches were built from. Cursor movement and
+    /// other keys that leave the text alone must not rescan the transcript.
+    scanned_query: Option<String>,
 }
 
 impl SearchModal {
@@ -59,6 +62,7 @@ impl SearchModal {
             open: false,
             saved_scroll: None,
             matcher: Matcher::new(Config::DEFAULT),
+            scanned_query: None,
         }
     }
 
@@ -79,6 +83,7 @@ impl SearchModal {
         self.selected = 0;
         self.scroll_offset = 0;
         self.saved_scroll = None;
+        self.scanned_query = None;
     }
 
     pub fn is_open(&self) -> bool {
@@ -146,10 +151,15 @@ impl SearchModal {
         }
     }
 
-    /// `corpus` is called only once there is something to match, so an empty
-    /// query never pays to materialize the transcript.
+    /// `corpus` is called only once there is something to match and the query
+    /// changed, so an empty query never pays to materialize the transcript and
+    /// a cursor key pays nothing at all.
     pub fn update_matches(&mut self, corpus: impl FnOnce() -> Vec<String>) {
         let query = self.search.value();
+        if self.scanned_query.as_deref() == Some(query) {
+            return;
+        }
+        self.scanned_query = Some(query.to_owned());
         self.matches.clear();
         self.selected = 0;
         self.scroll_offset = 0;
@@ -406,6 +416,35 @@ mod tests {
 
         modal.handle_key(key_event(KeyCode::Up));
         assert_eq!(modal.selected, 2);
+    }
+
+    #[test]
+    fn cursor_movement_does_not_rescan_the_corpus() {
+        let mut modal = modal_with_query("item", &["item a", "item b"]);
+        let mut scans = 0;
+
+        modal.handle_key(key_event(KeyCode::Left));
+        modal.update_matches(|| {
+            scans += 1;
+            Vec::new()
+        });
+
+        assert_eq!(scans, 0, "a cursor move must not rescan the transcript");
+        assert_eq!(modal.matches.len(), 2, "the matches must survive it");
+    }
+
+    #[test]
+    fn a_changed_query_rescans_the_corpus() {
+        let mut modal = modal_with_query("item", &["item a"]);
+        let mut scans = 0;
+
+        modal.handle_key(key_event(KeyCode::Char('s')));
+        modal.update_matches(|| {
+            scans += 1;
+            vec!["items".into()]
+        });
+
+        assert_eq!(scans, 1);
     }
 
     #[test]

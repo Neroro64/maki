@@ -13,12 +13,24 @@ use super::{App, Msg};
 
 const IMAGE_NOT_SUPPORTED_MSG: &str = "Model does not support image input";
 pub(super) const READING_CLIPBOARD_MSG: &str = "Reading clipboard...";
+const IMAGE_ATTACHED_MSG: &str = "Image attached";
 const NO_TEXT_NO_VISION_MSG: &str =
     "clipboard has no text, and the model does not support image input";
 
 pub(crate) enum PastedContent {
-    Image(ImageSource),
+    Images(Vec<ImageSource>),
     Text(String),
+}
+
+/// What a paste read off the UI thread hands back.
+pub(crate) enum PasteRead {
+    Content(PastedContent),
+    /// The path a paste named is not a readable image: the text it came from
+    /// goes into the input, and the error says why the image did not.
+    UnreadableImage {
+        text: String,
+        error: String,
+    },
 }
 
 /// Tries an image first for a vision model, keeping its error if text fails too.
@@ -33,7 +45,7 @@ fn pick_paste(
         Err(NO_TEXT_NO_VISION_MSG.into())
     };
     image
-        .map(PastedContent::Image)
+        .map(|source| PastedContent::Images(vec![source]))
         .or_else(|e| read_text().map(PastedContent::Text).ok_or(e))
 }
 
@@ -71,16 +83,34 @@ pub(super) fn take_ready<T>(receivers: &mut Vec<Receiver<T>>) -> Option<T> {
 }
 
 impl App {
-    pub(super) fn start_file_image_paste(&mut self, path: PathBuf, media_type: ImageMediaType) {
+    pub(super) fn start_file_image_paste(
+        &mut self,
+        paths: Vec<(PathBuf, ImageMediaType)>,
+        text: &str,
+    ) {
         if !self.state.model.supports_vision() {
             self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
+            self.insert_paste_text(text);
             return;
         }
-        self.status_bar
-            .flash(format!("Reading {}...", path.display()));
+        self.status_bar.flash(match paths.as_slice() {
+            [(path, _)] => format!("Reading {}...", path.display()),
+            _ => format!("Reading {} images...", paths.len()),
+        });
         let (tx, rx) = oneshot::channel();
+        let text = text.to_owned();
         spawn_blocking(move || {
-            let _ = tx.send(image::load_file_image(&path, media_type).map(PastedContent::Image));
+            let mut images = Vec::with_capacity(paths.len());
+            for (path, media_type) in paths {
+                match image::load_file_image(&path, media_type) {
+                    Ok(source) => images.push(source),
+                    Err(error) => {
+                        let _ = tx.send(Ok(PasteRead::UnreadableImage { text, error }));
+                        return;
+                    }
+                }
+            }
+            let _ = tx.send(Ok(PasteRead::Content(PastedContent::Images(images))));
         });
         self.paste_rx.push(rx);
     }
@@ -91,6 +121,7 @@ impl App {
         let vision = self.state.model.supports_vision();
         self.paste_rx.push(spawn_read(move || {
             pick_paste(vision, image::load_clipboard_image, clipboard::read_text)
+                .map(PasteRead::Content)
         }));
         self.status_bar.flash(READING_CLIPBOARD_MSG.into());
     }
@@ -100,18 +131,28 @@ impl App {
         while let Some(result) = take_ready(&mut self.paste_rx) {
             dirty = Dirty::YES;
             match result {
-                Ok(PastedContent::Text(text)) => {
+                Ok(PasteRead::Content(PastedContent::Text(text))) => {
                     self.status_bar.clear_flash();
                     let actions = self.update(Msg::Paste(text));
                     self.pending_actions.extend(actions);
                 }
-                Ok(PastedContent::Image(source)) => {
+                Ok(PasteRead::Content(PastedContent::Images(images))) => {
                     if !self.state.model.supports_vision() {
                         self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
                     } else {
-                        self.input_box.attach_image(source);
-                        self.status_bar.flash("Image attached".into());
+                        let flash = match images.len() {
+                            1 => IMAGE_ATTACHED_MSG.to_owned(),
+                            n => format!("{n} images attached"),
+                        };
+                        for source in images {
+                            self.input_box.attach_image(source);
+                        }
+                        self.status_bar.flash(flash);
                     }
+                }
+                Ok(PasteRead::UnreadableImage { text, error }) => {
+                    self.status_bar.flash(format!("Paste failed: {error}"));
+                    self.insert_paste_text(&text);
                 }
                 Err(e) => self.status_bar.flash(format!("Paste failed: {e}")),
             }
@@ -153,7 +194,7 @@ mod tests {
         };
         let read_text = || has_text.then(|| TEXT.into());
         match pick_paste(vision, read_image, read_text) {
-            Ok(PastedContent::Image(_)) => Pasted::Image,
+            Ok(PastedContent::Images(_)) => Pasted::Image,
             Ok(PastedContent::Text(_)) => Pasted::Text,
             Err(e) => Pasted::Error(e),
         }

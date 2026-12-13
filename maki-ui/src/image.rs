@@ -27,11 +27,37 @@ pub fn media_type_for(path: &Path) -> Option<ImageMediaType> {
         .map(|&(_, mt)| mt)
 }
 
+/// The images a paste attaches. A single line only has to parse as a path to
+/// an image, and a path that fails to load falls back to its text. A
+/// multi-line paste is a set of images only when every non-empty line is a
+/// path to an existing image, so dragging several files in attaches them all
+/// while a log or a snippet that mentions one stays text.
+pub(crate) fn image_paths(text: &str) -> Option<Vec<(PathBuf, ImageMediaType)>> {
+    let paths: Vec<_> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(try_parse_image_path)
+        .collect::<Option<_>>()?;
+    match paths.len() {
+        0 => None,
+        1 => Some(paths),
+        _ if paths.iter().all(|(path, _)| path.is_file()) => Some(paths),
+        _ => None,
+    }
+}
+
 pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaType)> {
+    try_parse_image_path_with(text, Path::is_file)
+}
+
+fn try_parse_image_path_with(
+    text: &str,
+    probe: impl Fn(&Path) -> bool,
+) -> Option<(PathBuf, ImageMediaType)> {
     let text = text.trim();
     let (path_str, was_file_uri) = match text.trim_matches('\'').strip_prefix("file://") {
         Some(rest) => (rest.replace("\\ ", " "), true),
-        None => (unquote_shell_path(text)?, false),
+        None => (unquote_shell_path_with(text, probe)?, false),
     };
     if path_str.contains("://") {
         return None;
@@ -50,14 +76,26 @@ pub(crate) fn try_parse_image_path(text: &str) -> Option<(PathBuf, ImageMediaTyp
     Some((path, media_type))
 }
 
-fn unquote_shell_path(s: &str) -> Option<String> {
+fn unquote_shell_path_with(s: &str, probe: impl Fn(&Path) -> bool) -> Option<String> {
     if cfg!(windows) {
         return Some(s.trim_matches('\'').replace("\\ ", " "));
     }
     match shell_words::split(s).as_deref() {
         Ok([path]) => Some(path.clone()),
-        _ => Path::new(s).is_file().then(|| s.to_owned()),
+        // An unescaped space in a raw path is the one thing the split cannot
+        // read, so it is the only case worth a disk probe. A sentence is no
+        // path at all and must not touch the file system.
+        _ if can_be_image_path(s) && probe(Path::new(s)) => Some(s.to_owned()),
+        _ => None,
     }
+}
+
+/// A raw path gets a disk probe only when it could name an image: it ends in
+/// an image extension and is absolute or `~/`, which is all
+/// [`try_parse_image_path`] ever accepts.
+fn can_be_image_path(s: &str) -> bool {
+    let path = Path::new(s);
+    media_type_for(path).is_some() && (path.is_absolute() || s.starts_with("~/"))
 }
 
 pub fn load_file_image(path: &Path, media_type: ImageMediaType) -> Result<ImageSource, String> {
@@ -108,6 +146,7 @@ fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, S
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs;
 
     use super::*;
@@ -116,6 +155,7 @@ mod tests {
 
     const SMALL_IMAGE_BYTES: u64 = 13;
     const IMAGE_FILE_NAME: &str = "test.png";
+    const SECOND_IMAGE_FILE_NAME: &str = "second.png";
 
     #[test_case("file:///home/user/photo.png",      "/home/user/photo.png",  ImageMediaType::Png  ; "file_uri_png")]
     #[test_case("file:///home/user/photo.jpg",      "/home/user/photo.jpg",  ImageMediaType::Jpeg ; "file_uri_jpg")]
@@ -169,6 +209,52 @@ mod tests {
     #[test_case("/home/user/a.png /home/user/b.png" ; "multiple_paths")]
     fn try_parse_image_path_none(input: &str) {
         assert!(try_parse_image_path(input).is_none());
+    }
+
+    #[test_case("a sentence with spaces and 'quotes'" ; "sentence")]
+    #[test_case("see /home/user/photo.png and more"   ; "a_path_inside_prose")]
+    fn a_paste_that_is_text_never_probes_the_disk(input: &str) {
+        let probes = Cell::new(0);
+        let probed = try_parse_image_path_with(input, |_| {
+            probes.set(probes.get() + 1);
+            true
+        });
+        assert!(probed.is_none());
+        assert_eq!(probes.get(), 0, "text must not touch the file system");
+    }
+
+    #[test]
+    fn image_paths_takes_every_existing_image_of_a_multi_line_paste() {
+        let tmp = TempDir::new().unwrap();
+        let first = tmp.path().join(IMAGE_FILE_NAME);
+        let second = tmp.path().join(SECOND_IMAGE_FILE_NAME);
+        fs::write(&first, b"").unwrap();
+        fs::write(&second, b"").unwrap();
+        let text = format!("{}\n\n{}\n", first.display(), second.display());
+        let paths = image_paths(&text).expect("both lines name an existing image");
+        assert_eq!(
+            paths.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+            [&first, &second]
+        );
+    }
+
+    #[test]
+    fn image_paths_refuses_a_multi_line_paste_with_a_missing_image() {
+        let tmp = TempDir::new().unwrap();
+        let existing = tmp.path().join(IMAGE_FILE_NAME);
+        let missing = tmp.path().join(SECOND_IMAGE_FILE_NAME);
+        fs::write(&existing, b"").unwrap();
+        let text = format!("{}\n{}", existing.display(), missing.display());
+        assert!(image_paths(&text).is_none());
+    }
+
+    #[test]
+    fn image_paths_keeps_a_multi_line_log_as_text() {
+        let tmp = TempDir::new().unwrap();
+        let image = tmp.path().join(IMAGE_FILE_NAME);
+        fs::write(&image, b"").unwrap();
+        let text = format!("build failed\n{}", image.display());
+        assert!(image_paths(&text).is_none());
     }
 
     #[test]

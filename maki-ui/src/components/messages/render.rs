@@ -8,10 +8,52 @@ use ratatui_image::{
     picker::Picker,
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
+use crate::render_worker::RenderResult;
 use crate::terminal_image::InlineImage;
 
 use super::segment::Segment;
+
+/// Message render ids start here so a result can never match a tool segment's
+/// pending id, which lives in the same namespace below this offset.
+const LINES_JOB_ID_OFFSET: u64 = 1 << 63;
+static NEXT_LINES_JOB_ID: AtomicU64 = AtomicU64::new(LINES_JOB_ID_OFFSET);
+
+/// Queues whole-message renders on the shared highlight thread and routes the
+/// lines back, mirroring [`crate::render_worker::RenderWorker`] for content
+/// that is not a tool.
+pub(super) struct LinesWorker {
+    result_tx: Sender<RenderResult>,
+    result_rx: Receiver<RenderResult>,
+}
+
+impl LinesWorker {
+    pub fn new() -> Self {
+        let (result_tx, result_rx) = channel();
+        Self {
+            result_tx,
+            result_rx,
+        }
+    }
+
+    pub fn send(&self, render: impl FnOnce() -> Vec<Line<'static>> + Send + 'static) -> u64 {
+        let id = NEXT_LINES_JOB_ID.fetch_add(1, Ordering::Relaxed);
+        let result_tx = self.result_tx.clone();
+        maki_highlight::pool::spawn(move || {
+            let _ = result_tx.send(RenderResult {
+                id,
+                lines: render(),
+            });
+        });
+        id
+    }
+
+    pub fn try_recv(&self) -> Option<RenderResult> {
+        self.result_rx.try_recv().ok()
+    }
+}
 
 pub(super) struct RenderCursor {
     skip: u16,

@@ -23,8 +23,8 @@ use super::{
 };
 use crate::animation::spinner_str;
 use crate::components::keybindings::key;
-use crate::markdown::{hr_line, plain_lines, text_to_lines, truncate_output};
-use crate::render_worker::RenderWorker;
+use crate::markdown::{hr_line, paint_semantic, plain_lines, truncate_output};
+use crate::render_worker::{RenderResult, RenderWorker};
 use crate::selection::{DocPos, RowPos, Selection};
 use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
@@ -47,6 +47,7 @@ use maki_agent::{
     SharedBuf, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
 use maki_lua::{ChatItem, ChatItemStatus, EventHandle, LuaCommandInfo, WARM_TOOL_CAP, WinView};
+use maki_markdown::render::{Renderer, truncate_long_lines_at};
 use maki_storage::id::{MakiId, SessionRef};
 
 use ratatui::Frame;
@@ -92,8 +93,15 @@ pub struct MessagesPanel {
     auto_scroll: bool,
     viewport_height: u16,
     viewport_width: u16,
+    /// Whether the resolved scroll position sits on the document's bottom.
+    /// Kept from [`Self::resolve_scroll`], which already computed it, so the
+    /// status bar does not walk the document again just to ask.
+    following_bottom: bool,
     cache: SegmentCache,
     hl_worker: RenderWorker,
+    /// Renders a non-tool message's markdown off the UI thread, so loading a
+    /// transcript shows plain lines instead of blocking on syntect.
+    lines_worker: render::LinesWorker,
     image_picker: Option<Picker>,
     inline_images: bool,
     image_generation: u64,
@@ -136,10 +144,11 @@ pub struct MessagesPanel {
     /// Where the streaming segments start. `view` drops and rebuilds them
     /// every frame, so they always sit at the end of the cache.
     live_start: usize,
-    /// A text block just started streaming and `view` has yet to find its segment.
+    /// A text block started streaming while the panel auto-scrolled, and
+    /// `view` has yet to find its segment.
     text_start_pending: bool,
-    /// Segment of the streaming answer, kept on screen instead of following the
-    /// bottom until the reader scrolls, a tool starts or a new prompt is sent.
+    /// Segment of the streaming answer: auto-scroll stops at its first row once
+    /// the answer outgrows the viewport, so its start stays on screen.
     text_pin: Option<usize>,
 }
 
@@ -167,8 +176,10 @@ impl MessagesPanel {
             auto_scroll: true,
             viewport_height: 24,
             viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w.saturating_sub(1)),
+            following_bottom: true,
             cache: SegmentCache::new(),
             hl_worker: RenderWorker::new(),
+            lines_worker: render::LinesWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
             inline_images: ui_config.inline_images,
             image_generation: terminal_image::generation(),
@@ -274,6 +285,8 @@ impl MessagesPanel {
         };
         *slot = msg;
         self.cache.clear();
+        self.text_pin = None;
+        self.text_start_pending = false;
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
@@ -287,6 +300,8 @@ impl MessagesPanel {
         self.pending_restores.clear();
         self.highlight_segment = None;
         self.live_thinking_expanded = false;
+        self.text_pin = None;
+        self.text_start_pending = false;
     }
 
     pub fn thinking_delta(&mut self, text: &str) {
@@ -295,7 +310,7 @@ impl MessagesPanel {
 
     pub fn text_delta(&mut self, text: &str) {
         self.flush_thinking();
-        if self.streaming_text.is_empty() {
+        if self.auto_scroll && self.streaming_text.is_empty() {
             self.text_start_pending = true;
         }
         self.streaming_text.push(text);
@@ -309,6 +324,7 @@ impl MessagesPanel {
 
     pub fn tool_pending(&mut self, id: String, name: &str) {
         self.text_pin = None;
+        self.text_start_pending = false;
         self.flush();
         let role = DisplayRole::Tool(Box::new(ToolRole {
             id,
@@ -321,6 +337,7 @@ impl MessagesPanel {
     }
 
     pub fn tool_start(&mut self, event: ToolStartEvent) {
+        self.text_pin = None;
         if let Some(msg) = self.find_tool_msg_mut(&event.id) {
             if let DisplayRole::Tool(t) = &mut msg.role {
                 t.name = Arc::clone(&event.tool);
@@ -653,6 +670,8 @@ impl MessagesPanel {
         self.streaming_thinking.clear();
         self.streaming_text.clear();
         self.live_thinking_expanded = false;
+        self.text_pin = None;
+        self.text_start_pending = false;
         self.cancel_in_progress();
     }
 
@@ -827,6 +846,7 @@ impl MessagesPanel {
     pub fn flush(&mut self) {
         self.flush_thinking();
         self.prompt_progress = None;
+        self.text_start_pending = false;
         if !self.streaming_text.is_empty() {
             self.messages.push(DisplayMessage::new(
                 DisplayRole::Assistant,
@@ -860,10 +880,18 @@ impl MessagesPanel {
         self.scroll = pos;
         self.auto_scroll = false;
         self.text_pin = None;
+        self.text_start_pending = false;
     }
 
     pub fn auto_scroll(&self) -> bool {
         self.auto_scroll
+    }
+
+    /// Whether the view sits on the document's bottom right now. Auto-scroll
+    /// alone stays true while the streaming answer's pin caps the view above
+    /// it, which the status bar must not report as following the bottom.
+    pub fn follows_bottom(&self) -> bool {
+        self.following_bottom
     }
 
     pub fn scroll_to_top(&mut self) {
@@ -873,6 +901,7 @@ impl MessagesPanel {
     pub fn enable_auto_scroll(&mut self) {
         self.auto_scroll = true;
         self.text_pin = None;
+        self.text_start_pending = false;
     }
 
     pub fn scroll_to_segment(&mut self, segment_index: usize) {
@@ -892,6 +921,7 @@ impl MessagesPanel {
         self.scroll = scroll;
         self.auto_scroll = auto_scroll;
         self.text_pin = None;
+        self.text_start_pending = false;
     }
 
     pub fn set_highlight_segment(&mut self, idx: Option<usize>) {
@@ -1153,7 +1183,7 @@ impl MessagesPanel {
 
         // Last frame's streaming segments go first. Otherwise a message that
         // `flush` just committed would be built after them and show up twice.
-        self.cache.truncate(self.live_start);
+        let mut previous_live = self.cache.split_off(self.live_start.min(self.cache.len()));
         if self.show_idle_splash() {
             let accent = self.accent.resolve();
             self.idle_splash
@@ -1181,7 +1211,7 @@ impl MessagesPanel {
             self.update_spinners();
         }
 
-        self.rebuild_live_segments(width);
+        self.rebuild_live_segments(width, &mut previous_live);
         if std::mem::take(&mut self.text_start_pending) && !self.streaming_text.is_empty() {
             self.text_pin = Some(self.cache.len() - 1);
         }
@@ -1192,10 +1222,6 @@ impl MessagesPanel {
         self.resolve_scroll(has_selection);
         self.reflow_viewport(width);
         self.resolve_scroll(has_selection);
-        if let Some(seg) = self.text_pin {
-            self.scroll = ScrollPos { seg, row: 0 };
-            self.auto_scroll = false;
-        }
 
         let viewport = Rect::new(area.x, area.y, width, area.height);
         let mut cursor = RenderCursor::new(self.scroll.row, viewport);
@@ -1257,21 +1283,30 @@ impl MessagesPanel {
             );
         }
 
-        // Both walks are O(transcript) and a resize makes each one re-wrap
-        // every segment it touches, so they stay behind the toggle that
-        // decides whether anything is drawn from them.
+        // The scrollbar reads heights, and a resize leaves most segments
+        // stale: an exact walk here would re-wrap the whole transcript just to
+        // place a thumb. The estimate is reused per segment and may lag until
+        // that segment is reflowed.
         if scrollbar::is_enabled() {
             let layout = self.layout();
-            let total_rows = layout.total_rows();
+            let total_rows = layout.estimated_total_rows();
             if total_rows > u32::from(area.height) {
-                render_vertical_scrollbar(frame, area, total_rows, layout.doc_row(self.scroll));
+                render_vertical_scrollbar(
+                    frame,
+                    area,
+                    total_rows,
+                    layout.estimated_doc_row(self.scroll),
+                );
             }
         }
     }
 
     /// Same order and spacers as `rebuild_line_cache` builds once they flush,
-    /// so a [`ScrollPos`] still points at the same text after the flush.
-    fn rebuild_live_segments(&mut self, width: u16) {
+    /// so a [`ScrollPos`] still points at the same text after the flush. The
+    /// text segment is the one whose lines usually did not change between two
+    /// frames: handing back last frame's segment keeps its measured height and
+    /// the wrapped rows the cursor already walked.
+    fn rebuild_live_segments(&mut self, width: u16, previous: &mut Vec<Segment>) {
         self.live_start = self.cache.len();
         if !self.streaming_thinking.is_empty() {
             let collapsed = thinking::collapsed_view(
@@ -1285,13 +1320,32 @@ impl MessagesPanel {
                 },
             );
             let drawn_collapsed = collapsed.is_some();
-            let lines =
-                collapsed.unwrap_or_else(|| self.streaming_thinking.render_lines(width).to_vec());
-            self.push_live_segment(lines, drawn_collapsed);
+            if let Some(lines) = collapsed {
+                self.push_live_segment(lines, drawn_collapsed);
+            } else {
+                let lines = self.streaming_thinking.shared_lines(width);
+                self.push_live_shared_lines(lines, drawn_collapsed, previous);
+            }
         }
         if !self.streaming_text.is_empty() {
-            let lines = self.streaming_text.render_lines(width).to_vec();
-            self.push_live_segment(lines, false);
+            let lines = self.streaming_text.shared_lines(width);
+            self.push_live_shared_lines(lines, false, previous);
+        }
+    }
+
+    fn push_live_shared_lines(
+        &mut self,
+        lines: Arc<Vec<Line<'static>>>,
+        collapsed: bool,
+        previous: &mut Vec<Segment>,
+    ) {
+        self.cache.push_spacer_if_needed();
+        if let Some(i) = previous.iter().position(|seg| seg.shares_lines(&lines)) {
+            self.cache.push(previous.swap_remove(i));
+        } else {
+            let mut seg = Segment::with_shared_lines(lines, None);
+            seg.truncation.output = collapsed;
+            self.cache.push(seg);
         }
     }
 
@@ -1708,17 +1762,25 @@ impl MessagesPanel {
     fn drain_highlights(&mut self) -> Dirty {
         let mut dirty = Dirty::NO;
         while let Some(result) = self.hl_worker.try_recv() {
-            if let Some(seg) = self
-                .cache
-                .segments_mut()
-                .iter_mut()
-                .find(|s| s.matches_pending_highlight(result.id))
-            {
-                seg.apply_highlight_result(result.lines);
-                dirty = Dirty::YES;
-            }
+            dirty |= self.apply_highlight_result(result);
+        }
+        while let Some(result) = self.lines_worker.try_recv() {
+            dirty |= self.apply_highlight_result(result);
         }
         dirty
+    }
+
+    fn apply_highlight_result(&mut self, result: RenderResult) -> Dirty {
+        let Some(seg) = self
+            .cache
+            .segments_mut()
+            .iter_mut()
+            .find(|s| s.matches_pending_highlight(result.id))
+        else {
+            return Dirty::NO;
+        };
+        seg.apply_highlight_result(result.lines);
+        Dirty::YES
     }
 
     fn rebuild_tool_segment(&mut self, tool_id: &str) {
@@ -1786,31 +1848,37 @@ impl MessagesPanel {
                     self.upsert_instruction_segment(&id, &blocks);
                 }
             } else {
-                let view = message_view(msg, self.thinking_lines, self.viewport_width);
+                let view = message_view(msg, self.thinking_lines, self.viewport_width, false);
                 self.cache.push_spacer_if_needed();
+                let seg_idx = self.cache.len();
                 let mut seg = Segment::with_lines(view.lines, Some(i));
                 seg.gutter = view.gutter;
                 seg.truncation.output = view.collapsed;
                 seg.set_images(message_images(msg));
                 self.cache.push(seg);
+                if view.highlights {
+                    self.schedule_message_highlight(i, seg_idx, self.viewport_width);
+                }
             }
         }
         self.cache.mark_built(self.messages.len());
     }
 
     /// Clamps the scroll position against the document end and applies the
-    /// bottom pin.
+    /// bottom pin, which the streaming answer's start caps.
     fn resolve_scroll(&mut self, has_selection: bool) {
         let bottom = self.layout().bottom(self.viewport_height);
+        let pin = self.text_pin.filter(|&seg| seg < self.cache.len());
         self.scroll = self.layout().clamp(self.scroll.min(bottom));
         if !has_selection {
             if self.scroll >= bottom {
                 self.auto_scroll = true;
             }
             if self.auto_scroll {
-                self.scroll = bottom;
+                self.scroll = pin.map_or(bottom, |seg| bottom.min(ScrollPos { seg, row: 0 }));
             }
         }
+        self.following_bottom = self.auto_scroll && self.scroll >= bottom;
     }
 
     /// Re-lays out the stale segments the viewport plus its margin reaches.
@@ -1898,13 +1966,30 @@ impl MessagesPanel {
         let Some(msg) = self.messages.get(msg_idx) else {
             return;
         };
-        let view = message_view(msg, self.thinking_lines, width);
+        let view = message_view(msg, self.thinking_lines, width, false);
+        let highlights = view.highlights;
         let Some(seg) = self.cache.get_mut(seg_idx) else {
             return;
         };
         seg.gutter = view.gutter;
         seg.set_lines(view.lines);
         seg.truncation.output = view.collapsed;
+        if highlights {
+            self.schedule_message_highlight(msg_idx, seg_idx, width);
+        }
+    }
+
+    fn schedule_message_highlight(&mut self, msg_idx: usize, seg_idx: usize, width: u16) {
+        let Some(msg) = self.messages.get(msg_idx).cloned() else {
+            return;
+        };
+        let mode = self.thinking_lines;
+        let id = self
+            .lines_worker
+            .send(move || message_view(&msg, mode, width, true).lines);
+        if let Some(seg) = self.cache.get_mut(seg_idx) {
+            seg.expect_highlight(id, (0, seg.lines().len()));
+        }
     }
 }
 
@@ -1984,11 +2069,18 @@ struct MessageView {
     gutter: Option<Span<'static>>,
     /// Thinking drawn collapsed, which is what makes a click on it expand it.
     collapsed: bool,
+    /// A worker render can change these lines, so the caller has to ask for one.
+    highlights: bool,
 }
 
 /// A non-Tool message's lines. Prose sits flush left; only a finished task's
 /// notice keeps a gutter, for its outcome dot.
-fn message_view(msg: &DisplayMessage, mode: ThinkingLines, width: u16) -> MessageView {
+fn message_view(
+    msg: &DisplayMessage,
+    mode: ThinkingLines,
+    width: u16,
+    highlight: bool,
+) -> MessageView {
     let style = message_style(&msg.role);
     let gutter = msg.task_end.map(outcome_glyph);
     let body = if gutter.is_some() {
@@ -2007,6 +2099,7 @@ fn message_view(msg: &DisplayMessage, mode: ThinkingLines, width: u16) -> Messag
             ),
             gutter,
             collapsed: false,
+            highlights: false,
         };
     }
     if matches!(msg.role, DisplayRole::Thinking)
@@ -2021,18 +2114,23 @@ fn message_view(msg: &DisplayMessage, mode: ThinkingLines, width: u16) -> Messag
             lines,
             gutter,
             collapsed: true,
+            highlights: false,
         };
     }
-    let mut lines = build_message_lines(msg, &style, body, width);
+    let highlighted_detail = matches!(msg.role, DisplayRole::Notice)
+        && msg.detail_expanded
+        && msg.detail.as_ref().is_some_and(|detail| detail.markdown);
+    let mut lines = build_message_lines(msg, &style, body, width, highlight);
     if matches!(msg.role, DisplayRole::Notice)
         && let Some(detail) = &msg.detail
     {
-        push_notice_detail(&mut lines, detail, msg.detail_expanded, body);
+        push_notice_detail(&mut lines, detail, msg.detail_expanded, body, highlight);
     }
     MessageView {
         lines,
         gutter,
         collapsed: false,
+        highlights: style.use_markdown || highlighted_detail,
     }
 }
 
@@ -2041,6 +2139,7 @@ fn push_notice_detail(
     detail: &NoticeDetail,
     expanded: bool,
     width: u16,
+    highlight: bool,
 ) {
     let mark = if expanded {
         NOTICE_EXPANDED_MARK
@@ -2052,16 +2151,28 @@ fn push_notice_detail(
             .push(Span::styled(mark, notice_style().text_style));
     }
     if expanded {
-        lines.extend(notice_detail_lines(detail, width));
+        lines.extend(notice_detail_lines(detail, width, highlight));
     }
 }
 
 /// Fading every span, highlights too, keeps the output quieter than the
 /// conversation while it stays easy to read.
-fn notice_detail_lines(detail: &NoticeDetail, width: u16) -> impl Iterator<Item = Line<'static>> {
+fn notice_detail_lines(
+    detail: &NoticeDetail,
+    width: u16,
+    highlight: bool,
+) -> impl Iterator<Item = Line<'static>> {
     let text_style = theme::current().assistant;
     let lines = if detail.markdown {
-        text_to_lines(&detail.text, "", text_style, text_style, width, None)
+        markdown_lines(
+            &detail.text,
+            "",
+            text_style,
+            text_style,
+            width,
+            None,
+            highlight,
+        )
     } else {
         plain_lines(&detail.text, "", text_style, text_style)
     };
@@ -2073,6 +2184,35 @@ fn notice_detail_lines(detail: &NoticeDetail, width: u16) -> impl Iterator<Item 
     })
 }
 
+/// The markdown path shared by prose and notice detail. `highlight` false
+/// lays the same lines out with plain code spans, for a frame before the
+/// worker render lands.
+fn markdown_lines(
+    text: &str,
+    prefix: &str,
+    text_style: Style,
+    prefix_style: Style,
+    width: u16,
+    max_line_bytes: Option<usize>,
+    highlight: bool,
+) -> Vec<Line<'static>> {
+    let truncated;
+    let text = match max_line_bytes {
+        Some(limit) => {
+            truncated = truncate_long_lines_at(text, limit);
+            truncated.as_ref()
+        }
+        None => text,
+    };
+    let mut renderer = if highlight {
+        Renderer::unwrapped()
+    } else {
+        Renderer::plain()
+    };
+    let semantic = renderer.render(text, width);
+    paint_semantic(&semantic, prefix, text_style, prefix_style)
+}
+
 /// Builds ratatui lines for a non-Tool message shown in full at the given
 /// width. Shared by `rebuild_line_cache` (new messages) and
 /// `reflow_text_segment` (stale-on-resize messages) so both paths produce
@@ -2082,6 +2222,7 @@ fn build_message_lines(
     style: &RoleStyle,
     body: u16,
     width: u16,
+    highlight: bool,
 ) -> Vec<Line<'static>> {
     let prefix = message_label(msg, style);
     let text = if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
@@ -2090,13 +2231,14 @@ fn build_message_lines(
         &msg.text
     };
     let mut lines = if style.use_markdown {
-        text_to_lines(
+        markdown_lines(
             text,
             prefix,
             style.text_style,
             style.label_style(),
             body,
             style.max_line_bytes,
+            highlight,
         )
     } else {
         plain_lines(text, prefix, style.text_style, style.label_style())

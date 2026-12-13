@@ -42,7 +42,7 @@ use crate::app::checkpoint::CheckpointEvent;
 use crate::app::tasks::{BackgroundMoves, TaskOutcome, TaskStatus, count_phrase};
 use crate::chat::Chat;
 use crate::chat::{CANCELLED_TEXT, ERROR_TEXT};
-use crate::clipboard::ClipboardState;
+use crate::clipboard::{ClipboardState, CopyReply};
 use crate::components::alert_modal::AlertModal;
 use crate::components::btw_modal::BtwModal;
 use crate::components::command::{CommandAction, CommandPalette, PluginAccess, SUBMITS_PROMPT};
@@ -107,7 +107,7 @@ use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
 use copy::{COPY_FOOTER, CopyEntry};
-use image_paste::PastedContent;
+use image_paste::PasteRead;
 #[cfg(test)]
 use image_paste::READING_CLIPBOARD_MSG;
 pub(crate) use mode::{Mode, PlanState};
@@ -645,7 +645,8 @@ pub struct App {
     pub(crate) picking: Option<String>,
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) file_access: Option<Arc<maki_agent::tools::FileAccess>>,
-    pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PastedContent, String>>>,
+    pub(crate) paste_rx: Vec<oneshot::Receiver<Result<PasteRead, String>>>,
+    pub(crate) copy_rx: Vec<oneshot::Receiver<CopyReply>>,
     pub(crate) mouse_paste_rx: Vec<oneshot::Receiver<Option<String>>>,
     storage_writer: Arc<StorageWriter>,
     last_sent: Option<Sent>,
@@ -799,6 +800,7 @@ impl App {
             shared_history: None,
             file_access: None,
             paste_rx: vec![],
+            copy_rx: vec![],
             mouse_paste_rx: vec![],
             storage_writer,
             last_sent: None,
@@ -1457,14 +1459,7 @@ impl App {
 
     fn scroll_at(&mut self, column: u16, row: u16, delta: i32) -> Option<SelectionZone> {
         if self.review.is_open() {
-            let code = if delta > 0 {
-                KeyCode::Up
-            } else {
-                KeyCode::Down
-            };
-            for _ in 0..delta.unsigned_abs() {
-                self.review.handle_key(KeyEvent::from(code));
-            }
+            self.review.scroll(delta);
             return None;
         }
         if self.btw_modal.is_open() {
@@ -1504,11 +1499,13 @@ impl App {
         Some(zone)
     }
 
-    /// The `Ctrl+R` reverse search owns every key while it is open, except
-    /// `Ctrl+C`, which keeps its meaning: clear the input, and quit when the
-    /// box is empty. `Enter` accepts the match on screen, `Esc` and `Ctrl+G`
-    /// abort back to the text the search parked, and other Ctrl keys pass
-    /// through to their built-in meaning.
+    /// The `Ctrl+R` reverse search owns every key while it is open, before
+    /// the palette over the input sees it: the match it shows may be a
+    /// `/command`, and that is a preview, not a command to run. `Ctrl+C`
+    /// keeps its meaning: clear the input, and quit when the box is empty.
+    /// `Enter` accepts the match on screen, `Esc` and `Ctrl+G` abort back to
+    /// the text the search parked, and other Ctrl keys pass through to their
+    /// built-in meaning.
     fn handle_history_search(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
         if !self.input_box.in_history_search() || key::QUIT.matches(key) {
             return None;
@@ -1546,7 +1543,7 @@ impl App {
                 && self.chat_accepts_input()
                 && let Some(text) = self.input_box.take_selected_text()
             {
-                self.copy(&text);
+                self.copy(text);
                 self.quit_copied = true;
                 return Some(vec![]);
             }
@@ -1781,6 +1778,9 @@ impl App {
                 Some(self.handle_permissions_action(action))
             }
             KeyboardOwner::Chat => {
+                if let Some(actions) = self.handle_history_search(key) {
+                    return Some(actions);
+                }
                 if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
                     return Some(self.run_builtin(BuiltinAction::PlanToggle));
                 }
@@ -2040,8 +2040,9 @@ impl App {
     ///    float over it, so the prompt can always be denied.
     /// 2. [`Self::dispatch_overlay`]: the holder of the keyboard, in
     ///    [`KeyboardOwner`] order, which includes the focused window,
-    ///    [`Self::dispatch_focused_window`], and for the chat the `/` command
-    ///    list and `<C-t>` in plan mode between turns.
+    ///    [`Self::dispatch_focused_window`], and for the chat the `Ctrl+R`
+    ///    history search, the `/` command list and `<C-t>` in plan mode
+    ///    between turns.
     /// 3. Windows on screen, front first, [`Self::dispatch_on_screen_windows`].
     /// 4. `<Esc>` while the agent runs, which [`Self::reserved_by_host`] keeps
     ///    from the global bindings, so it reaches the cancel in step 6.
@@ -2905,6 +2906,7 @@ impl App {
             | self.tick_edge_scroll()
             | self.tick_error_expiry()
             | self.poll_paste()
+            | self.poll_copy()
             | self.poll_mouse_paste()
             | self.btw_modal.poll()
             | Dirty::from(self.review.tick())
@@ -2997,6 +2999,8 @@ impl App {
             self.chats[self.active_chat].cadence(),
             // A Ctrl+B reply wakes nothing, so the loop polls until it is in.
             Cadence::when(!self.background_moves.pending.is_empty(), Cadence::PENDING),
+            // A clipboard write answers on its own thread, which wakes nothing.
+            Cadence::when(!self.copy_rx.is_empty(), Cadence::PENDING),
         ])
     }
 

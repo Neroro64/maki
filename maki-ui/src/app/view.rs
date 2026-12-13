@@ -494,7 +494,7 @@ impl App {
                     .unwrap_or(self.state.model.context_window),
                 show_global: self.chats.len() > 1,
             },
-            auto_scroll: chat.auto_scroll(),
+            auto_scroll: chat.follows_bottom(),
             chat_name,
             thinking_label: opts.thinking.status_label(),
             fast: opts.fast,

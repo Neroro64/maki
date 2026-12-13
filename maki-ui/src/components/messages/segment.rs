@@ -67,7 +67,7 @@ impl HighlightKey {
 
 #[derive(Default)]
 pub(super) struct Segment {
-    lines: Vec<Line<'static>>,
+    lines: Arc<Vec<Line<'static>>>,
     pub images: Vec<InlineImage>,
     pub tool_id: Option<String>,
     /// Drawn on the first row only, left of the body. The height cache does
@@ -111,12 +111,16 @@ impl Segment {
 
     pub fn spacer() -> Self {
         Self {
-            lines: vec![Line::default()],
+            lines: Arc::new(vec![Line::default()]),
             ..Self::default()
         }
     }
 
     pub fn with_lines(lines: Vec<Line<'static>>, msg_index: Option<usize>) -> Self {
+        Self::with_shared_lines(Arc::new(lines), msg_index)
+    }
+
+    pub fn with_shared_lines(lines: Arc<Vec<Line<'static>>>, msg_index: Option<usize>) -> Self {
         Self {
             lines,
             msg_index,
@@ -125,13 +129,20 @@ impl Segment {
     }
 
     pub fn lines(&self) -> &[Line<'static>] {
-        &self.lines
+        self.lines.as_slice()
     }
 
     pub fn set_lines(&mut self, lines: Vec<Line<'static>>) {
-        self.lines = lines;
+        self.lines = Arc::new(lines);
         self.stale = false;
         self.invalidate_height();
+    }
+
+    /// Whether another handle points at the same lines, which is what lets a
+    /// live segment keep its measured height across a frame that changed
+    /// nothing.
+    pub fn shares_lines(&self, lines: &Arc<Vec<Line<'static>>>) -> bool {
+        Arc::ptr_eq(&self.lines, lines)
     }
 
     /// Rows the lines take at `width`, measured at that width whatever
@@ -144,6 +155,25 @@ impl Segment {
             .fold(self.text_height(width), |height, image| {
                 height.saturating_add(image.height())
             })
+    }
+
+    /// The scrollbar's height: the cached measurement when there is one, else
+    /// a row per source line. It never wraps, so neither a resize nor a fresh
+    /// transcript pays for the whole document just to place a thumb that is
+    /// allowed to be a little off until the segment is reflowed.
+    pub fn scrollbar_height(&self) -> u16 {
+        let text = self.cached_height.get().map_or_else(
+            || u16::try_from(self.lines.len()).unwrap_or(u16::MAX),
+            |cached| cached.height,
+        );
+        self.images
+            .iter()
+            .fold(text, |height, image| height.saturating_add(image.height()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn measured_width(&self) -> Option<u16> {
+        self.cached_height.get().map(|cached| cached.at_width)
     }
 
     pub fn set_images(
@@ -185,7 +215,7 @@ impl Segment {
         {
             return c.height;
         }
-        let h = wrap::total_rows(&self.lines, self.body_width(width));
+        let h = wrap::total_rows(self.lines.as_slice(), self.body_width(width));
         self.cached_height.set(Some(CachedHeight {
             at_width: width,
             height: h,
@@ -201,7 +231,7 @@ impl Segment {
     /// A cursor parked on the source line that covers display row `start_row`.
     pub fn rows_from(&self, start_row: u16, width: u16) -> RowWalk<'_> {
         let mut walk = RowWalk {
-            lines: &self.lines,
+            lines: self.lines.as_slice(),
             measure: wrap::Measure::new(self.body_width(width)),
             next_line: 0,
             row: 0,
@@ -230,7 +260,7 @@ impl Segment {
             self.gutter = Some(span.clone());
         }
         for &(line_idx, span_idx) in &self.spinner_lines {
-            if let Some(line) = self.lines.get_mut(line_idx)
+            if let Some(line) = Arc::make_mut(&mut self.lines).get_mut(line_idx)
                 && line.spans.len() > span_idx
             {
                 line.spans[span_idx] = span.clone();
@@ -260,7 +290,7 @@ impl Segment {
             return;
         }
         elapsed.shown_secs = secs;
-        if let Some(header) = self.lines.first_mut() {
+        if let Some(header) = Arc::make_mut(&mut self.lines).first_mut() {
             elapsed.refit(header, secs);
         }
         self.invalidate_height();
@@ -325,10 +355,17 @@ impl Segment {
         self.pending_highlight == Some(id)
     }
 
+    /// Asks for `range` to be replaced when a worker result with `id` lands.
+    /// The markdown path has no `ToolLines`, so it names the range itself.
+    pub fn expect_highlight(&mut self, id: u64, range: (usize, usize)) {
+        self.pending_highlight = Some(id);
+        self.highlight_range = Some(range);
+    }
+
     pub fn apply_highlight_result(&mut self, lines: Vec<Line<'static>>) {
         if let Some((start, end)) = self.highlight_range {
             let new_end = start + lines.len();
-            self.lines.splice(start..end, lines);
+            Arc::make_mut(&mut self.lines).splice(start..end, lines);
             self.highlight_range = Some((start, new_end));
             self.shift_after(end, new_end as isize - end as isize);
             self.invalidate_height();
@@ -429,8 +466,11 @@ impl SegmentCache {
         self.segments.push(seg);
     }
 
-    pub fn truncate(&mut self, len: usize) {
-        self.segments.truncate(len);
+    /// Takes the segments from `at` on, leaving the rest cached. `view` uses
+    /// it to hand last frame's live segments to their rebuild, which reuses
+    /// the ones whose lines did not change.
+    pub fn split_off(&mut self, at: usize) -> Vec<Segment> {
+        self.segments.split_off(at)
     }
 
     /// Books the spacer and instruction slots a tool fills in later, when its
@@ -517,9 +557,11 @@ mod tests {
 
     fn seg_with_base(line_count: usize, base: Option<usize>) -> Segment {
         Segment {
-            lines: (0..line_count)
-                .map(|i| Line::raw(format!("l{i}")))
-                .collect(),
+            lines: Arc::new(
+                (0..line_count)
+                    .map(|i| Line::raw(format!("l{i}")))
+                    .collect(),
+            ),
             snapshot_base: base,
             ..Segment::default()
         }
@@ -574,12 +616,12 @@ mod tests {
         let seg = Segment {
             highlight_key: key(),
             highlight_range: Some((1, 3)),
-            lines: vec![
+            lines: Arc::new(vec![
                 Line::raw("h"),
                 Line::raw("a"),
                 Line::raw("b"),
                 Line::raw("t"),
-            ],
+            ]),
             ..Segment::default()
         };
 
@@ -640,7 +682,7 @@ mod tests {
         let width = (header.width() + 1 + usage_width + TIMESTAMP.width() + 1 + slack) as u16;
         append_right_info(&mut header, None, usage, Some(TIMESTAMP), width);
         let seg = Segment {
-            lines: vec![header],
+            lines: Arc::new(vec![header]),
             elapsed: Some(ElapsedSpan {
                 span: 1,
                 since: Instant::now().checked_sub(GROWN).unwrap(),

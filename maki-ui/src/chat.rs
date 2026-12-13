@@ -403,6 +403,10 @@ impl Chat {
         self.messages_panel.auto_scroll()
     }
 
+    pub fn follows_bottom(&self) -> bool {
+        self.messages_panel.follows_bottom()
+    }
+
     pub fn scroll_to_top(&mut self) {
         self.messages_panel.scroll_to_top();
     }

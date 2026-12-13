@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::clipboard::{self, CopyResult};
+use crate::clipboard;
 use crate::components::messages::ClickOutcome;
 use crate::components::scrollbar::Thumbs;
 use crate::selection::{
@@ -103,8 +103,8 @@ impl App {
         }
     }
 
-    /// What the chat input does with a paste no one else took: a line that is
-    /// an image path attaches the image, otherwise the text goes in.
+    /// What the chat input does with a paste no one else took: a paste of
+    /// image paths attaches them all, and every other paste is text.
     pub(super) fn builtin_paste(&mut self, text: &str) {
         // A finished tab has no input box, so the paste goes to the main
         // chat, the way typed keys do.
@@ -112,14 +112,16 @@ impl App {
             self.last_esc = None;
             self.set_active_chat(MAIN_CHAT);
         }
-        let mut any_image = false;
-        for line in text.lines() {
-            if let Some((path, media_type)) = image::try_parse_image_path(line) {
-                self.start_file_image_paste(path, media_type);
-                any_image = true;
-            }
+        match image::image_paths(text) {
+            Some(paths) => self.start_file_image_paste(paths, text),
+            None => self.insert_paste_text(text),
         }
-        if !any_image && let InputAction::Changed = self.input_box.handle_paste(text) {
+    }
+
+    /// The text of a paste, without a second look for an image path: a paste
+    /// that came back from a failed image read must not be read as one again.
+    pub(super) fn insert_paste_text(&mut self, text: &str) {
+        if let InputAction::Changed = self.input_box.handle_paste(text) {
             self.input_changed(InputWriter::Anyone);
         }
     }
@@ -287,16 +289,8 @@ impl App {
             }
         };
 
-        self.copy(&text);
+        self.copy(text);
         self.selection_state = None;
-    }
-
-    pub(super) fn copy(&mut self, text: &str) {
-        match self.clipboard.copy_text(text) {
-            Ok(CopyResult::Noop) => {}
-            Ok(CopyResult::Copied) => self.status_bar.flash(FLASH_COPIED.into()),
-            Err(e) => self.status_bar.flash(format!("Copy failed: {e}")),
-        }
     }
 
     pub(super) fn zone_at(&self, row: u16, col: u16) -> Option<selection::SelectableZone> {

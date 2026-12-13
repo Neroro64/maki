@@ -6,9 +6,14 @@ use crate::theme;
 use maki_markdown::render::Renderer;
 use ratatui::style::Style;
 use ratatui::text::Line;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{DefaultHasher, Hasher};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const STREAMING_MAX_LINE_BYTES: usize = 5_000;
+#[cfg(test)]
+static HASHED_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Block-level streaming markdown cache.
 ///
@@ -22,7 +27,9 @@ const STREAMING_MAX_LINE_BYTES: usize = 5_000;
 #[derive(Default)]
 struct StreamingCache {
     key: Option<CacheKey>,
-    lines: Vec<Line<'static>>,
+    hasher: DefaultHasher,
+    hashed: usize,
+    lines: Arc<Vec<Line<'static>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,23 +40,39 @@ struct CacheKey {
     theme_gen: u64,
 }
 
-impl CacheKey {
-    fn for_text(text: &str, width: u16, theme_gen: u64) -> Self {
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        Self {
-            hash: hasher.finish(),
-            byte_len: text.len(),
-            width,
-            theme_gen,
-        }
-    }
-}
-
 impl StreamingCache {
     fn invalidate(&mut self) {
         self.key = None;
-        self.lines.clear();
+        self.hasher = DefaultHasher::new();
+        self.hashed = 0;
+        self.lines = Arc::new(Vec::new());
+    }
+
+    /// Feeds a hasher kept across frames only the bytes that arrived since the
+    /// last one. The typewriter reveals a prefix of a buffer it only appends
+    /// to, so this leaves the state exactly as hashing the whole text would. A
+    /// text shorter than what was hashed means the buffer was replaced, and is
+    /// hashed from the start.
+    fn hash_prefix(&mut self, text: &str) -> u64 {
+        if text.len() < self.hashed {
+            self.hasher = DefaultHasher::new();
+            self.hashed = 0;
+        }
+        let delta = &text.as_bytes()[self.hashed..];
+        #[cfg(test)]
+        HASHED_BYTES.fetch_add(delta.len(), Ordering::Relaxed);
+        self.hasher.write(delta);
+        self.hashed = text.len();
+        self.hasher.finish()
+    }
+
+    fn key(&mut self, text: &str, width: u16) -> CacheKey {
+        CacheKey {
+            hash: self.hash_prefix(text),
+            byte_len: text.len(),
+            width,
+            theme_gen: theme::generation(),
+        }
     }
 
     /// Returns `true` when the cache was repopulated. The caller passes a
@@ -64,15 +87,21 @@ impl StreamingCache {
         prefix_style: Style,
         width: u16,
     ) -> bool {
-        let key = CacheKey::for_text(visible, width, theme::generation());
+        let key = self.key(visible, width);
         if self.key == Some(key) {
             return false;
         }
         let text = maki_markdown::render::truncate_long_lines_at(visible, STREAMING_MAX_LINE_BYTES);
         let semantic = renderer.render(text.as_ref(), width);
-        self.lines = paint_semantic(&semantic, prefix, text_style, prefix_style);
+        self.lines = Arc::new(paint_semantic(&semantic, prefix, text_style, prefix_style));
         self.key = Some(key);
         true
+    }
+
+    /// The rendered lines behind a shared handle, so a caller that keeps them
+    /// costs a refcount bump, not a copy of every span.
+    fn shared(&self) -> Arc<Vec<Line<'static>>> {
+        Arc::clone(&self.lines)
     }
 }
 
@@ -157,10 +186,22 @@ impl StreamingContent {
 
     #[cfg(test)]
     pub fn cached_lines(&self) -> &[Line<'static>] {
-        &self.cache.lines
+        self.cache.lines.as_slice()
     }
 
     pub fn render_lines(&mut self, width: u16) -> &[Line<'static>] {
+        self.render(width);
+        self.cache.lines.as_slice()
+    }
+
+    /// [`Self::render_lines`] behind a shared handle, so a segment can take the
+    /// cached lines without copying any of them.
+    pub fn shared_lines(&mut self, width: u16) -> Arc<Vec<Line<'static>>> {
+        self.render(width);
+        self.cache.shared()
+    }
+
+    fn render(&mut self, width: u16) {
         self.typewriter.tick();
         self.cache.get_or_update(
             &mut self.renderer,
@@ -170,17 +211,13 @@ impl StreamingContent {
             self.prefix_style,
             width,
         );
-        &self.cache.lines
     }
 
     /// [`thinking::render_tail`] of what the typewriter has revealed.
     pub fn render_tail(&mut self, rows: usize, width: u16) -> Option<&[Line<'static>]> {
         self.typewriter.tick();
         let visible = self.typewriter.visible();
-        let key = (
-            CacheKey::for_text(visible, width, theme::generation()),
-            rows,
-        );
+        let key = (self.cache.key(visible, width), rows);
         if self.tail.as_ref().is_none_or(|(cached, _)| *cached != key) {
             let lines = thinking::render_tail(
                 visible,
@@ -197,6 +234,9 @@ impl StreamingContent {
     #[cfg(test)]
     pub fn set_buffer(&mut self, text: &str) {
         self.typewriter.set_buffer(text);
+        self.cache.invalidate();
+        self.tail = None;
+        self.renderer = Renderer::streaming();
     }
 }
 
@@ -428,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_invalidates_on_equal_length_content_change() {
+    fn cache_invalidates_when_a_replaced_buffer_is_rehashed() {
         let style = Style::default();
         let width = 80;
         let mut cache = StreamingCache::default();
@@ -442,12 +482,15 @@ mod tests {
         let first_lines = cache_lines_text(&cache);
         assert_eq!(first_lines, full_render_lines(first, "", width));
 
+        // The hasher only sees appended bytes, so replacing the buffer has to
+        // go through `invalidate`; `StreamingContent::set_buffer` does.
+        cache.invalidate();
         cache.get_or_update(&mut renderer, second, "", style, style, width);
         let second_lines = cache_lines_text(&cache);
         assert_eq!(second_lines, full_render_lines(second, "", width));
         assert_ne!(
             first_lines, second_lines,
-            "cache must re-render when bytes change at equal length"
+            "the replaced buffer must render its own lines"
         );
     }
 
@@ -569,6 +612,38 @@ mod tests {
         let mut renderer = fresh_renderer();
         let repopulated = cache.get_or_update(&mut renderer, "hello", "", style, style, 80);
         assert!(repopulated, "first call must repopulate (return true)");
+    }
+
+    /// A frame that adds a chunk must hash only that chunk and hand its lines
+    /// out behind the same handle, so nothing deep-clones the message per tick.
+    #[test]
+    fn frames_hash_only_new_bytes_and_reuse_unchanged_lines() {
+        let style = Style::default();
+        let mut sc = StreamingContent::new("", style, style, INSTANT);
+        HASHED_BYTES.store(0, Ordering::Relaxed);
+
+        let mut previous = None;
+        let mut sent = 0;
+        while sent < FIRST_MESSAGE.len() {
+            let mut end = (sent + CHUNK_BYTES).min(FIRST_MESSAGE.len());
+            while !FIRST_MESSAGE.is_char_boundary(end) {
+                end += 1;
+            }
+            sc.push(&FIRST_MESSAGE[sent..end]);
+            previous = Some(sc.shared_lines(TEST_WIDTH));
+            sent = end;
+        }
+
+        assert_eq!(
+            HASHED_BYTES.load(Ordering::Relaxed),
+            FIRST_MESSAGE.len(),
+            "every byte must be hashed once, not once per frame"
+        );
+        let unchanged = sc.shared_lines(TEST_WIDTH);
+        assert!(
+            Arc::ptr_eq(previous.as_ref().unwrap(), &unchanged),
+            "a frame with no new bytes must reuse the rendered lines"
+        );
     }
 
     #[test]
