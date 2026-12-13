@@ -23,8 +23,8 @@ use maki_agent::tools::{
     ToolSource, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, ModelSlot, SessionMailbox,
-    ToolOutput, TurnCompleteEvent,
+    AgentEvent, AgentMode, AgentSeed, BufferSnapshot, CallScope, CancelToken, ModelSlot,
+    SessionMailbox, SpanStyle, ToolOutput, TurnCompleteEvent,
 };
 use maki_config::{
     AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
@@ -58,6 +58,10 @@ const SNAPSHOT_INSTRUCTIONS: &str = "\n\nEXAMPLE_INSTRUCTIONS";
 const BASH_HIGHLIGHT_TIMEOUT_SECS: u64 = 10;
 const BASH_HIGHLIGHT_COMMAND: &str = "printf ready";
 const BASH_HIGHLIGHT_OUTPUT: &str = "ready";
+const GREP_HIGHLIGHT_ID: &str = "grep-highlight-1";
+const GREP_HIGHLIGHT_FILE: &str = "main.rs";
+const GREP_HIGHLIGHT_SOURCE: &str = "fn needle() {}\n";
+const GREP_HIGHLIGHT_BODY: &str = "1 fn needle() {}";
 const BASH_PARKED_HIGHLIGHT_SRC: &str = r#"
 local gate = maki.async.semaphore(1)
 maki.ui.highlight = function()
@@ -6016,6 +6020,75 @@ fn bash_finishes_without_waiting_for_highlighting(command: &str) {
     trigger.cancel();
 
     assert_eq!(result.as_deref(), Ok(BASH_HIGHLIGHT_OUTPUT));
+}
+
+/// The grep body paints at once without waiting for syntax highlighting; the
+/// spawned task then fills the same lines. The reply snapshot must carry the
+/// final text but no highlight yet, and a later snapshot must carry it.
+#[test]
+fn grep_highlights_after_the_handler_returns() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("grep", include_str!("../../plugins/grep/init.lua"))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(GREP_HIGHLIGHT_FILE);
+    std::fs::write(&path, GREP_HIGHLIGHT_SOURCE).unwrap();
+
+    let input = json!({ "pattern": "needle", "path": dir.path() });
+    let (ctx, mut rx) = warm_ctx(GREP_HIGHLIGHT_ID);
+    let entry = reg.get("grep").expect("grep registered");
+    let inv = entry.tool.parse(&input).expect("parse failed");
+    let output = runtime()
+        .block_on(inv.execute(&ctx))
+        .output
+        .expect("grep output");
+    let ToolOutput::Plain(text) = output else {
+        panic!("grep returns plain text");
+    };
+    assert!(
+        text.text
+            .ends_with(&format!("{GREP_HIGHLIGHT_FILE}:\n  1: fn needle() {{}}")),
+        "{}",
+        text.text
+    );
+
+    let replied = grep_snapshots(&mut rx);
+    assert_eq!(replied.len(), 1, "the reply must paint one body");
+    assert_eq!(replied[0].text(), GREP_HIGHLIGHT_BODY);
+    assert!(
+        !has_inline_style(&replied[0]),
+        "the reply must not wait for highlighting"
+    );
+
+    barrier(&host);
+
+    let highlighted = grep_snapshots(&mut rx);
+    assert_eq!(highlighted.len(), 1, "the highlighter must update the body");
+    assert_eq!(highlighted[0].text(), GREP_HIGHLIGHT_BODY);
+    assert!(
+        has_inline_style(&highlighted[0]),
+        "highlighting never landed"
+    );
+}
+
+fn grep_snapshots(rx: &mut UnboundedReceiver<maki_agent::Envelope>) -> Vec<BufferSnapshot> {
+    iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|env| match env.event {
+            AgentEvent::ToolSnapshot { id, snapshot, .. } if id == GREP_HIGHLIGHT_ID => {
+                Some(snapshot)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn has_inline_style(snapshot: &BufferSnapshot) -> bool {
+    snapshot
+        .lines
+        .iter()
+        .flat_map(|line| &line.spans)
+        .any(|span| matches!(span.style, SpanStyle::Inline(_)))
 }
 
 /// Esc mid-stream on a real bash run: the lines printed so far come back as

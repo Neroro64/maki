@@ -39,6 +39,10 @@ use crate::sdk_mode::NOTICE_SUBTYPE;
 use crate::subagent_tasks::{SubagentTasks, TaskMessage};
 
 const SESSION_LINE_PREFIX: &str = "session: ";
+/// What a script checking the exit status of a run sees: a result that says
+/// it is an error is a failure, like every other error in maki.
+const EXIT_FAILURE: i32 = 1;
+const EXIT_SUCCESS: i32 = 0;
 
 // Fails fast: silently dropping an image the caller explicitly attached
 // would be worse than erroring.
@@ -213,6 +217,20 @@ impl Totals {
         }
         true
     }
+
+    /// A stop before the session read the prompt runs nothing at all, so it
+    /// fails like an error result does.
+    fn failed(&self) -> bool {
+        self.is_error || self.stop_reason.is_none()
+    }
+
+    fn exit_code(&self) -> i32 {
+        if self.failed() {
+            EXIT_FAILURE
+        } else {
+            EXIT_SUCCESS
+        }
+    }
 }
 
 enum VerboseOutput {
@@ -262,9 +280,9 @@ pub struct PrintParams {
     pub background_wait: Option<Duration>,
 }
 
-/// Hands back the interrupt it ran under, for the caller to exit with once
-/// the plugin host is down.
-pub async fn run(params: PrintParams) -> Result<Interrupt> {
+/// Hands back the interrupt it ran under and the code to exit with once the
+/// plugin host is down, unless that signal has one of its own.
+pub async fn run(params: PrintParams) -> Result<(Interrupt, i32)> {
     let PrintParams {
         model,
         prompt,
@@ -520,15 +538,14 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
     let spent = spend.totals();
 
     let duration_ms = start.elapsed().as_millis();
+    let is_error = totals.failed();
+    let exit_code = totals.exit_code();
     let Totals {
         result_text,
-        is_error,
         num_turns,
         stop_reason,
         ..
     } = totals;
-    // A stop before the session read the prompt runs nothing at all.
-    let is_error = is_error || stop_reason.is_none();
     // Zero on an unpriced model, which is what its turns reported too.
     let total_cost_usd = spent.cost.unwrap_or_default();
 
@@ -559,7 +576,7 @@ pub async fn run(params: PrintParams) -> Result<Interrupt> {
         }
     }
 
-    Ok(interrupt)
+    Ok((interrupt, exit_code))
 }
 
 /// Nothing reached the model, so the reason is the only answer there is. A
@@ -631,6 +648,29 @@ mod tests {
 
         assert!(totals.is_error);
         assert_eq!(totals.result_text, FIRST_ANSWER);
+    }
+
+    #[test_case(DoneReason::EndTurn, EXIT_SUCCESS ; "a_finished_run_succeeds")]
+    #[test_case(DoneReason::Cancelled, EXIT_FAILURE ; "a_stopped_run_fails")]
+    #[test_case(DoneReason::MaxBudget, EXIT_FAILURE ; "a_spent_budget_fails")]
+    fn a_finished_run_exits_with_its_outcome(reason: DoneReason, expected: i32) {
+        let mut totals = Totals::default();
+        assert!(totals.fold(&text_delta(FIRST_ANSWER), None));
+        assert!(totals.fold(&run_done(reason), None));
+
+        assert_eq!(totals.exit_code(), expected);
+    }
+
+    /// A script checking the exit status sees no success for a result that
+    /// says it is an error, nor for a run that never finished a turn.
+    #[test_case(AgentEvent::Error { message: ERROR_MESSAGE.into(), auth: false, totals: RunTotals::default() } ; "a_provider_error_fails")]
+    #[test_case(AgentEvent::Steered { kind: SteerKind::MessageDropped, text: DROP_REASON.into() } ; "a_dropped_prompt_fails")]
+    #[test_case(text_delta(FIRST_ANSWER) ; "a_run_that_never_finished_fails")]
+    fn a_failed_run_exits_non_zero(event: AgentEvent) {
+        let mut totals = Totals::default();
+        let _ = totals.fold(&event, None);
+
+        assert_eq!(totals.exit_code(), EXIT_FAILURE);
     }
 
     /// A woken turn is part of the same invocation: its turns add up, and its

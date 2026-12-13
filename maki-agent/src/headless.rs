@@ -293,6 +293,7 @@ async fn next_headless_input(
             provider: &**provider,
             model,
             history: track.history(),
+            thinking: track.thinking(),
             fast: track.fast(),
             session_id: Some(session_id),
             event_tx: base_tx,

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::mem;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -17,7 +17,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use maki_agent::headless::{self, BackgroundMode, InteractiveHandle, InteractiveParams};
 use maki_agent::mcp;
-use maki_agent::permissions::{PermissionAnswer, PluginRuleStore, TaggedAnswer};
+use maki_agent::permissions::{PermissionAnswer, PermissionManager, PluginRuleStore, TaggedAnswer};
 use maki_agent::prompt::ResolvedPrompts;
 use maki_agent::session::Resumed;
 use maki_agent::tools::QUESTION_TOOL_NAME;
@@ -25,11 +25,13 @@ use maki_agent::{
     AgentConfig, AgentEvent, AgentInput, AgentMode, DoneReason, Envelope, InputSource,
     PermissionsConfig, RunTotals, SessionEndReason, SessionEvents, SteerKind,
 };
-use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
+use maki_config::{FILE_WRITE_TOOLS, ModelPolicy, ProjectConfig, SessionDefaults, ToolKey};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
+use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
+use maki_storage::plans;
 use maki_storage::sessions::SessionClaim;
 use maki_storage::stdin;
 use serde::Serialize;
@@ -115,11 +117,53 @@ impl PermissionMode {
         }
     }
 
-    fn agent_mode(self, cwd: &Path) -> AgentMode {
+    fn agent_mode(self, plan_path: &Path) -> AgentMode {
         match self {
-            Self::Plan => AgentMode::Plan(cwd.join("plan.md")),
+            Self::Plan => AgentMode::Plan(plan_path.to_path_buf()),
             _ => AgentMode::Build,
         }
+    }
+
+    /// Only bypass skips the prompts. The other modes let the manager decide
+    /// what to ask, so yolo stays off for them.
+    fn yolo(self) -> bool {
+        self == Self::BypassPermissions
+    }
+
+    /// Whether this mode answers the ask itself instead of putting it to the
+    /// client. Edits are what accept-edits stands for, so it settles exactly
+    /// the file-writing tools. Plan mode is enforced by the agent, which
+    /// refuses writes outside the plan file.
+    fn approves(self, tool: &ToolKey) -> bool {
+        match self {
+            Self::BypassPermissions => true,
+            Self::AcceptEdits => {
+                matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
+            }
+            Self::Default | Self::Plan => false,
+        }
+    }
+}
+
+/// The plan file is allocated where the TUI and the ACP server allocate
+/// theirs, under the state directory, so plan mode never writes into the
+/// repository it is describing.
+fn plan_path() -> Result<PathBuf> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    plan_path_in(&storage)
+}
+
+fn plan_path_in(storage: &StateDir) -> Result<PathBuf> {
+    plans::new_plan_path(storage).map_err(Into::into)
+}
+
+/// The mode outranks `--yolo` and `always_yolo`, which the client cannot see:
+/// it declared a mode in `init` and expects the prompts that mode has. Only a
+/// real difference is written, so a session that already runs as its mode
+/// wants records no yolo intent of its own.
+fn apply_yolo(mode: PermissionMode, permissions: &PermissionManager) {
+    if permissions.is_yolo() != mode.yolo() {
+        permissions.set_session_yolo(Some(mode.yolo()));
     }
 }
 
@@ -575,6 +619,16 @@ struct Shared {
     permissions: Permissions,
 }
 
+impl Shared {
+    /// The mode is what decides whether anything is asked at all, so a switch
+    /// has to apply its whole effect here. Leaving yolo from the mode it
+    /// replaced means `default` never sees a prompt again.
+    fn set_permission_mode(&mut self, mode: PermissionMode, permissions: &PermissionManager) {
+        self.permission_mode = mode;
+        apply_yolo(mode, permissions);
+    }
+}
+
 /// Hands back the interrupt it ran under, for the caller to exit with once
 /// the plugin host is down.
 pub async fn run(params: SdkParams) -> Result<Interrupt> {
@@ -600,6 +654,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     let working_dir = cwd.to_string_lossy().into_owned();
+    let plan_path = plan_path()?;
 
     let (mcp_handle, mcp_config_errors) = mcp::start_connected(&cwd, project_config.clone()).await;
     if !mcp_config_errors.is_empty() {
@@ -618,7 +673,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         initial_wd: cwd.clone(),
         resumed,
         claim,
-        yolo: permission_mode == PermissionMode::BypassPermissions,
+        yolo: permission_mode.yolo(),
         unattended: false,
         host_prompt: cli.host_prompt(),
         defaults,
@@ -630,6 +685,10 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         stop: stop.clone(),
     })
     .await;
+
+    // The mode outranks `--yolo` and `always_yolo`, which the client cannot
+    // see: it declared a mode in `init` and expects the prompts that mode has.
+    apply_yolo(permission_mode, &handle.permissions);
 
     let (out_tx, mut out_rx) = unbounded_channel::<String>();
     let writer_task = tokio::spawn(async move {
@@ -725,7 +784,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                 };
                 let input = AgentInput::from_defaults(
                     prompt,
-                    mode.agent_mode(&cwd),
+                    mode.agent_mode(&plan_path),
                     images,
                     defaults,
                     InputSource::Headless,
@@ -747,7 +806,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                     &shared,
                     &startup_model,
                     &model_policy,
-                    &cwd,
+                    &plan_path,
                 )
                 .await?;
             }
@@ -879,7 +938,7 @@ async fn handle_control_request(
     shared: &Mutex<Shared>,
     startup_model: &Model,
     model_policy: &ModelPolicy,
-    cwd: &Path,
+    plan_path: &Path,
 ) -> Result<()> {
     let ok = Some(Value::Object(Default::default()));
     match cr.request.subtype.as_str() {
@@ -903,8 +962,11 @@ async fn handle_control_request(
             let mode_str = cr.request.extra.get("mode").and_then(Value::as_str);
             match mode_str.and_then(PermissionMode::parse) {
                 Some(mode) => {
-                    shared.lock().unwrap().permission_mode = mode;
-                    handle.switch_mode(mode.agent_mode(cwd));
+                    shared
+                        .lock()
+                        .unwrap()
+                        .set_permission_mode(mode, &handle.permissions);
+                    handle.switch_mode(mode.agent_mode(plan_path));
                     writer.emit_control_response(&cr.request_id, ok, None)
                 }
                 None => writer.emit_control_response(
@@ -1097,17 +1159,22 @@ impl EventPump {
             .subagent
             .as_ref()
             .map(|s| s.parent_tool_use_id.clone());
+        // Partial events describe one message, and the wire only carries the
+        // main agent's (`stream_event` names no parent). A subagent's deltas
+        // would land in that message, shifting its block indices and ending it
+        // at the subagent's turn.
+        let main = parent_tool_use_id.is_none();
 
         match &envelope.event {
             AgentEvent::TextDelta { text } => {
-                if self.include_partial_messages {
+                if self.include_partial_messages && main {
                     let model = self.model_id();
                     let events = self.synth.text_delta(&model, text);
                     self.emit_stream(events)?;
                 }
             }
             AgentEvent::ThinkingDelta { text } | AgentEvent::ProgressUpdate { text } => {
-                if self.include_partial_messages {
+                if self.include_partial_messages && main {
                     let model = self.model_id();
                     let events = self.synth.thinking_delta(&model, text);
                     self.emit_stream(events)?;
@@ -1117,7 +1184,7 @@ impl EventPump {
                 let name = ts.tool.to_string();
                 let input = ts.raw_input.clone().unwrap_or(Value::Null);
 
-                if self.include_partial_messages {
+                if self.include_partial_messages && main {
                     let model = self.model_id();
                     let events = self.synth.tool_use(
                         &model,
@@ -1155,9 +1222,9 @@ impl EventPump {
             AgentEvent::Steered {
                 kind: SteerKind::MessageDropped,
                 text,
-            } if parent_tool_use_id.is_none() => self.result_text.clone_from(text),
+            } if main => self.result_text.clone_from(text),
             AgentEvent::Steered { .. } => {}
-            AgentEvent::ObservationLine { text, .. } if parent_tool_use_id.is_none() => {
+            AgentEvent::ObservationLine { text, .. } if main => {
                 self.writer
                     .emit_system(NOTICE_SUBTYPE, serde_json::json!({ "text": text }))?;
             }
@@ -1177,13 +1244,13 @@ impl EventPump {
                 )?;
             }
             AgentEvent::TurnComplete(tc) => {
-                if self.include_partial_messages {
+                if self.include_partial_messages && main {
                     let events = self.synth.finish_message(&tc.usage);
                     self.emit_stream(events)?;
                 }
 
                 let content_value = serde_json::to_value(&tc.message.content)?;
-                if parent_tool_use_id.is_none() {
+                if main {
                     self.result_text = content_text(&content_value).unwrap_or_default();
                 }
                 self.writer.emit(WireInner::Assistant(AssistantPayload {
@@ -1225,8 +1292,10 @@ impl EventPump {
                         }
                         None => shared.permissions.answer_tx.clone(),
                     };
-                    if shared.permission_mode == PermissionMode::BypassPermissions {
-                        Permissions::answer(&answer_tx, id, PermissionAnswer::AllowSession);
+                    // `AllowOnce` on purpose: a session rule would outlive the
+                    // mode that answered it.
+                    if shared.permission_mode.approves(tool) {
+                        Permissions::answer(&answer_tx, id, PermissionAnswer::AllowOnce);
                         return Ok(());
                     }
                     answer_tx
@@ -1323,8 +1392,9 @@ mod tests {
     use std::iter;
     use std::time::Duration;
 
-    use maki_agent::SubagentInfo;
+    use maki_agent::{SubagentInfo, TurnCompleteEvent};
     use maki_config::ToolKey;
+    use maki_providers::{ContentBlock, Message, Role};
     use test_case::test_case;
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -1516,6 +1586,88 @@ mod tests {
             PermissionMode::resolve(Some("bogus"), false),
             PermissionMode::Default
         );
+    }
+
+    const TEST_CWD: &str = "/tmp/maki-sdk-mode-test";
+    const PLAN_FILE_EXT: &str = "md";
+    const MODE_OWNS_YOLO: &str = "the permission mode decides whether yolo is on";
+    const NO_RECORDED_INTENT: &str = "a mode that already matches records no yolo intent";
+    const PLAN_OUTSIDE_THE_REPOSITORY: &str = "a plan must be allocated under the state dir";
+    const PLAN_PATH_IS_UNIQUE: &str = "each plan gets a path of its own";
+
+    fn permission_manager(yolo: bool) -> PermissionManager {
+        PermissionManager::new(
+            PermissionsConfig {
+                yolo,
+                ..Default::default()
+            },
+            PathBuf::from(TEST_CWD),
+            ProjectConfig::discover(Path::new(TEST_CWD)),
+            Arc::default(),
+        )
+    }
+
+    #[test_case(PermissionMode::Default, false ; "default")]
+    #[test_case(PermissionMode::AcceptEdits, false ; "accept_edits")]
+    #[test_case(PermissionMode::Plan, false ; "plan")]
+    #[test_case(PermissionMode::BypassPermissions, true ; "bypass")]
+    fn a_permission_switch_applies_its_yolo(mode: PermissionMode, yolo: bool) {
+        let permissions = permission_manager(true);
+        let mut shared = Shared {
+            model: Model::from_spec(TEST_MODEL_SPEC).unwrap(),
+            permission_mode: PermissionMode::BypassPermissions,
+            turn_start: None,
+            permissions: Permissions::new(unbounded_channel().0),
+        };
+        assert!(permissions.is_yolo());
+
+        shared.set_permission_mode(mode, &permissions);
+
+        assert_eq!(shared.permission_mode, mode);
+        assert_eq!(permissions.is_yolo(), yolo, "{MODE_OWNS_YOLO}");
+    }
+
+    /// Recording a false yolo would outrank the `--yolo` of a later resume.
+    #[test]
+    fn a_mode_that_already_matches_writes_no_yolo_intent() {
+        let permissions = permission_manager(false);
+
+        apply_yolo(PermissionMode::Default, &permissions);
+
+        assert_eq!(permissions.persisted_yolo(), None, "{NO_RECORDED_INTENT}");
+    }
+
+    #[test]
+    fn the_plan_file_is_allocated_under_the_state_dir() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let storage = StateDir::from_path(state.path().to_path_buf());
+
+        let first = plan_path_in(&storage)?;
+        let second = plan_path_in(&storage)?;
+
+        assert!(
+            first.starts_with(state.path()),
+            "{PLAN_OUTSIDE_THE_REPOSITORY}"
+        );
+        assert_ne!(first, second, "{PLAN_PATH_IS_UNIQUE}");
+        assert_eq!(first.extension().unwrap(), PLAN_FILE_EXT);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_mode_runs_in_the_allocated_plan_file() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let plan = plan_path_in(&StateDir::from_path(state.path().to_path_buf()))?;
+
+        assert_eq!(
+            PermissionMode::Plan.agent_mode(&plan),
+            AgentMode::Plan(plan.clone())
+        );
+        assert_eq!(
+            PermissionMode::AcceptEdits.agent_mode(&plan),
+            AgentMode::Build
+        );
+        Ok(())
     }
 
     #[test]
@@ -1778,10 +1930,14 @@ mod tests {
     }
 
     fn permission_request() -> Envelope {
+        permission_request_for(TEST_TOOL)
+    }
+
+    fn permission_request_for(tool: &str) -> Envelope {
         Envelope {
             event: AgentEvent::PermissionRequest {
                 id: TEST_TOOL_USE_ID.to_owned(),
-                tool: ToolKey::parse(TEST_TOOL).unwrap(),
+                tool: ToolKey::parse(tool).unwrap(),
                 scopes: Vec::new(),
                 reason: None,
             },
@@ -1891,7 +2047,8 @@ mod tests {
 
     /// Bypass answers on the spot, so recording the id or emitting a control
     /// request would leave an answer nobody is parked on: stdin's reply (or
-    /// the deny on exit) would land on whatever the agent asks next.
+    /// the deny on exit) would land on whatever the agent asks next. The
+    /// answer is a one-off, because a session rule would outlive the mode.
     #[test]
     fn bypass_answers_immediately_without_recording_or_emitting() {
         let (answer_tx, mut answer_rx) = unbounded_channel();
@@ -1901,7 +2058,7 @@ mod tests {
 
         assert_eq!(
             answer_rx.try_recv(),
-            Ok(tagged(PermissionAnswer::AllowSession))
+            Ok(tagged(PermissionAnswer::AllowOnce))
         );
         assert!(answer_rx.is_empty(), "{NO_ANSWER}");
         assert!(out_rx.try_recv().is_err(), "{NO_CONTROL_REQUEST}");
@@ -1913,6 +2070,36 @@ mod tests {
                 .outstanding
                 .is_empty()
         );
+    }
+
+    const ACCEPT_EDITS_ANSWERS: &str = "accept-edits settles the file-write tools itself";
+    const ACCEPT_EDITS_ASKS: &str = "accept-edits leaves every other tool to the client";
+
+    /// Accept-edits is the mode that runs the edit tools without a prompt.
+    /// Anything else still asks, so a client that wants those too has to
+    /// answer them.
+    #[test_case("edit", true ; "edit")]
+    #[test_case("write", true ; "write")]
+    #[test_case("multiedit", true ; "multiedit")]
+    #[test_case(TEST_TOOL, false ; "bash")]
+    #[test_case("read", false ; "read")]
+    fn accept_edits_settles_only_the_file_write_tools(tool: &str, settled: bool) {
+        let (answer_tx, mut answer_rx) = unbounded_channel();
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::AcceptEdits, answer_tx);
+
+        pump.handle(permission_request_for(tool)).unwrap();
+
+        if settled {
+            assert_eq!(
+                answer_rx.try_recv(),
+                Ok(tagged(PermissionAnswer::AllowOnce)),
+                "{ACCEPT_EDITS_ANSWERS}"
+            );
+            assert!(out_rx.try_recv().is_err(), "{NO_CONTROL_REQUEST}");
+        } else {
+            assert!(answer_rx.is_empty(), "{ACCEPT_EDITS_ASKS}");
+            assert!(out_rx.try_recv().is_ok(), "{ACCEPT_EDITS_ASKS}");
+        }
     }
 
     /// The wire and the outstanding set have to move together: an id on the
@@ -1977,7 +2164,7 @@ mod tests {
 
     /// A subagent parks on its own channel, so an answer sent on the main
     /// one never wakes it and the main agent drops it as a stray.
-    #[test_case(PermissionMode::BypassPermissions, PermissionAnswer::AllowSession ; "bypass")]
+    #[test_case(PermissionMode::BypassPermissions, PermissionAnswer::AllowOnce ; "bypass")]
     #[test_case(PermissionMode::Default, PermissionAnswer::AllowOnce ; "client_answer")]
     fn subagent_permission_is_answered_on_its_own_channel(
         permission_mode: PermissionMode,
@@ -1998,6 +2185,93 @@ mod tests {
 
         assert_eq!(child_rx.try_recv(), Ok(tagged(answer)));
         assert!(main_rx.is_empty(), "{NO_ANSWER}");
+    }
+
+    const MAIN_DELTA: &str = "the main answer";
+    const CHILD_DELTA: &str = "a child's answer";
+    const MAIN_OUTPUT_TOKENS: u64 = 5;
+    const CHILD_OUTPUT_TOKENS: u64 = 9;
+    const STREAM_IS_MAIN: &str = "only the main agent's partial events belong in the stream";
+    const STREAM_EVENT_TYPE: &str = "stream_event";
+
+    fn turn_complete(text: &str, output: u64) -> AgentEvent {
+        AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                ..Default::default()
+            },
+            usage: TokenUsage {
+                output,
+                ..Default::default()
+            },
+            model: MODEL.into(),
+            provider: Default::default(),
+            cost: None,
+            subsidised_list_cost: None,
+            context_size: None,
+            context_window: 0,
+        }))
+    }
+
+    /// A subagent's deltas would land in the main message, shifting its block
+    /// indices, and its turn would close that message early.
+    #[test]
+    fn subagent_partials_stay_out_of_the_main_stream() {
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+        pump.include_partial_messages = true;
+
+        pump.handle(top_level(AgentEvent::TextDelta {
+            text: MAIN_DELTA.into(),
+        }))
+        .unwrap();
+        pump.handle(from_subagent(
+            TASK_A,
+            AgentEvent::TextDelta {
+                text: CHILD_DELTA.into(),
+            },
+        ))
+        .unwrap();
+        pump.handle(from_subagent(
+            TASK_A,
+            AgentEvent::ThinkingDelta {
+                text: CHILD_DELTA.into(),
+            },
+        ))
+        .unwrap();
+        pump.handle(from_subagent(
+            TASK_A,
+            turn_complete(CHILD_DELTA, CHILD_OUTPUT_TOKENS),
+        ))
+        .unwrap();
+        pump.handle(top_level(turn_complete(MAIN_DELTA, MAIN_OUTPUT_TOKENS)))
+            .unwrap();
+
+        let stream: Vec<Value> = iter::from_fn(|| out_rx.try_recv().ok())
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .filter(|message| message["type"] == STREAM_EVENT_TYPE)
+            .map(|message| message["event"].clone())
+            .collect();
+        let deltas: String = stream
+            .iter()
+            .filter(|event| event["delta"]["type"] == "text_delta")
+            .map(|event| event["delta"]["text"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(deltas, MAIN_DELTA, "{STREAM_IS_MAIN}");
+        assert_eq!(
+            stream
+                .iter()
+                .filter(|event| event["type"] == "message_stop")
+                .count(),
+            1,
+            "{STREAM_IS_MAIN}"
+        );
+        let output = stream
+            .iter()
+            .find(|event| event["type"] == "message_delta")
+            .unwrap()["usage"]["output_tokens"]
+            .as_u64();
+        assert_eq!(output, Some(MAIN_OUTPUT_TOKENS), "{STREAM_IS_MAIN}");
     }
 
     /// Nothing reached the model, so a client reading `is_error` must not take

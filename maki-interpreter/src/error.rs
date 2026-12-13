@@ -10,4 +10,6 @@ pub enum InterpreterError {
     FileWrite(String),
     #[error("sandboxed: {0}")]
     Sandboxed(String),
+    #[error("cancelled")]
+    Cancelled,
 }

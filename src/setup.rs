@@ -2,12 +2,19 @@ use std::collections::HashSet;
 use std::fmt::{self, Display};
 use std::io::{self, Write};
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 
-use maki_config::{ModelPolicy, ProviderConfig, SessionDefaults};
+use maki_agent::tools::ToolRegistry;
+use maki_config::{
+    Config, ModelPolicy, ProjectConfig, ProviderConfig, RawConfig, SessionDefaults, load_env_files,
+    project::{self, ProjectDecision, TrustAnswer, policy_grant},
+};
+use maki_lua::{InitFiles, Interaction, PluginHost};
 use maki_providers::model::{Model, ModelError, ModelTier};
 use maki_providers::provider::provider_for_slug;
 use maki_providers::spec::ProviderRegistry;
@@ -40,6 +47,88 @@ const PROVIDER_PRIORITY: &[&str] = &[
     "regolo",
 ];
 const STARTUP_TIERS: [ModelTier; 2] = [ModelTier::Strong, ModelTier::Medium];
+
+#[cfg(test)]
+static HOST_BOOTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Boots the plugin host every session entry point starts with, so the two
+/// cannot diverge on the interaction or the JIT setting. One boot per config
+/// read: the `trust.paths` policy is answered before any plugin loads, so a
+/// granted folder never tears its host down and boots the stack again.
+pub fn start_host(interaction: Interaction, jit: bool) -> Result<PluginHost> {
+    #[cfg(test)]
+    HOST_BOOTS.fetch_add(1, Ordering::Relaxed);
+    PluginHost::start(Arc::clone(ToolRegistry::global_arc()), interaction, jit)
+        .context("initialize lua plugin host")
+}
+
+/// How many hosts this test process booted, which is what the regression test
+/// of the `trust.paths` grant counts.
+#[cfg(test)]
+pub fn host_boots() -> usize {
+    HOST_BOOTS.load(Ordering::Relaxed)
+}
+
+/// `load_plugins` runs its `build_config` closure once, so a boot's trust
+/// decision moves in and out of it through an `Option` instead of a borrow the
+/// config layer has no way to clone.
+pub const CONFIG_READ_ONCE: &str = "a boot reads its config once";
+
+/// Whether a config read may answer the `trust.paths` policy. Only the read a
+/// run starts with does: a rebuild happens with a host that is still tearing
+/// down, and an env load may not run beside it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PolicyGrant {
+    Apply,
+    Skip,
+}
+
+/// The user config a boot reads before any plugin loads, and the trust decision
+/// it leaves for the run.
+///
+/// The policy lives in this config, so a match can only be answered once it is
+/// read. Answering it here re-reads the config with the project files the grant
+/// unlocks and hands back the trusted one, on the host that is already up.
+/// `finish` is the caller's own conversion of a raw config; it runs once per
+/// read, and the untrusted read's warnings are dropped with its config.
+pub fn config_before_plugins(
+    host: &PluginHost,
+    mut trust: ProjectDecision,
+    storage: &StateDir,
+    no_plugins: bool,
+    policy: PolicyGrant,
+    warnings: &mut Vec<String>,
+    finish: impl Fn(&ProjectConfig, RawConfig, &mut Vec<String>) -> Result<Config>,
+) -> Result<(Config, ProjectDecision, Option<String>)> {
+    let read = |trust: &ProjectDecision, warnings: &mut Vec<String>| {
+        warnings.extend(trust.warning.clone());
+        let raw = host
+            .load_init_files(
+                InitFiles::resolve(&trust.project_config, no_plugins),
+                warnings,
+            )
+            .context("load init.lua files")?;
+        finish(&trust.project_config, raw.unwrap_or_default(), warnings)
+    };
+
+    let base = warnings.len();
+    let config = read(&trust, warnings)?;
+    if policy == PolicyGrant::Skip {
+        return Ok((config, trust, None));
+    }
+    let Some(pattern) = policy_grant(&trust.state, &config.trust) else {
+        return Ok((config, trust, None));
+    };
+
+    warnings.truncate(base);
+    // The untrusted read's findings are in the log and its config is gone; the
+    // next read lints the same files again.
+    host.take_key_warning();
+    trust = project::apply_answer(storage, trust, TrustAnswer::Trust);
+    load_env_files(&trust.project_config);
+    let config = read(&trust, warnings)?;
+    Ok((config, trust, Some(pattern.to_owned())))
+}
 
 /// The model to start on, plus a warning when the saved one had to be skipped.
 /// A saved model the policy excludes is skipped quietly, as the user chose that.

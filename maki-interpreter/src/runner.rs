@@ -37,6 +37,9 @@ const REMOVAL_UNSUPPORTED: &str =
 const HOST_TIME_EXCEEDED: &str =
     "time limit exceeded: sleeps and filesystem queries may add up to the script timeout at most";
 const MAX_URANDOM_BYTES: usize = 1024 * 1024;
+/// Sleeps are taken in slices, so a cancelled or expired run ends at the next
+/// one instead of waiting for the whole delay.
+const SLEEP_SLICE: Duration = Duration::from_millis(20);
 const VERBATIM_PREFIX: &str = r"\\?\";
 /// Environment variables often hold secrets, and nobody approves what a script
 /// reads, so it only sees these. The rest read as unset.
@@ -130,6 +133,32 @@ pub fn run(
     limits: ResourceLimits,
     on_output: &mut dyn FnMut(&str),
 ) -> Result<InterpreterResult, InterpreterError> {
+    run_cancellable(
+        code,
+        preamble,
+        tools,
+        resolver,
+        files,
+        limits,
+        on_output,
+        &|| false,
+    )
+}
+
+/// Like [`run`], but the host can cut a run that is no longer wanted. A long
+/// host call ends at the next slice instead of running to completion, and a
+/// cancelled sleep is charged only what it slept.
+#[allow(clippy::too_many_arguments)]
+pub fn run_cancellable(
+    code: &str,
+    preamble: &str,
+    tools: &HashMap<String, ToolFn>,
+    resolver: Option<&AsyncResolver>,
+    files: Option<&FileFn>,
+    limits: ResourceLimits,
+    on_output: &mut dyn FnMut(&str),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<InterpreterResult, InterpreterError> {
     let mut writer = StreamingWriter {
         buffer: String::new(),
         flushed_pos: 0,
@@ -148,6 +177,7 @@ pub fn run(
         files,
         limits,
         &mut PrintWriter::Callback(&mut writer),
+        cancelled,
     )
     .map_err(|e| {
         let offset = preamble.lines().count();
@@ -172,15 +202,20 @@ fn execute(
     files: Option<&FileFn>,
     limits: ResourceLimits,
     print_writer: &mut PrintWriter<'_>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<Value>, InterpreterError> {
     let _sandbox = limits.max_memory.is_some().then(SandboxScope::enter);
     let mut host = OsHost {
         files,
+        cancelled,
         pending: Vec::new(),
         cwd: sandbox_cwd()?,
         clock: HostClock {
             spent: Duration::ZERO,
             limit: limits.max_total_sleep,
+            deadline: limits
+                .max_feed_duration
+                .and_then(|timeout| Instant::now().checked_add(timeout)),
         },
     };
     let result = drive(script, tools, resolver, &mut host, limits, print_writer);
@@ -337,6 +372,7 @@ fn drive(
 /// made absolute, so `a` and `./a` share one entry and the last write wins.
 struct OsHost<'a> {
     files: Option<&'a FileFn>,
+    cancelled: &'a dyn Fn() -> bool,
     pending: Vec<FileWrite>,
     cwd: String,
     clock: HostClock,
@@ -451,7 +487,23 @@ impl OsHost<'_> {
 
     fn sleep(&mut self, delay: Duration) -> Result<MontyObject, Fault> {
         let started = self.clock.admit(delay)?;
-        thread::sleep(delay);
+        let mut left = delay;
+        loop {
+            let slice = left.min(SLEEP_SLICE);
+            thread::sleep(slice);
+            left -= slice;
+            if (self.cancelled)() {
+                self.clock.charge(started);
+                return Err(InterpreterError::Cancelled.into());
+            }
+            if self.clock.expired() {
+                self.clock.charge(started);
+                return Err(InterpreterError::Runtime(HOST_TIME_EXCEEDED.into()).into());
+            }
+            if left.is_zero() {
+                break;
+            }
+        }
         self.clock.charge(started);
         Ok(MontyObject::none())
     }
@@ -575,6 +627,7 @@ impl From<InterpreterError> for Fault {
 struct HostClock {
     spent: Duration,
     limit: Option<Duration>,
+    deadline: Option<Instant>,
 }
 
 impl HostClock {
@@ -591,6 +644,13 @@ impl HostClock {
 
     fn charge(&mut self, started: Instant) {
         self.spent = self.spent.saturating_add(started.elapsed());
+    }
+
+    fn expired(&self) -> bool {
+        self.limit.is_some_and(|limit| self.spent >= limit)
+            || self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
     }
 }
 
@@ -773,7 +833,7 @@ mod tests {
     use std::io::Write;
     use std::rc::Rc;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -802,6 +862,11 @@ mod tests {
     const MISSING_DIR: &str = "never-created";
     /// Set by cargo for every test process, and no business of a script.
     const HIDDEN_ENV_VAR: &str = "CARGO_MANIFEST_DIR";
+    const SLEEP_BUDGET: Duration = Duration::from_millis(30);
+    const DEADLINE: Duration = Duration::from_millis(30);
+    const SLEEP_TIMEOUT: Duration = Duration::from_secs(1);
+    const SHORT_SLEEP: &str = "time.sleep(0.02)";
+    const LONG_SLEEP: &str = "time.sleep(0.2)";
 
     struct MemoryFs {
         files: HashMap<String, String>,
@@ -1339,6 +1404,70 @@ mod tests {
         let limits = default_limits().max_total_sleep(Duration::from_millis(1));
         let code = format!("import time\n{code}");
         let err = run_on_disk(&code, Path::new("."), limits).unwrap_err();
+        assert!(err.to_string().contains(HOST_TIME_EXCEEDED), "got {err:?}");
+    }
+
+    fn run_cancellable_code(
+        code: &str,
+        limits: ResourceLimits,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<InterpreterResult, InterpreterError> {
+        let files: FileFn = Box::new(|_| Ok(String::new()));
+        run_cancellable(
+            code,
+            NO_PREAMBLE,
+            &empty_tools(),
+            None,
+            Some(&files),
+            limits,
+            &mut |_| {},
+            cancelled,
+        )
+    }
+
+    /// The flag is already set, so the token is read right after the first
+    /// slice: the run must not sit out the rest of the delay.
+    #[test]
+    fn a_cancelled_run_cuts_a_sleep_at_the_next_slice() {
+        let cancelled = AtomicBool::new(true);
+        let code = format!("import time\n{LONG_SLEEP}\nTrue");
+        let err = run_cancellable_code(&code, default_limits(), &|| {
+            cancelled.load(Ordering::Relaxed)
+        })
+        .unwrap_err();
+        assert!(matches!(err, InterpreterError::Cancelled), "got {err:?}");
+    }
+
+    #[test]
+    fn a_sleep_past_the_deadline_is_cut() {
+        let limits = ResourceLimits::default()
+            .max_feed_duration(DEADLINE)
+            .max_total_sleep(SLEEP_TIMEOUT);
+        let code = format!("import time\n{LONG_SLEEP}\nTrue");
+        let err = run_cancellable_code(&code, limits, &|| false).unwrap_err();
+        assert!(err.to_string().contains(HOST_TIME_EXCEEDED), "got {err:?}");
+    }
+
+    /// An uninterrupted sleep still costs its whole delay: the next one no
+    /// longer fits in what is left of the budget.
+    #[test]
+    fn an_uninterrupted_sleep_is_charged_what_it_slept() {
+        let code = format!("import time\n{SHORT_SLEEP}\nTrue");
+        let result = run_cancellable_code(
+            &code,
+            default_limits().max_total_sleep(SLEEP_BUDGET),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(result.output, Some(json!(true)));
+
+        let code = format!("import time\n{SHORT_SLEEP}\n{SHORT_SLEEP}");
+        let err = run_cancellable_code(
+            &code,
+            default_limits().max_total_sleep(SLEEP_BUDGET),
+            &|| false,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains(HOST_TIME_EXCEEDED), "got {err:?}");
     }
 

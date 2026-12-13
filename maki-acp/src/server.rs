@@ -87,7 +87,9 @@ enum Ask {
         request_id: String,
         answer_tx: Option<UnboundedSender<String>>,
     },
-    Elicitation,
+    /// Each question owns its reply channel, so a late answer to a cancelled
+    /// permission cannot be read as the answer to the next one.
+    Elicitation { answer_tx: UnboundedSender<String> },
 }
 
 type PendingState = Arc<Mutex<Pending>>;
@@ -784,8 +786,9 @@ fn ask_client(
 }
 
 /// Shadows the Lua `question` tool: sends `elicitation/create` to the client
-/// and blocks the tool call until the form comes back. Serializes on the same
-/// answer channel as main-agent permissions.
+/// and blocks the tool call until the form comes back. The reply rides a
+/// channel of its own, so a stale answer still queued for a cancelled ask on
+/// the shared agent channel is never read as this question's answer.
 /// Weak, because `LocalTools` is captured verbatim by every `LuaCtx` a tool
 /// call parks and an idle VM never collects it. A strong clone here outlives
 /// `serve()` and leaves `writer_task` waiting on a sender nobody will drop.
@@ -807,16 +810,15 @@ fn question_tool(out_tx: WeakUnboundedSender<Value>, pending: PendingState) -> L
             let tool_call_id = ctx.tool_use_id.filter(|id| !id.is_empty());
             let out_tx = out_tx.upgrade().ok_or("connection closed")?;
             let request = elicitation::form_request(&session_id, tool_call_id, &input)?;
-            let rx = ctx.user_response_rx.as_ref().ok_or("no answer channel")?;
+            // No agent channel means nobody is there to answer, as in a
+            // headless run, so the question fails instead of parking.
+            ctx.user_response_rx.as_ref().ok_or("no answer channel")?;
 
-            let mut guard = rx.lock().await;
+            let (answer_tx, mut answer_rx) = unbounded_channel();
             let request = AgentRequest::CreateElicitationRequest(request);
-            let id = ask_client(&out_tx, &pending, Ask::Elicitation, request);
-            let response = ctx.cancel.race(guard.recv()).await;
-            // Cleared while still holding the channel, so a stale id cannot
-            // clobber whatever ask comes next.
+            let id = ask_client(&out_tx, &pending, Ask::Elicitation { answer_tx }, request);
+            let response = ctx.cancel.race(answer_rx.recv()).await;
             pending.lock().unwrap().asks.remove(&id);
-            drop(guard);
 
             Ok(match response {
                 Ok(Some(raw)) => elicitation::format_response(&input, &raw),
@@ -1206,12 +1208,12 @@ fn handle_incoming_response(srv: &Server, raw: &Value) {
         ),
         // The waiting question tool parses this; an error response decodes to
         // nothing and counts as a dismissal.
-        Ask::Elicitation => (
+        Ask::Elicitation { answer_tx } => (
             raw.get("result")
                 .cloned()
                 .unwrap_or(Value::Null)
                 .to_string(),
-            None,
+            Some(answer_tx),
         ),
     };
     let _ = answer_tx.unwrap_or(&session.handle.answer_tx).send(answer);
@@ -1509,6 +1511,7 @@ mod tests {
     use maki_agent::mcp::{USAGE_PREFIX, test_support};
     use maki_agent::permissions::{PermissionCheck, PermissionError, PermissionManager};
     use maki_agent::tools::PermissionScopes;
+    use maki_agent::tools::test_support::stub_ctx;
     use maki_agent::{
         CancelToken, DoneReason, EventSender, HostPrompt, RunTotals, SubagentInfo, ToolStartEvent,
         TurnCompleteEvent,
@@ -2036,6 +2039,11 @@ mod tests {
     /// A string id no ask can ever carry, since ours are minted as numbers.
     const UNANSWERABLE_ID: &str = "not-an-id";
     const SUBAGENT_NAME: &str = "task";
+    const QUESTION_TOOL_USE_ID: &str = "toolu_question";
+    const STALE_ANSWER_ID: &str = "toolu_stale";
+    const QUESTION_TEXT: &str = "Which HTTP library?";
+    const QUESTION_HEADER: &str = "Library";
+    const QUESTION_ANSWER: &str = "axum";
     const CHILD_TOOL_USE_IDS: [&str; 2] = ["child_write_1", "child_write_2"];
     const PERMISSION_TOOL: &str = "write";
     const MAIN_PERMISSION_TITLE: &str = "write: /project";
@@ -3334,7 +3342,8 @@ mod tests {
 
     #[tokio::test]
     async fn elicitation_response_forwards_the_raw_result() {
-        let (srv, mut answer_rx, ..) = server_with_ask(Ask::Elicitation);
+        let (answer_tx, mut answer_rx) = unbounded_channel();
+        let (srv, ..) = server_with_ask(Ask::Elicitation { answer_tx });
         let raw = serde_json::json!({
             "id": ANSWERED_ID,
             "result": { "action": "accept", "content": { "q1": "axum" } },
@@ -3345,6 +3354,49 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&forwarded).unwrap(),
             raw["result"]
+        );
+    }
+
+    fn question_input() -> Value {
+        serde_json::json!({
+            "questions": [{
+                "question": QUESTION_TEXT,
+                "header": QUESTION_HEADER,
+                "options": [{ "label": QUESTION_ANSWER }],
+            }],
+        })
+    }
+
+    /// The late answer to a cancelled permission waits on the agent's shared
+    /// channel. The next question must read its own channel, not that reply.
+    #[tokio::test]
+    async fn a_stale_permission_answer_does_not_answer_the_next_question() {
+        let (srv, answer_rx, mut out_rx) = test_server();
+        let tool = question_tool(srv.out_tx.downgrade(), Arc::clone(pending(&srv)));
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.session_id = Some(SessionRef::from(MakiId::generate()));
+        ctx.tool_use_id = Some(QUESTION_TOOL_USE_ID.to_owned());
+        ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(answer_rx)));
+        only_session(&srv)
+            .handle
+            .answer_tx
+            .send(TaggedAnswer::new(STALE_ANSWER_ID, PermissionAnswer::AllowOnce).encode())
+            .unwrap();
+
+        let asked = tokio::spawn((tool.handler)(question_input(), ctx));
+        let request = out_rx.recv().await.expect("the question was sent");
+        let id = request["id"].as_i64().expect("a numeric ask id");
+        handle_incoming_response(
+            &srv,
+            &serde_json::json!({
+                "id": id,
+                "result": { "action": "accept", "content": { "q1": QUESTION_ANSWER } },
+            }),
+        );
+
+        assert_eq!(
+            asked.await.unwrap().unwrap(),
+            format!("{QUESTION_HEADER}: {QUESTION_ANSWER}")
         );
     }
 

@@ -179,6 +179,10 @@ async fn interpreter_run(
     let limits = runner::limits(timeout, max_memory_mb * 1024 * 1024);
 
     let (tx, mut rx) = unbounded_channel::<BridgeMsg>();
+    let cancelled = {
+        let cancel = cancel.clone();
+        move || cancel.is_cancelled()
+    };
     let run = spawn_blocking(move || {
         let tools: HashMap<String, ToolFn> = names
             .into_iter()
@@ -219,7 +223,7 @@ async fn interpreter_run(
         };
 
         let mut flushed = 0usize;
-        let result = runner::run(
+        let result = runner::run_cancellable(
             &code,
             &preamble,
             &tools,
@@ -232,6 +236,7 @@ async fn interpreter_run(
                     let _ = tx.send(BridgeMsg::Line(line.to_owned()));
                 }
             },
+            &cancelled,
         )
         .map_err(|e| e.to_string());
         if let Ok(ir) = &result {

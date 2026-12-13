@@ -10,9 +10,9 @@ use color_eyre::eyre::Context;
 
 use maki_agent::command::{self, CustomCommand};
 use maki_agent::tools::ToolRegistry;
-use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
-use maki_config::{Config, ProjectConfig, load_env_files, load_permissions};
-use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
+use maki_config::project::{self, ProjectDecision, TrustMode};
+use maki_config::{Config, ProjectConfig, RawConfig, load_env_files, load_permissions};
+use maki_lua::{Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
 use maki_storage::StateDir;
 use maki_ui::{OpenSession, RunOutcome};
@@ -79,22 +79,13 @@ fn discover_commands(disable: bool, cwd: &Path) -> Vec<CustomCommand> {
     command::discover_commands(cwd)
 }
 
-fn load_config(
-    plugin_host: &PluginHost,
-    cli: &Cli,
-    init_files: InitFiles,
+fn config_from(
+    raw: RawConfig,
     project_config: &ProjectConfig,
-    names: &super::KnownNames<'_>,
-    warnings: &mut Vec<String>,
+    names: &[String],
+    cli: &Cli,
 ) -> Result<Config> {
-    let raw_config = plugin_host
-        .load_init_files(init_files, warnings)
-        .context("load init.lua files")?;
-
-    let mut config = raw_config
-        .unwrap_or_default()
-        .into_config(&names(plugin_host)?)
-        .context("invalid config")?;
+    let mut config = raw.into_config(names).context("invalid config")?;
     config.permissions = load_permissions(project_config);
 
     if cli.yolo || config.always_yolo {
@@ -111,14 +102,14 @@ fn load_config(
 
 fn config_or_fallback(
     loaded: Result<Config>,
-    fallback: Option<Config>,
+    fallback: Option<&Config>,
     warnings: &mut Vec<String>,
 ) -> Result<Config> {
     match (loaded, fallback) {
         (Ok(config), _) => Ok(config),
         (Err(e), Some(last_good)) => {
             warnings.push(format!("{CONFIG_FALLBACK_WARNING}: {e:#}"));
-            Ok(last_good)
+            Ok(last_good.clone())
         }
         (Err(e), None) => Err(e),
     }
@@ -131,23 +122,33 @@ struct Launch<'a> {
     interaction: Interaction,
 }
 
+/// One boot: the generation, its startup warnings, and the trust decision the
+/// boot read. A `trust.paths` grant inside it answers that decision, and `grant`
+/// names the pattern that did, for the notice the UI shows.
+struct Boot {
+    stack: Stack,
+    warnings: Vec<String>,
+    trust: ProjectDecision,
+    grant: Option<String>,
+}
+
 /// The one construction path for a generation: first startup passes
 /// `fallback: None` (fail-fast); `/reload` passes the last-good config and
 /// model so a broken config reopens the UI with a warning instead of exiting.
 async fn build_stack(
     launch: &Launch<'_>,
-    trust: &ProjectDecision,
+    trust: ProjectDecision,
     fallback: Option<(Config, Model)>,
-) -> Result<(Stack, Vec<String>)> {
+    policy: setup::PolicyGrant,
+) -> Result<Boot> {
     let cli = launch.cli;
-    let mut plugin_host = PluginHost::start(
-        Arc::clone(ToolRegistry::global_arc()),
-        launch.interaction,
-        !cli.no_jit,
-    )
-    .context("initialize lua plugin host")?;
+    let mut plugin_host = setup::start_host(launch.interaction, !cli.no_jit)?;
 
     let (fallback_config, fallback_model) = fallback.unzip();
+    // The grant hands the decision back as a new value, so it moves in and out
+    // of the one-shot `build_config` closure through an `Option`.
+    let mut trust = Some(trust);
+    let mut grant = None;
     let (mut config, mut warnings) = super::load_plugins(
         &mut plugin_host,
         cli.no_plugins,
@@ -158,19 +159,30 @@ async fn build_stack(
         },
         launch.interaction,
         |host, names, warnings| {
-            warnings.extend(trust.warning.clone());
-            let loaded = load_config(
+            let names = names(host)?;
+            let fallback = fallback_config.as_ref();
+            let (config, answered, pattern) = setup::config_before_plugins(
                 host,
-                cli,
-                InitFiles::resolve(&trust.project_config, cli.no_plugins),
-                &trust.project_config,
-                names,
+                trust.take().expect(setup::CONFIG_READ_ONCE),
+                launch.storage,
+                cli.no_plugins,
+                policy,
                 warnings,
-            );
-            config_or_fallback(loaded, fallback_config, warnings)
+                |project_config, raw, warnings| {
+                    config_or_fallback(
+                        config_from(raw, project_config, &names, cli),
+                        fallback,
+                        warnings,
+                    )
+                },
+            )?;
+            trust = Some(answered);
+            grant = pattern;
+            Ok(config)
         },
     )
     .await?;
+    let trust = trust.expect(setup::CONFIG_READ_ONCE);
 
     let commands = discover_commands(cli.no_commands, launch.cwd);
 
@@ -193,16 +205,18 @@ async fn build_stack(
         (Err(e), None) => return Err(e),
     };
 
-    Ok((
-        Stack {
+    Ok(Boot {
+        stack: Stack {
             plugin_host,
             config,
             commands,
             model,
             needs_login,
         },
-        super::sanitize_warnings(&warnings),
-    ))
+        warnings: super::sanitize_warnings(&warnings),
+        trust,
+        grant,
+    })
 }
 
 /// The tab a run opens on. Which session that is lives in [`crate::resume`],
@@ -235,19 +249,22 @@ fn should_load_project_env(was_trusted: bool, now_trusted: bool) -> bool {
     !was_trusted && now_trusted
 }
 
-/// Replaces a generation's stack. The only site in the binary that loads the
-/// project environment, because the ordering is the whole safety argument: the
-/// old plugin host's thread must be joined before `load_env_files` touches the
-/// process env, and the env must be in place before the new host reads config.
+/// Replaces a generation's stack. The env load order is the whole safety
+/// argument: the old plugin host's thread must be joined before
+/// `load_env_files` touches the process env, and the env must be in place
+/// before the new host reads config.
+///
+/// A rebuild never answers the `trust.paths` policy: startup is what does, and
+/// an env load here may not run beside a host that is still tearing down.
 async fn rebuild(
     launch: &Launch<'_>,
     mut stack: Stack,
     teardown: &mut Teardown,
-    trust: &ProjectDecision,
+    trust: ProjectDecision,
     was_trusted: bool,
     pack: Option<PackPlan>,
     fallback: Option<(Config, Model)>,
-) -> Result<(Stack, Vec<String>, Option<PackReport>)> {
+) -> Result<(Boot, Option<PackReport>)> {
     // Shut the old host down first so nothing can repopulate the registry after
     // the clear: its senders disconnect, the watchdog aborts in-flight
     // callbacks, and only this thread issues loads.
@@ -270,16 +287,14 @@ async fn rebuild(
     };
 
     if load_env {
-        // This calls `std::env::set_var`. On the startup grant path nothing
-        // long-lived exists yet, so the join above is the whole story. The only
-        // site that reaches it with threads alive is `/trust`, a rare explicit
-        // action, and only after the join: tokio's worker threads and any
-        // telemetry exporter may still be parked.
+        // This calls `std::env::set_var`. The join above is what keeps it off a
+        // thread that may read the env: tokio's worker threads and any telemetry
+        // exporter may still be parked, but no host is left that loads config.
         load_env_files(&trust.project_config);
     }
 
-    let (stack, warnings) = build_stack(launch, trust, fallback).await?;
-    Ok((stack, warnings, pack_report))
+    let boot = build_stack(launch, trust, fallback, setup::PolicyGrant::Skip).await?;
+    Ok((boot, pack_report))
 }
 
 pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
@@ -304,7 +319,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     } else {
         TrustMode::Consult
     };
-    let mut trust = project::resolve(&storage, &cwd, mode);
+    let trust = project::resolve(&storage, &cwd, mode);
     load_env_files(&trust.project_config);
     let mut teardown = Teardown::default();
     let launch = Launch {
@@ -313,7 +328,14 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         storage: &storage,
         interaction,
     };
-    let (mut stack, mut startup_warnings) = build_stack(&launch, &trust, None).await?;
+    // The `trust.paths` policy is answered from this read, so a folder it grants
+    // boots its host once with the trusted config instead of twice.
+    let Boot {
+        mut stack,
+        warnings: mut startup_warnings,
+        mut trust,
+        grant,
+    } = build_stack(&launch, trust, None, setup::PolicyGrant::Apply).await?;
 
     // The card owns the terminal, so it is drawn before logging, telemetry and
     // the panic hook claim it, and while the process is still single-threaded.
@@ -323,43 +345,44 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     // Declared before the early returns so a policy grant can name its pattern
     // in the UI's first frame. A headless run returns before the UI exists and
     // drops it; its grant is already visible through `maki trust list`.
-    let mut notice = None;
-    let answer = match policy_grant(&trust.state, &stack.config.trust) {
-        Some(pattern) => {
-            notice = Some(format!("{POLICY_GRANT_NOTICE} {pattern}"));
-            Some(TrustAnswer::Trust)
-        }
-        // `prompt = false` silences the card only: a `paths` match is an
-        // answer given in advance, not a prompt.
-        None => trust
+    let mut notice = grant.map(|pattern| format!("{POLICY_GRANT_NOTICE} {pattern}"));
+    // A match is an answer given in advance, so it leaves nothing to ask. The
+    // card is the one answer that can only be given here, which is why it still
+    // rebuilds: unlike the policy, it is not known before the run starts.
+    if notice.is_none() {
+        let answer = trust
             .state
             .unanswered()
+            // `prompt = false` silences the card only.
             .filter(|_| can_ask && stack.config.trust.prompt)
-            .map(maki_ui::ask_trust),
-    };
-    match answer {
-        Some(answer) => {
-            let was_trusted = trust.project_config.is_trusted();
-            trust = project::apply_answer(&storage, trust, answer);
-            if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
-                // The untrusted build's warnings describe a config this run no
-                // longer uses, and `build_stack` reports `trust.warning` itself.
-                (stack, startup_warnings, _) = rebuild(
-                    &launch,
-                    stack,
-                    &mut teardown,
-                    &trust,
-                    was_trusted,
-                    None,
-                    None,
-                )
-                .await?;
-            } else {
-                startup_warnings.extend(trust.warning.clone());
+            .map(maki_ui::ask_trust);
+        match answer {
+            Some(answer) => {
+                let was_trusted = trust.project_config.is_trusted();
+                trust = project::apply_answer(&storage, trust, answer);
+                if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
+                    // The untrusted build's warnings describe a config this run
+                    // no longer uses, and `build_stack` reports `trust.warning`.
+                    let (boot, _) = rebuild(
+                        &launch,
+                        stack,
+                        &mut teardown,
+                        trust,
+                        was_trusted,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    stack = boot.stack;
+                    startup_warnings = boot.warnings;
+                    trust = boot.trust;
+                } else {
+                    startup_warnings.extend(trust.warning.clone());
+                }
             }
+            // A run that cannot ask says so instead of silently dropping the files.
+            None => startup_warnings.extend(trust.state.restricted_warning()),
         }
-        // A run that cannot ask says so instead of silently dropping the files.
-        None => startup_warnings.extend(trust.state.restricted_warning()),
     }
 
     setup::init_logging(&stack.config.storage, trust.project_config.config_root());
@@ -423,7 +446,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         let timeouts = stack.timeouts();
         let background_wait = cli.background_wait();
         let host_prompt = cli.host_prompt();
-        let interrupt = crate::print::run(crate::print::PrintParams {
+        let (interrupt, code) = crate::print::run(crate::print::PrintParams {
             model: stack.model,
             prompt: cli.initial_prompt,
             image_paths: cli.images,
@@ -447,6 +470,10 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         drop(stack.plugin_host);
         teardown.join();
         interrupt.exit_if_caught();
+        if code != 0 {
+            maki_otel::shutdown(crate::TELEMETRY_SHUTDOWN_TIMEOUT);
+            std::process::exit(code);
+        }
         return Ok(());
     }
 
@@ -569,16 +596,23 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 // Re-read the store: a `/trust` grant, or a `maki trust add`
                 // run in another terminal, only takes effect from here.
                 trust = project::resolve(&storage, &cwd, mode);
-                let (new_stack, new_warnings, pack_report) = rebuild(
+                let (boot, pack_report) = rebuild(
                     &launch,
                     stack,
                     &mut teardown,
-                    &trust,
+                    trust,
                     was_trusted,
                     pack,
                     Some(last_good),
                 )
                 .await?;
+                let Boot {
+                    stack: new_stack,
+                    warnings: new_warnings,
+                    trust: new_trust,
+                    ..
+                } = boot;
+                trust = new_trust;
                 tabs = reloaded;
                 if tabs.is_empty() {
                     let replacement = Resolved::fresh(&storage);
@@ -607,24 +641,163 @@ mod tests {
     use super::*;
     use clap::Parser;
     use color_eyre::eyre::eyre;
-    use maki_agent::tools::ToolRegistry;
-    use maki_config::RawConfig;
+    use maki_config::project::policy_grant;
     use maki_providers::Message;
     use maki_storage::sessions::SessionClaim;
     use maki_ui::AppSession;
     use std::fs;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tempfile::tempdir;
+    use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
     const STARTUP_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const STORED_SPEC: &str = "zai/glm-4.6";
     const CWD: &str = "/project";
     const STORED_MESSAGE: &str = "the turn the stored session already had";
+    const BROKEN_INIT: &str = "error('broken init lua must not run')";
+    const FAST_PROJECT_INIT: &str = "maki.setup({ always_fast = true })";
+    const GRANT_ENV: &str = "MAKI_TEST_TRUST_PATHS_ENV";
+    const KEEP_KEYMAP: &str = "maki.keymap.set('n', '<F5>', function() end, { unique = true })";
 
-    fn no_names(_: &PluginHost) -> Result<Vec<String>> {
-        Ok(Vec::new())
+    /// Writes the global `init.lua` into a config dir this test owns. It is the
+    /// only place `trust.paths` may come from, and the base directories are
+    /// resolved once per process, so this runs before anything reads them.
+    fn global_init_lua(source: &str) -> TempDir {
+        let home = tempdir().expect("tempdir");
+        let config_home = home.path().join("config");
+        fs::create_dir_all(&config_home).expect("mkdir config home");
+        // SAFETY: nextest runs every test in its own process, and nothing has
+        // read the base directories yet.
+        unsafe {
+            env::set_var("HOME", home.path());
+            env::set_var("XDG_CONFIG_HOME", &config_home);
+            env::set_var("APPDATA", &config_home);
+        }
+        let global = maki_storage::paths::config_dir().expect("config dir");
+        assert!(
+            global.starts_with(home.path()),
+            "the test must own the global config dir, got {global:?}"
+        );
+        fs::write(global.join("init.lua"), source).expect("write global init.lua");
+        home
+    }
+
+    /// A project directory with gated files, and the trust decision a run reads
+    /// for it before it has answered anything.
+    fn unanswered_project(cwd: &Path) -> (StateDir, ProjectDecision) {
+        fs::create_dir_all(cwd.join(".maki")).expect("mkdir .maki");
+        fs::write(cwd.join(".maki/init.lua"), FAST_PROJECT_INIT).expect("write project init.lua");
+        let storage = StateDir::from_path(cwd.join(".state"));
+        let trust = project::resolve(&storage, cwd, TrustMode::Consult);
+        (storage, trust)
+    }
+
+    /// The policy lives in the config it gates, so that config is read before
+    /// any plugin loads: a match answers the question, loads the project env and
+    /// re-reads the config with the trusted project files on the host that is
+    /// already up, instead of tearing that host down and booting the stack
+    /// again.
+    #[tokio::test]
+    async fn a_trust_paths_match_boots_one_host_with_the_project_config() {
+        let dir = tempdir().expect("tempdir");
+        let project_dir = dir.path().join("project");
+        fs::create_dir_all(&project_dir).expect("mkdir project");
+        let cwd = project_dir.canonicalize().expect("canonical project");
+        let _home = global_init_lua(&format!(
+            "maki.setup({{ trust = {{ paths = {{ {cwd:?} }} }} }})\n{KEEP_KEYMAP}"
+        ));
+        let (storage, trust) = unanswered_project(&cwd);
+        fs::write(cwd.join(".maki/.env"), format!("{GRANT_ENV}=loaded\n")).expect("write .env");
+        assert!(
+            trust.state.unanswered().is_some(),
+            "the policy needs an unanswered folder"
+        );
+
+        let cli = Cli::parse_from(["maki"]);
+        let launch = Launch {
+            cli: &cli,
+            cwd: &cwd,
+            storage: &storage,
+            interaction: Interaction::None,
+        };
+        let boots = setup::host_boots();
+        let Boot {
+            stack,
+            trust,
+            grant,
+            ..
+        } = build_stack(&launch, trust, None, setup::PolicyGrant::Apply)
+            .await
+            .expect("boot");
+
+        assert_eq!(
+            setup::host_boots(),
+            boots + 1,
+            "a granted folder boots one host"
+        );
+        assert_eq!(
+            grant.as_deref(),
+            cwd.to_str(),
+            "the notice names the pattern that matched"
+        );
+        assert!(trust.project_config.is_trusted());
+        assert!(
+            stack.config.session_defaults.fast,
+            "the project init.lua the grant unlocked must be in the config"
+        );
+        assert_eq!(
+            env::var(GRANT_ENV).as_deref(),
+            Ok("loaded"),
+            "the project env must be loaded before the trusted read"
+        );
+        assert!(
+            policy_grant(&trust.state, &stack.config.trust).is_none(),
+            "startup cannot answer the policy twice"
+        );
+    }
+
+    /// A folder no pattern matches keeps the old path: one boot, the project
+    /// files skipped, and the card still the one that can answer.
+    #[tokio::test]
+    async fn an_unmatched_folder_boots_one_host_and_stays_untrusted() {
+        let dir = tempdir().expect("tempdir");
+        let project_dir = dir.path().join("project");
+        fs::create_dir_all(&project_dir).expect("mkdir project");
+        let cwd = project_dir.canonicalize().expect("canonical project");
+        let _home = global_init_lua(&format!(
+            "maki.setup({{ trust = {{ paths = {{ {:?} }} }} }})",
+            cwd.join("elsewhere")
+        ));
+        let (storage, trust) = unanswered_project(&cwd);
+
+        let cli = Cli::parse_from(["maki"]);
+        let launch = Launch {
+            cli: &cli,
+            cwd: &cwd,
+            storage: &storage,
+            interaction: Interaction::None,
+        };
+        let boots = setup::host_boots();
+        let Boot {
+            stack,
+            trust,
+            grant,
+            ..
+        } = build_stack(&launch, trust, None, setup::PolicyGrant::Apply)
+            .await
+            .expect("boot");
+
+        assert_eq!(setup::host_boots(), boots + 1);
+        assert!(grant.is_none(), "no pattern may match this folder");
+        assert!(!trust.project_config.is_trusted());
+        assert!(
+            !stack.config.session_defaults.fast,
+            "the untrusted project init.lua must not run"
+        );
+        assert!(
+            trust.state.unanswered().is_some() && stack.config.trust.prompt,
+            "the card is still the one that can answer"
+        );
     }
 
     #[test_case(false, false, false ; "untrusted reload leaves the env alone")]
@@ -683,7 +856,7 @@ mod tests {
         last_good.session_defaults.fast = true;
         let mut warnings = Vec::new();
 
-        let config = config_or_fallback(Err(eyre!("boom")), Some(last_good), &mut warnings)
+        let config = config_or_fallback(Err(eyre!("boom")), Some(&last_good), &mut warnings)
             .expect("fallback config");
 
         assert!(config.session_defaults.fast);
@@ -712,33 +885,33 @@ mod tests {
     #[test]
     fn no_plugins_skips_broken_init_lua_but_keeps_host_alive() {
         let dir = tempdir().expect("tempdir");
-        let maki_dir: PathBuf = dir.path().join(".maki");
-        fs::create_dir_all(&maki_dir).expect("mkdir .maki");
-        fs::write(
-            maki_dir.join("init.lua"),
-            "error('broken init lua must not run')",
-        )
-        .expect("write init.lua");
+        fs::create_dir_all(dir.path().join(".maki")).expect("mkdir .maki");
+        fs::write(dir.path().join(".maki/init.lua"), BROKEN_INIT).expect("write init.lua");
 
         let cli = Cli::parse_from(["maki", "--no-plugins"]);
         assert!(cli.no_plugins);
 
-        let mut plugin_host = PluginHost::new(Arc::new(ToolRegistry::new()))
-            .expect("live host boots under --no-plugins");
+        let mut plugin_host =
+            setup::start_host(Interaction::None, true).expect("live host boots under --no-plugins");
+        let storage = StateDir::from_path(dir.path().join("state"));
+        let trust = project::resolve_noninteractive(dir.path(), TrustMode::Session);
 
-        let config = load_config(
+        let (config, trust, grant) = setup::config_before_plugins(
             &plugin_host,
-            &cli,
-            InitFiles::Disabled,
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
-            &no_names,
+            trust,
+            &storage,
+            cli.no_plugins,
+            setup::PolicyGrant::Skip,
             &mut Vec::new(),
+            |project_config, raw, _| config_from(raw, project_config, &[], &cli),
         )
         .expect("no-plugins must skip the broken init.lua and still load defaults");
         assert!(
             !config.plugins.names.is_empty(),
             "default builtin plugins must still be enabled under --no-plugins"
         );
+        assert!(trust.project_config.is_trusted());
+        assert!(grant.is_none());
 
         plugin_host
             .load_builtins(&config.plugins)
@@ -753,31 +926,29 @@ mod tests {
     #[test]
     fn broken_init_lua_errors_without_no_plugins() {
         let dir = tempdir().expect("tempdir");
-        let maki_dir: PathBuf = dir.path().join(".maki");
-        fs::create_dir_all(&maki_dir).expect("mkdir .maki");
-        fs::write(
-            maki_dir.join("init.lua"),
-            "error('broken init lua must not run')",
-        )
-        .expect("write init.lua");
+        fs::create_dir_all(dir.path().join(".maki")).expect("mkdir .maki");
+        fs::write(dir.path().join(".maki/init.lua"), BROKEN_INIT).expect("write init.lua");
 
         let cli = Cli::parse_from(["maki"]);
         assert!(!cli.no_plugins);
 
-        let mut plugin_host =
-            PluginHost::new(Arc::new(ToolRegistry::new())).expect("live host boots");
+        let mut plugin_host = setup::start_host(Interaction::None, true).expect("live host boots");
+        let storage = StateDir::from_path(dir.path().join("state"));
+        let trust = project::resolve_noninteractive(dir.path(), TrustMode::Session);
 
-        match load_config(
+        let config = setup::config_before_plugins(
             &plugin_host,
-            &cli,
-            InitFiles::GlobalAndProject(maki_dir.join("init.lua")),
-            &project::resolve_noninteractive(dir.path(), TrustMode::Session).project_config,
-            &no_names,
+            trust,
+            &storage,
+            cli.no_plugins,
+            setup::PolicyGrant::Skip,
             &mut Vec::new(),
-        ) {
-            Err(_) => {}
-            Ok(_) => panic!("broken init.lua must error without --no-plugins"),
-        }
+            |project_config, raw, _| config_from(raw, project_config, &[], &cli),
+        );
+        assert!(
+            config.is_err(),
+            "broken init.lua must error without --no-plugins"
+        );
 
         plugin_host.begin_shutdown();
     }
