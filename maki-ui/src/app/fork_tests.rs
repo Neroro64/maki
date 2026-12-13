@@ -6,15 +6,18 @@ use super::tests::{
 };
 use super::{App, MCP_AUTH_USAGE, Msg};
 use crate::agent::shared_queue::QueuedMessage;
+use crate::components::command::CommandPalette;
 use crate::components::keybindings::key as kb;
 use crate::components::{Action, ExitRequest, Overlay, Status, key};
 use crate::repaint::Cadence;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maki_agent::{AgentEvent, SharedBuf, TurnCompleteEvent};
+use maki_agent::command::{CommandScope, CustomCommand};
+use maki_agent::{AgentEvent, McpSnapshotReader, SharedBuf, TurnCompleteEvent};
 use maki_config::PluginsConfig;
 use maki_lua::test_support::wait_next;
 use maki_lua::{
-    FloatConfig, InputRequest, PluginPermissions, PluginReach, UiAction, WinCommand, WinEvent,
+    FloatConfig, InputRequest, LuaCommandReader, PluginPermissions, PluginReach, UiAction,
+    WinCommand, WinEvent,
 };
 use maki_providers::{Model, ModelTier};
 use std::fs;
@@ -36,6 +39,16 @@ const TAB_FILE: &str = "completed.txt";
 const SEARCH_HISTORY: [&str; 2] = ["first prompt", "second prompt"];
 
 const SEARCH_DRAFT: &str = "draft text";
+
+const SEARCH_COMMAND: &str = "/help";
+
+/// Two commands the palette matches at once: `Ctrl+R` lands on the last one
+/// and shows a preview the palette also wants the arrows for.
+const PACK_COMMAND: &str = "/pack";
+
+const PACK_HISTORY: [&str; 2] = ["/packupdate", PACK_COMMAND];
+
+const PACK_QUERY: &str = "pack";
 
 #[test]
 fn subagent_status_bar_uses_subagent_context_window() {
@@ -379,6 +392,68 @@ fn ctrl_r_search_typing_filters_and_esc_gives_the_draft_back() {
     press(&mut app, KeyCode::Esc);
     assert!(!app.input_box.in_history_search());
     assert_eq!(app.input_box.buffer.value(), SEARCH_DRAFT);
+}
+
+/// A previewed `/command` is only on screen: `Enter` takes it into the input
+/// for editing, it never runs what the palette shows.
+#[test]
+fn ctrl_r_enter_on_a_command_preview_edits_it_instead_of_running_it() {
+    let mut app = test_app();
+    app.input_box.push_history(SEARCH_COMMAND.into());
+    type_text(&mut app, SEARCH_DRAFT);
+
+    press_ctrl(&mut app, KeyCode::Char('r'));
+    assert_eq!(app.input_box.buffer.value(), SEARCH_COMMAND);
+
+    press(&mut app, KeyCode::Enter);
+    assert!(!app.input_box.in_history_search());
+    assert_eq!(app.input_box.buffer.value(), SEARCH_COMMAND);
+    assert!(!app.help_modal.is_open());
+}
+
+#[test]
+fn ctrl_r_esc_on_a_command_preview_aborts_the_search() {
+    let mut app = test_app();
+    app.input_box.push_history(SEARCH_COMMAND.into());
+    type_text(&mut app, SEARCH_DRAFT);
+
+    press_ctrl(&mut app, KeyCode::Char('r'));
+    assert_eq!(app.input_box.buffer.value(), SEARCH_COMMAND);
+
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.input_box.in_history_search());
+    assert_eq!(app.input_box.buffer.value(), SEARCH_DRAFT);
+    assert!(!app.command_palette.matches_input(SEARCH_DRAFT));
+}
+
+#[test]
+fn ctrl_r_arrows_walk_the_matches_behind_a_command_preview() {
+    let mut app = test_app();
+    app.command_palette = CommandPalette::new(
+        Arc::from([CustomCommand {
+            name: PACK_COMMAND.into(),
+            description: String::new(),
+            content: String::new(),
+            scope: CommandScope::User,
+            accepts_args: false,
+            argument_hint: None,
+        }]),
+        McpSnapshotReader::empty(),
+        LuaCommandReader::empty(),
+    );
+    for entry in PACK_HISTORY {
+        app.input_box.push_history(entry.into());
+    }
+
+    press_ctrl(&mut app, KeyCode::Char('r'));
+    type_text(&mut app, PACK_QUERY);
+    assert_eq!(app.input_box.buffer.value(), PACK_HISTORY[1]);
+
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.input_box.buffer.value(), PACK_HISTORY[0]);
+    press(&mut app, KeyCode::Up);
+    assert_eq!(app.input_box.buffer.value(), PACK_HISTORY[1]);
+    assert!(app.input_box.in_history_search());
 }
 
 /// Ctrl+C inside a search behaves like Ctrl+C on a draft: the first press

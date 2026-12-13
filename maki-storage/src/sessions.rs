@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::checkpoint::StoredCheckpoint;
 use crate::frame::StoredFrame;
 use crate::id::{MakiId, MakiIdParseError};
-use crate::paths::{canonical_key, session_outputs_dir, session_task_logs_dir};
+use crate::paths::{canonical_key, session_data_dir, session_outputs_dir, session_task_logs_dir};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -68,6 +68,11 @@ const ARCHIVE_META_EXT: &str = "meta";
 /// Where plugins keep session-scoped data, as `data/<id>/<plugin>/`, swept on
 /// delete without knowing the contents, installed plugin or not.
 pub const DATA_DIR: &str = "data";
+/// The output store's index of one session's spilled and linked outputs.
+const OUTPUT_MANIFEST: &str = "manifest.jsonl";
+/// The manifest field holding an output's artifact path, as `resolve_artifact`
+/// reads it: relative to the outputs dir, or absolute when it links a file.
+const MANIFEST_PATH_FIELD: &str = "path";
 /// Where [`SessionClaim`] keeps its lock files, as `locks/<id>`. Not `<id>.lock`
 /// next to the log, because [`session_entries`] reads the sessions dir on every
 /// scan and would wade through one lock file per session.
@@ -83,6 +88,36 @@ pub const THINKING_ADAPTIVE: &str = "adaptive";
 /// Hands out the token that tags one append-only run of a message list.
 /// Process wide, so two runs never pick the same number.
 static EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Session dirs already swept for a legacy-named transcript of one id. A legacy
+/// copy can only exist until the first rewrite sweeps it, so the rewrites after
+/// that skip the whole-directory scan.
+static LEGACY_SWEPT: LazyLock<Mutex<HashSet<(PathBuf, MakiId)>>> = LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+static LEGACY_SCANS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+fn note_legacy_scan(dir: &Path) {
+    *LEGACY_SCANS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(dir.to_path_buf())
+        .or_default() += 1;
+}
+
+#[cfg(not(test))]
+fn note_legacy_scan(_: &Path) {}
+
+#[cfg(test)]
+fn legacy_scans(dir: &Path) -> usize {
+    LEGACY_SCANS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(dir)
+        .copied()
+        .unwrap_or_default()
+}
 
 pub fn next_epoch() -> u64 {
     EPOCH.fetch_add(1, Ordering::Relaxed)
@@ -360,6 +395,51 @@ fn copy_outputs(storage: &StateDir, from: MakiId, to: MakiId) -> Result<(), Stor
     Ok(())
 }
 
+/// The fork's manifest describes the fork's own copies. An entry that linked a
+/// file inside the parent session's data dir (a `bash/<id>.log`) is repointed
+/// at the copy made beside the fork; a link outside the session points where it
+/// pointed, and a file already gone leaves its entry alone instead of failing
+/// the fork.
+fn fork_manifest(storage: &StateDir, from: MakiId, to: MakiId) -> Result<(), StorageError> {
+    let manifest_path = session_outputs_dir(storage.path(), to).join(OUTPUT_MANIFEST);
+    let Ok(manifest) = fs::read_to_string(&manifest_path) else {
+        return Ok(());
+    };
+    let parent = session_data_dir(storage.path(), from);
+    let parent = parent.canonicalize().unwrap_or(parent);
+    let fork = session_data_dir(storage.path(), to);
+    let fork = fork.canonicalize().unwrap_or(fork);
+
+    let rewritten: String = manifest
+        .lines()
+        .map(|line| repoint_entry(line, &parent, &fork).unwrap_or_else(|| line.to_owned()))
+        .map(|line| line + "\n")
+        .collect();
+    if rewritten != manifest {
+        atomic_write(&manifest_path, rewritten.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// One manifest line with its path replaced by the fork's copy of that file.
+fn repoint_entry(line: &str, parent: &Path, fork: &Path) -> Option<String> {
+    let mut record: Value = serde_json::from_str(line).ok()?;
+    let linked = Path::new(record.get(MANIFEST_PATH_FIELD)?.as_str()?);
+    let copy = fork.join(linked.strip_prefix(parent).ok()?);
+    let copied = copy
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::copy(linked, &copy));
+    if let Err(e) = copied {
+        if e.kind() != ErrorKind::NotFound {
+            warn!(from = %linked.display(), error = %e, "fork left a manifest entry uncopied");
+        }
+        return None;
+    }
+    record[MANIFEST_PATH_FIELD] = Value::from(copy.to_string_lossy().into_owned());
+    serde_json::to_string(&record).ok()
+}
+
 fn locks_dir(dir: &Path) -> PathBuf {
     dir.join(LOCKS_DIR)
 }
@@ -604,7 +684,8 @@ pub struct SessionSummary {
 }
 
 /// A stored session and the file metadata that invalidates a read-only index.
-/// Enumerating these never creates directories, migrates logs or writes caches.
+/// Enumerating these never creates directories or migrates logs, and shares the
+/// scan cache the session list keeps.
 pub struct SessionFile {
     pub summary: SessionSummary,
     pub path: PathBuf,
@@ -624,52 +705,50 @@ impl SessionFile {
 }
 
 /// Current logs only. Archives and subagent histories are not separate sessions.
+/// Goes through the scan cache like the list calls do, so the sessions a picker
+/// already read are not read again for an index.
 pub fn session_files(storage: &StateDir) -> Result<Vec<SessionFile>, StorageError> {
     let dir = storage.path().join(SESSIONS_DIR);
-    let entries = match session_entries(&dir) {
-        Ok(entries) => entries,
+    let scanned = match scan_sessions(&dir) {
+        Ok(scanned) => scanned,
         Err(StorageError::Io(error)) if error.kind() == ErrorKind::NotFound => {
             return Ok(Vec::new());
         }
         Err(error) => return Err(error),
     };
-    let mut seen = HashSet::new();
-    let mut files = Vec::new();
-    for entry in entries {
-        let Some(id) = entry
+    // A legacy-named transcript and its canonical copy are one session: the
+    // canonical file is the one a later write appends to.
+    let mut chosen: HashMap<MakiId, ScannedFile> = HashMap::new();
+    for file in scanned {
+        let Some(id) = file
+            .path
             .file_stem()
             .and_then(|s| s.to_str())
             .and_then(|s| s.parse().ok())
         else {
             continue;
         };
-        if !seen.insert(id) {
-            continue;
+        if file.path == jsonl_path(&dir, id) || !chosen.contains_key(&id) {
+            chosen.insert(id, file);
         }
-        let Some(path) = locate_session_file(&dir, id) else {
-            continue;
-        };
-        let Some(header) = scan_jsonl_header(&path).filter(|header| header.id == id) else {
-            continue;
-        };
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
-        };
-        let Ok(modified) = metadata.modified() else {
-            continue;
-        };
-        files.push(SessionFile {
-            summary: SessionSummary {
-                id,
-                title: normalize_title(&header.title),
-                cwd: header.cwd,
-                updated_at: header.updated_at,
-            },
-            path,
-            size: metadata.len(),
-            modified,
-        });
     }
+    let mut files: Vec<SessionFile> = chosen
+        .into_iter()
+        .filter_map(|(id, file)| {
+            let header = file.header.filter(|header| header.id == id)?;
+            Some(SessionFile {
+                summary: SessionSummary {
+                    id,
+                    title: normalize_title(&header.title),
+                    cwd: header.cwd,
+                    updated_at: header.updated_at,
+                },
+                path: file.path,
+                size: file.size,
+                modified: file.modified,
+            })
+        })
+        .collect();
     files.sort_unstable_by(|a, b| {
         b.modified
             .cmp(&a.modified)
@@ -1223,7 +1302,9 @@ fn read_archive_meta(archive: &Path) -> ArchiveMeta {
         .and_then(|data| serde_json::from_slice(&data).ok())
         .unwrap_or_else(|| ArchiveMeta {
             sealed_by: SealedBy::Unknown,
-            sealed_at: file_signature(archive).map_or(0, |(_, mtime_ms)| mtime_ms / 1000),
+            sealed_at: file_signature(archive)
+                .and_then(|(_, modified)| epoch_ms(modified))
+                .map_or(0, |mtime_ms| mtime_ms / 1000),
         })
 }
 
@@ -1314,7 +1395,7 @@ impl SessionLog {
         fs::rename(&tmp, &path).map_err(StorageError::from)?;
         crate::sync_parent_dir(&path);
 
-        if let Err(e) = remove_legacy_files(dir, session.id) {
+        if let Err(e) = sweep_legacy_files(dir, session.id) {
             warn!(error = %e, "legacy session files remain after rewrite");
         }
         let file = OpenOptions::new()
@@ -1857,6 +1938,19 @@ fn remove_legacy_files(dir: &Path, id: MakiId) -> Result<bool, SessionError> {
     Ok(removed)
 }
 
+/// [`remove_legacy_files`] for a rewrite, which happens on every compaction: the
+/// scan runs once per session and dir, not once per rewrite.
+fn sweep_legacy_files(dir: &Path, id: MakiId) -> Result<bool, SessionError> {
+    let first = LEGACY_SWEPT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((dir.to_path_buf(), id));
+    if !first {
+        return Ok(false);
+    }
+    remove_legacy_files(dir, id)
+}
+
 /// Moving a legacy-named file to its canonical name is a write like any other,
 /// so it needs a claim. A plain read has none to lend and takes its own. A
 /// session another process owns is left for that process to migrate.
@@ -1928,14 +2022,14 @@ enum ScanRecord {
 /// by (size, mtime): stale entries are rescanned, deleted files pruned.
 /// `header: None` marks files that failed to scan (wrong version, foreign
 /// format), so they are not re-read on every list either.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ScanCacheEntry {
     size: u64,
     mtime_ms: u64,
     header: Option<ScannedHeader>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ScannedHeader {
     id: MakiId,
     cwd: String,
@@ -1952,50 +2046,64 @@ fn load_scan_cache(dir: &Path) -> ScanCache {
         .unwrap_or_default()
 }
 
-fn file_signature(path: &Path) -> Option<(u64, u64)> {
+fn file_signature(path: &Path) -> Option<(u64, SystemTime)> {
     let meta = fs::metadata(path).ok()?;
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)?;
-    Some((meta.len(), mtime_ms))
+    Some((meta.len(), meta.modified().ok()?))
 }
 
-fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, StorageError> {
+fn epoch_ms(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
+/// One session file with the header the cache holds for it, and the stat the
+/// cache keys that header on.
+struct ScannedFile {
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+    header: Option<ScannedHeader>,
+}
+
+/// Every session file in `dir` with its header, re-reading only the files whose
+/// (size, mtime) changed since the cached scan.
+fn scan_sessions(dir: &Path) -> Result<Vec<ScannedFile>, StorageError> {
     let mut cache = load_scan_cache(dir);
     let mut fresh = ScanCache::new();
     let mut dirty = false;
-    let mut out = Vec::new();
+    let mut files = Vec::new();
     for path in session_entries(dir)? {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some((size, mtime_ms)) = file_signature(&path) else {
+        let Some((size, modified)) = file_signature(&path) else {
             continue;
         };
-        let entry = match cache.remove(name) {
-            Some(e) if e.size == size && e.mtime_ms == mtime_ms => e,
+        let Some(mtime_ms) = epoch_ms(modified) else {
+            continue;
+        };
+        let header = match cache.remove(name) {
+            Some(entry) if entry.size == size && entry.mtime_ms == mtime_ms => entry.header,
             _ => {
                 dirty = true;
-                ScanCacheEntry {
-                    size,
-                    mtime_ms,
-                    header: scan_jsonl_header(&path),
-                }
+                scan_jsonl_header(&path)
             }
         };
-        if let Some(h) = &entry.header
-            && cwd.is_none_or(|c| h.cwd == c)
-        {
-            out.push(SessionSummary {
-                id: h.id,
-                title: normalize_title(&h.title),
-                cwd: h.cwd.clone(),
-                updated_at: h.updated_at,
-            });
-        }
-        fresh.insert(name.to_owned(), entry);
+        fresh.insert(
+            name.to_owned(),
+            ScanCacheEntry {
+                size,
+                mtime_ms,
+                header: header.clone(),
+            },
+        );
+        files.push(ScannedFile {
+            path,
+            size,
+            modified,
+            header,
+        });
     }
     // Leftover cache entries belong to deleted files; rewriting prunes them.
     if (dirty || !cache.is_empty())
@@ -2004,7 +2112,21 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
     {
         warn!(error = %e, "failed to write session scan cache");
     }
-    Ok(out)
+    Ok(files)
+}
+
+fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, StorageError> {
+    Ok(scan_sessions(dir)?
+        .into_iter()
+        .filter_map(|file| file.header)
+        .filter(|header| cwd.is_none_or(|cwd| header.cwd == cwd))
+        .map(|header| SessionSummary {
+            id: header.id,
+            title: normalize_title(&header.title),
+            cwd: header.cwd,
+            updated_at: header.updated_at,
+        })
+        .collect())
 }
 
 const TAIL_BUF: u64 = 4096;
@@ -2020,7 +2142,7 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     check_log_format(header.v).ok()?;
 
     let (title, updated_at) =
-        read_last_meta(&mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0));
+        read_last_meta(path, &mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0));
 
     Some(ScannedHeader {
         id: header.id,
@@ -2030,27 +2152,47 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     })
 }
 
-fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
+fn read_last_meta(path: &Path, file: &mut File) -> Option<(String, u64)> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let mut tail = TAIL_BUF.min(len);
     loop {
-        file.seek(SeekFrom::End(-(tail as i64))).ok()?;
+        let start = len - tail;
+        file.seek(SeekFrom::Start(start)).ok()?;
         let mut buf = vec![0u8; tail as usize];
         file.read_exact(&mut buf).ok()?;
 
-        let content = buf.strip_suffix(b"\n").unwrap_or(&buf);
-        if let Some(nl) = content.iter().rposition(|&b| b == b'\n') {
-            let last_line = &content[nl + 1..];
-            if let Ok(ScanRecord::Meta { title, updated_at }) = serde_json::from_slice(last_line) {
-                return Some((title, updated_at));
+        // A crash can leave the last record half written. Ignoring it leaves the
+        // meta of the last complete record, which is still the session's.
+        let end = match buf.last() {
+            Some(&b'\n') => buf.len() - 1,
+            _ => match buf.iter().rposition(|&b| b == b'\n') {
+                Some(nl) => {
+                    warn!(
+                        path = %path.display(),
+                        offset = start + nl as u64 + 1,
+                        "ignoring torn trailing session record"
+                    );
+                    nl
+                }
+                None if tail < len => {
+                    tail = (tail * 2).min(len);
+                    continue;
+                }
+                None => return None,
+            },
+        };
+        let line = match buf[..end].iter().rposition(|&b| b == b'\n') {
+            Some(nl) => &buf[nl + 1..end],
+            None if start == 0 => &buf[..end],
+            None => {
+                tail = (tail * 2).min(len);
+                continue;
             }
-            return None;
-        }
-
-        if tail >= len {
-            return None;
-        }
-        tail = (tail * 2).min(len);
+        };
+        return match serde_json::from_slice(line) {
+            Ok(ScanRecord::Meta { title, updated_at }) => Some((title, updated_at)),
+            _ => None,
+        };
     }
 }
 
@@ -2064,6 +2206,7 @@ fn session_entries(dir: &Path) -> Result<Vec<PathBuf>, StorageError> {
 }
 
 fn find_legacy_files(dir: &Path, id: MakiId) -> Vec<PathBuf> {
+    note_legacy_scan(dir);
     let canonical = id.to_string();
     session_entries(dir)
         .unwrap_or_default()
@@ -2242,6 +2385,7 @@ where
             *plan_path = own_path.to_string_lossy().into_owned();
         }
         copy_outputs(storage, self.id, id)?;
+        fork_manifest(storage, self.id, id)?;
         self.id = id;
         self.cwd = cwd.into();
         self.token_usage = U::default();
@@ -2784,8 +2928,8 @@ mod tests {
         ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
         MAX_CONTEXT_NOTES_BYTES, MAX_TITLE_LEN, MSG_PREFIX, SESSION_VERSION, SESSIONS_DIR,
         SealedBy, StoredSubagent, TAIL_BUF, context_notes_fits, generate_title, is_jsonl,
-        jsonl_path, load_cwd_index, lock_path, locks_dir, next_epoch, update_cwd_index,
-        write_full_session,
+        jsonl_path, legacy_scans, load_cwd_index, lock_path, locks_dir, next_epoch, session_files,
+        update_cwd_index, write_full_session,
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
@@ -2795,7 +2939,7 @@ mod tests {
     use crate::StateDir;
     use crate::frame::PromptFacts;
     use crate::id::MakiId;
-    use crate::paths::{session_outputs_dir, session_task_logs_dir};
+    use crate::paths::{session_data_dir, session_outputs_dir, session_task_logs_dir};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, HashMap};
     use std::fs::{self, OpenOptions};
@@ -3432,6 +3576,94 @@ mod tests {
         original.fork(fork_id, "/project", &storage).unwrap();
 
         assert!(!session_outputs_dir(storage.path(), fork_id).exists());
+    }
+
+    const LINKED_LOG: &str = "bash/run.log";
+    const LINKED_BODY: &str = "linked body";
+    const SPILLED_ID: &str = "out_01";
+    const LINKED_ID: &str = "out_02";
+    const OUTSIDE_ID: &str = "out_03";
+    const OUTSIDE_FILE: &str = "outside.log";
+    /// The spilled copy, the link into the session dir and the link out of it.
+    const MANIFEST_ENTRIES: usize = 3;
+
+    fn manifest_line(id: &str, path: &str) -> String {
+        serde_json::json!({
+            "id": id,
+            "tool": "bash",
+            "call_id": "",
+            "bytes": 1,
+            "lines": 1,
+            "kind": "plain",
+            "path": path,
+            "created_at": 1,
+        })
+        .to_string()
+    }
+
+    /// The manifest is a copy of the parent's, so a link into the parent's
+    /// session dir must name the fork's own copy: deleting the parent otherwise
+    /// takes every linked output of the fork with it.
+    #[test]
+    fn fork_linked_outputs_outlive_the_parent() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let original: TestSession = Session::new("m", "/project");
+        let original_id = original.id;
+        // `maki.output.store` canonicalizes a linked path before recording it.
+        let parent_dir = session_data_dir(storage.path(), original_id);
+        fs::create_dir_all(parent_dir.join(LINKED_LOG).parent().unwrap()).unwrap();
+        let parent_dir = parent_dir.canonicalize().unwrap();
+        let linked = parent_dir.join(LINKED_LOG);
+        fs::write(&linked, LINKED_BODY).unwrap();
+        let outside = tmp.path().join(OUTSIDE_FILE);
+        fs::write(&outside, LINKED_BODY).unwrap();
+        let original_outputs = session_outputs_dir(storage.path(), original_id);
+        fs::create_dir_all(&original_outputs).unwrap();
+        fs::write(original_outputs.join(SPILLED), SPILLED_BODY).unwrap();
+        fs::write(
+            original_outputs.join(MANIFEST),
+            format!(
+                "{}\n",
+                [
+                    manifest_line(SPILLED_ID, SPILLED),
+                    manifest_line(LINKED_ID, &linked.to_string_lossy()),
+                    manifest_line(OUTSIDE_ID, &outside.to_string_lossy()),
+                ]
+                .join("\n")
+            ),
+        )
+        .unwrap();
+
+        let fork_id = MakiId::generate();
+        original.fork(fork_id, "/project", &storage).unwrap();
+        fs::remove_dir_all(&parent_dir).unwrap();
+
+        let fork_outputs = session_outputs_dir(storage.path(), fork_id);
+        let manifest = fs::read_to_string(fork_outputs.join(MANIFEST)).unwrap();
+        assert_eq!(manifest.lines().count(), MANIFEST_ENTRIES);
+        for line in manifest.lines() {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            let path = PathBuf::from(entry["path"].as_str().unwrap());
+            let resolved = if path.is_absolute() {
+                path
+            } else {
+                fork_outputs.join(path)
+            };
+            assert!(
+                resolved.is_file(),
+                "{} does not resolve",
+                resolved.display()
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(session_data_dir(storage.path(), fork_id).join(LINKED_LOG)).unwrap(),
+            LINKED_BODY
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(manifest.lines().nth(2).unwrap()).unwrap()["path"],
+            outside.to_string_lossy().as_ref(),
+        );
     }
 
     #[test]
@@ -4302,6 +4534,71 @@ mod tests {
         let list = TestSession::list_in("/project", dir).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, s.id);
+    }
+
+    const TORN_TITLE: &str = "half writ";
+    const CRASHED_SESSION_TIME: u64 = 1234;
+    const CRASHED_TITLE: &str = "crashed";
+    const REWRITES_PER_SCAN: usize = 5;
+
+    /// A crash leaves the last record half written. The session it interrupted
+    /// is the one `--continue` is for, so the meta before that record must
+    /// still come out of the log, and the log must stay as it is.
+    #[test]
+    fn list_keeps_the_meta_before_a_torn_trailing_record() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.title = CRASHED_TITLE.into();
+        session.updated_at = CRASHED_SESSION_TIME;
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+        let torn = format!("{{\"t\":\"meta\",\"title\":\"{TORN_TITLE}");
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(torn.as_bytes()).unwrap();
+
+        let list = TestSession::list_in("/project", dir).unwrap();
+
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, CRASHED_TITLE);
+        assert_eq!(list[0].updated_at, CRASHED_SESSION_TIME);
+        assert!(
+            fs::read_to_string(&path).unwrap().ends_with(&torn),
+            "scanning must not rewrite the log"
+        );
+    }
+
+    #[test]
+    fn rewrite_sweeps_legacy_files_once() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let session: TestSession = Session::new("m", "/project");
+        let claim = claim_for(dir, &session);
+
+        for _ in 0..REWRITES_PER_SCAN {
+            SessionLog::rewrite(dir, &claim, &session).unwrap();
+        }
+
+        assert_eq!(legacy_scans(dir), 1);
+    }
+
+    /// The read-only index reads the same headers the picker already cached,
+    /// instead of every transcript again.
+    #[test]
+    fn session_files_serve_cached_headers() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join(SESSIONS_DIR);
+        fs::create_dir_all(&dir).unwrap();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.save_to(&claim_for(&dir, &session), &dir).unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        session_files(&storage).unwrap();
+
+        tamper_cached_title(&dir, session.id);
+
+        let files = session_files(&storage).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].summary.title, TAMPERED_TITLE);
     }
 
     fn save_with_time(session: &mut TestSession, dir: &Path, time: u64) {
