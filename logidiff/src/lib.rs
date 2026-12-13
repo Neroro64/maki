@@ -35,7 +35,7 @@ pub fn review_with_cache_status(
 ) -> Result<(ui::App, CacheStatus)> {
     let review = load_review(repo, base, head, true)?;
     let mut app = ui::App::new(review.analysis, review.roots, true);
-    app.flash = Some(match review.cache_status {
+    app.set_flash(match review.cache_status {
         CacheStatus::Hit => format!("reviewing {} → {} (cached)", review.base, review.head),
         CacheStatus::Miss => format!("reviewing {} → {}", review.base, review.head),
     });

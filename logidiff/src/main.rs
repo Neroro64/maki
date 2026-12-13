@@ -284,7 +284,7 @@ fn main() -> Result<()> {
 
     // TUI
     let mut app = ui::App::new(a, roots, !args.no_focus);
-    app.flash = Some(format!("reviewing {base} → {head_label}"));
+    app.set_flash(format!("reviewing {base} → {head_label}"));
     ui::run(&mut app)?;
     Ok(())
 }

@@ -16,8 +16,21 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::ops::Range;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
+
+/// How long a status flash stays in the footer. Matches Maki's default
+/// `ui.flash_duration_ms` so the two shells feel the same.
+const FLASH_TTL: Duration = Duration::from_millis(1500);
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Diff lines whose flattened text was built to look for a detail-search match.
+#[cfg(test)]
+static SCANNED_LINES: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Tree,
@@ -68,6 +81,7 @@ pub struct App {
     pub palette: DiffPalette,
     pub quit: bool,
     pub flash: Option<String>,
+    flash_deadline: Option<Instant>,
     /// Incremental call-tree search query (matched against names and files).
     pub search_query: String,
     /// True while search text is being typed.
@@ -90,6 +104,11 @@ pub struct App {
     pub annotations: Vec<AnnotationMarker>,
     last_detail_key: Option<String>,
     detail_cache: HashMap<String, CachedDetail>,
+    /// Bumped by every `update_detail`, so caches keyed on the diff body know when it moved.
+    detail_generation: u64,
+    detail_matches: Vec<usize>,
+    /// Query and diff generation `detail_matches` was computed for.
+    detail_matches_key: Option<(String, u64)>,
 }
 
 impl App {
@@ -118,6 +137,7 @@ impl App {
             palette: DiffPalette::default(),
             quit: false,
             flash: None,
+            flash_deadline: None,
             search_query: String::new(),
             search_active: false,
             search_matches: Vec::new(),
@@ -132,6 +152,9 @@ impl App {
             annotations: vec![],
             last_detail_key: None,
             detail_cache: HashMap::new(),
+            detail_generation: 0,
+            detail_matches: Vec::new(),
+            detail_matches_key: None,
         };
         warmup_paths(app.a.nodes.values().map(|n| n.file.as_str()));
         app.expand_to_changes();
@@ -307,8 +330,21 @@ impl App {
         self.rows.get(self.sel).map(|r| &r.key)
     }
 
+    /// Show `msg` in the footer for `FLASH_TTL`.
+    pub fn set_flash(&mut self, msg: impl Into<String>) {
+        self.flash = Some(msg.into());
+        self.flash_deadline = Some(Instant::now() + FLASH_TTL);
+    }
+
+    /// Drop the flash that is up, if any.
+    fn clear_flash(&mut self) {
+        self.flash = None;
+        self.flash_deadline = None;
+    }
+
     /// Recompute the detail pane for the current selection.
     pub fn update_detail(&mut self) {
+        self.detail_generation += 1;
         let current_key = self.selected_key().cloned();
         if current_key != self.last_detail_key {
             self.expanded_gaps.clear();
@@ -848,10 +884,10 @@ impl App {
         if let Some(c) = saved_cursor {
             self.select_detail(c);
         }
-        self.flash = Some(if self.expand_all_gaps {
-            "diff: expanded all unchanged lines".into()
+        self.set_flash(if self.expand_all_gaps {
+            "diff: expanded all unchanged lines"
         } else {
-            "diff: collapsed unchanged sections".into()
+            "diff: collapsed unchanged sections"
         });
     }
 
@@ -1110,26 +1146,26 @@ impl App {
             KeyCode::Char('f') => {
                 self.focus_mode = !self.focus_mode;
                 self.rebuild();
-                self.flash = Some(if self.focus_mode {
-                    "focus: changes only".into()
+                self.set_flash(if self.focus_mode {
+                    "focus: changes only"
                 } else {
-                    "focus: full subtree".into()
+                    "focus: full subtree"
                 });
             }
             KeyCode::Char('e') => {
                 self.reset_default_expansion();
                 self.rebuild();
-                self.flash = Some("collapsed to roots".into());
+                self.set_flash("collapsed to roots");
             }
             KeyCode::Char('E') => {
                 self.collapse_all();
                 self.rebuild();
-                self.flash = Some("collapsed all".into());
+                self.set_flash("collapsed all");
             }
             KeyCode::Char('X') => {
                 self.expand_all();
                 self.rebuild();
-                self.flash = Some("expanded all".into());
+                self.set_flash("expanded all");
             }
             KeyCode::Char('x') => {
                 if let Some(base) = self.rows.get(self.sel) {
@@ -1174,7 +1210,7 @@ impl App {
                         }
                     }
                     self.rebuild_preserving(Some(&root_id));
-                    self.flash = Some("expanded subtree".into());
+                    self.set_flash("expanded subtree");
                 }
             }
             _ => {}
@@ -1238,11 +1274,12 @@ impl App {
         self.search_matches.clear();
         self.search_universe.clear();
         self.search_universe_focus = None;
+        self.clear_flash();
     }
 
     fn cycle_search(&mut self, forward: bool) {
         if self.search_query.is_empty() {
-            self.flash = Some("press / to search".into());
+            self.set_flash("press / to search");
             return;
         }
         if self.search_matches.is_empty() {
@@ -1250,7 +1287,7 @@ impl App {
         }
         let total = self.search_matches.len();
         if total == 0 {
-            self.flash = Some(format!("no tree row matches '{}'", self.search_query));
+            self.set_flash(format!("no tree row matches '{}'", self.search_query));
             return;
         }
         self.search_index = if forward {
@@ -1281,7 +1318,7 @@ impl App {
         self.rebuild_preserving(Some(&id));
         self.focus = Focus::Tree;
         self.detail_scroll = 0;
-        self.flash = Some(format!(
+        self.set_flash(format!(
             "search '{}' · {}/{} match{}",
             self.search_query,
             self.search_index + 1,
@@ -1306,7 +1343,7 @@ impl App {
             KeyCode::Char(ch)
                 if !key
                     .modifiers
-                    .contains(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.search_query.push(ch);
                 self.follow_first_match();
@@ -1315,42 +1352,52 @@ impl App {
         }
     }
 
-    pub fn detail_match_rows(&self) -> Vec<usize> {
-        let query = self.detail_query.to_ascii_lowercase();
-        self.detail
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| line_matches(line, &query))
-            .map(|(row, _)| row)
-            .collect()
+    /// Diff pane rows matching `detail_query`, recounted only when the query or the diff changed.
+    pub fn detail_match_rows(&mut self) -> &[usize] {
+        let fresh = self
+            .detail_matches_key
+            .as_ref()
+            .is_some_and(|(query, generation)| {
+                *query == self.detail_query && *generation == self.detail_generation
+            });
+        if !fresh {
+            let query = self.detail_query.to_ascii_lowercase();
+            self.detail_matches = self
+                .detail
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line_matches(line, &query))
+                .map(|(row, _)| row)
+                .collect();
+            self.detail_matches_key = Some((self.detail_query.clone(), self.detail_generation));
+        }
+        &self.detail_matches
     }
 
     fn cycle_detail_search(&mut self, forward: bool) {
         if self.detail_query.is_empty() {
-            self.flash = Some("press / to search the diff".into());
+            self.set_flash("press / to search the diff");
             return;
         }
-        let matches = self.detail_match_rows();
         let cursor = self.detail_cursor.unwrap_or(self.detail_scroll);
-        let index = if forward {
-            matches.iter().position(|&row| row > cursor).unwrap_or(0)
-        } else {
-            matches
-                .iter()
-                .rposition(|&row| row < cursor)
-                .unwrap_or(matches.len().saturating_sub(1))
+        let (target, index, total) = {
+            let matches = self.detail_match_rows();
+            let index = if forward {
+                matches.iter().position(|&row| row > cursor).unwrap_or(0)
+            } else {
+                matches
+                    .iter()
+                    .rposition(|&row| row < cursor)
+                    .unwrap_or(matches.len().saturating_sub(1))
+            };
+            (matches.get(index).copied(), index, matches.len())
         };
-        let Some(&target) = matches.get(index) else {
-            self.flash = Some(format!("no diff line matches '{}'", self.detail_query));
+        let Some(target) = target else {
+            self.set_flash(format!("no diff line matches '{}'", self.detail_query));
             return;
         };
         self.select_detail(target);
-        self.flash = Some(format!(
-            "/{} · {}/{}",
-            self.detail_query,
-            index + 1,
-            matches.len()
-        ));
+        self.set_flash(format!("/{} · {}/{}", self.detail_query, index + 1, total));
     }
 
     fn handle_detail_search_key(&mut self, key: KeyEvent) {
@@ -1358,6 +1405,7 @@ impl App {
             KeyCode::Esc => {
                 self.detail_query.clear();
                 self.detail_search_active = false;
+                self.clear_flash();
             }
             KeyCode::Enter => {
                 self.detail_search_active = false;
@@ -1369,7 +1417,7 @@ impl App {
             KeyCode::Char(ch)
                 if !key
                     .modifiers
-                    .contains(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 self.detail_query.push(ch);
             }
@@ -1379,6 +1427,36 @@ impl App {
 
     fn max_detail_scroll(&self) -> usize {
         self.detail.len().saturating_sub(self.detail_viewport)
+    }
+
+    /// Move the focused pane by `rows` (`Down`/`Up` steps, negative scrolls up) and
+    /// rebuild the diff once, so a wheel gesture costs one rebuild instead of one per row.
+    pub fn scroll_rows(&mut self, rows: i32) {
+        if rows == 0 {
+            return;
+        }
+        let step = rows as isize;
+        if self.focus == Focus::Detail {
+            match self.detail_cursor {
+                Some(cursor) => self.select_detail(cursor.saturating_add_signed(step)),
+                None => {
+                    self.detail_scroll = self
+                        .detail_scroll
+                        .saturating_add_signed(step)
+                        .min(self.max_detail_scroll());
+                }
+            }
+            return;
+        }
+        let Some(last) = self.rows.len().checked_sub(1) else {
+            return;
+        };
+        let target = self.sel.saturating_add_signed(step).min(last);
+        if target != self.sel {
+            self.sel = target;
+            self.detail_scroll = 0;
+            self.update_detail();
+        }
     }
 }
 
@@ -1400,34 +1478,53 @@ fn line_matches(line: &Line, ascii_lower_query: &str) -> bool {
         .contains(ascii_lower_query)
 }
 
-fn highlight_matches<'a>(line: &'a Line<'a>, ascii_lower_query: &str) -> Line<'a> {
-    let text = line.to_string().to_ascii_lowercase();
+/// Append `line`'s spans to `out`, painting every occurrence of the already
+/// lowercased `ascii_lower_query` yellow and patching the rest with `patch`.
+/// Borrows from `line`, so a line without a match costs no span allocation.
+fn push_highlighted<'a>(
+    out: &mut Vec<Span<'a>>,
+    line: &'a Line<'a>,
+    ascii_lower_query: &str,
+    patch: Style,
+) {
+    let plain = || {
+        line.spans
+            .iter()
+            .map(|s| Span::styled(s.content.as_ref(), s.style.patch(patch)))
+    };
+    if ascii_lower_query.is_empty() {
+        out.extend(plain());
+        return;
+    }
+    #[cfg(test)]
+    SCANNED_LINES.fetch_add(1, Ordering::Relaxed);
+    let mut text = line.to_string();
+    text.make_ascii_lowercase();
+    if !text.contains(ascii_lower_query) {
+        out.extend(plain());
+        return;
+    }
     let mut hit = vec![false; text.len()];
     for (start, _) in text.match_indices(ascii_lower_query) {
         hit[start..start + ascii_lower_query.len()].fill(true);
     }
-    let mut spans = Vec::with_capacity(line.spans.len());
     let mut offset = 0;
     for span in &line.spans {
         let content = span.content.as_ref();
+        let style = span.style.patch(patch);
         let mut piece_start = 0;
         let mut piece_hit = false;
         for (index, _) in content.char_indices() {
             let is_hit = hit[offset + index];
             if index > 0 && is_hit != piece_hit {
-                spans.push(styled_piece(
-                    &content[piece_start..index],
-                    span.style,
-                    piece_hit,
-                ));
+                out.push(styled_piece(&content[piece_start..index], style, piece_hit));
                 piece_start = index;
             }
             piece_hit = is_hit;
         }
-        spans.push(styled_piece(&content[piece_start..], span.style, piece_hit));
+        out.push(styled_piece(&content[piece_start..], style, piece_hit));
         offset += content.len();
     }
-    Line::from(spans)
 }
 
 fn styled_piece(text: &str, style: Style, hit: bool) -> Span<'_> {
@@ -1479,6 +1576,19 @@ fn status_color(s: Status) -> Color {
     }
 }
 
+/// Rows the tree list can draw: whatever the previous offset showed and wherever the
+/// cursor is, padded by a viewport on both sides so ratatui's own scroll adjustment
+/// always lands inside.
+fn tree_window(offset: usize, sel: usize, viewport: usize, len: usize) -> Range<usize> {
+    let start = offset.min(sel).saturating_sub(viewport);
+    let end = offset
+        .max(sel)
+        .saturating_add(viewport)
+        .saturating_add(1)
+        .min(len);
+    start..end
+}
+
 pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let root = ratatui::layout::Layout::default()
         .direction(Direction::Vertical)
@@ -1517,16 +1627,36 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
         .split(root[1]);
 
     // left: tree
+    let tree_block = Block::default()
+        .borders(Borders::ALL)
+        .title(" call tree (DFS from entry points) ")
+        .border_style(if app.focus == Focus::Tree {
+            Style::default().fg(Color::Blue)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        });
+    app.tree_viewport = usize::from(tree_block.inner(main[0]).height).max(1);
+    let window = tree_window(
+        app.tree_state.offset(),
+        app.sel,
+        app.tree_viewport,
+        app.rows.len(),
+    );
     let hits: HashSet<&str> = app.search_matches.iter().map(String::as_str).collect();
     let mut tree_note_counts: HashMap<&str, usize> = HashMap::new();
     for marker in &app.annotations {
-        *tree_note_counts.entry(marker.node_key.as_str()).or_insert(0) += 1;
+        *tree_note_counts
+            .entry(marker.node_key.as_str())
+            .or_insert(0) += 1;
     }
     let items: Vec<ListItem> = app
         .rows
         .iter()
         .enumerate()
         .map(|(i, r)| {
+            if !window.contains(&i) {
+                return ListItem::new("");
+            }
             let sel = i == app.sel && app.focus == Focus::Tree;
             let matched = hits.contains(r.id.as_str());
             let indent = "  ".repeat(r.depth);
@@ -1662,15 +1792,6 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
         })
         .collect();
 
-    let tree_block = Block::default()
-        .borders(Borders::ALL)
-        .title(" call tree (DFS from entry points) ")
-        .border_style(if app.focus == Focus::Tree {
-            Style::default().fg(Color::Blue)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        });
-    app.tree_viewport = usize::from(tree_block.inner(main[0]).height).max(1);
     app.tree_state.select(Some(app.sel));
     let list = List::new(items)
         .block(tree_block)
@@ -1737,7 +1858,6 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
                     .get(row)
                     .and_then(Option::as_ref)
                     .is_some_and(|a| current_markers.iter().any(|m| marker_matches_anchor(m, a)));
-            let line = highlight_matches(line, &query);
             let mut spans = Vec::with_capacity(line.spans.len() + 2);
             if any_annotated_row {
                 spans.push(if is_annotated {
@@ -1746,16 +1866,12 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
                     Span::raw("  ")
                 });
             }
-            for span in line.spans {
-                spans.push(Span::styled(
-                    span.content,
-                    if selected {
-                        span.style.add_modifier(Modifier::REVERSED)
-                    } else {
-                        span.style
-                    },
-                ));
-            }
+            let patch = if selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            push_highlighted(&mut spans, line, &query, patch);
             if let Some(labels) = labels_by_row.get(&row) {
                 for label in labels {
                     spans.push(Span::styled(format!("  [{label}]"), marker_style));
@@ -1770,8 +1886,15 @@ pub fn draw(f: &mut ratatui::Frame, app: &mut App) {
     f.render_widget(para, main[1]);
 
     // footer
-    let flash = app.flash.take();
-    let help = if let Some(msg) = flash {
+    if app.flash.is_some() {
+        let deadline = *app
+            .flash_deadline
+            .get_or_insert_with(|| Instant::now() + FLASH_TTL);
+        if Instant::now() >= deadline {
+            app.clear_flash();
+        }
+    }
+    let help = if let Some(msg) = &app.flash {
         format!(" {msg}")
     } else if app.detail_search_active
         || (app.focus == Focus::Detail && !app.detail_query.is_empty())
@@ -2930,6 +3053,10 @@ fn steady() { let s = 1; }\n";
         }
     }
 
+    fn expire_flash(app: &mut App) {
+        app.flash_deadline = Some(Instant::now() - FLASH_TTL);
+    }
+
     fn selected_key(app: &App) -> String {
         app.rows[app.sel].key.clone()
     }
@@ -3000,6 +3127,7 @@ fn steady() { let s = 1; }\n";
                 .contains(Modifier::UNDERLINED)),
             "unmatched rows keep their style"
         );
+        expire_flash(&mut app);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         let footer: String = (0..width)
@@ -3026,7 +3154,7 @@ fn steady() { let s = 1; }\n";
         app.handle_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         app.handle_key(KeyCode::Tab);
         type_detail_search(&mut app, "let x");
-        let matches = app.detail_match_rows();
+        let matches = app.detail_match_rows().to_vec();
         assert!(matches.len() >= 2, "{matches:?}");
         assert_eq!(app.detail_cursor, Some(matches[0]));
         app.handle_key(KeyCode::Char('n'));
@@ -3064,6 +3192,7 @@ fn steady() { let s = 1; }\n";
         for ch in "let x".chars() {
             app.handle_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
+        expire_flash(&mut app);
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         let (width, height) = (buffer.area.width, buffer.area.height);
@@ -4006,5 +4135,281 @@ fn clean_leaf() {}
         assert!(all_keys.iter().any(|k| k.ends_with("::newly_added")));
         assert!(all_keys.iter().any(|k| k.ends_with("::clean_branch")));
         assert!(all_keys.iter().any(|k| k.ends_with("::clean_leaf")));
+    }
+    const FLASH_SAMPLE: &str = "focus: changes only";
+    const GUARD_CHAR: char = 'z';
+    const LINE_BODY: &str = "let x = 1;";
+    const LINE_TAIL: &str = " tail";
+    const CROSS_SPAN_QUERY: &str = "1; ta";
+    const ABSENT_QUERY: &str = "nowhere";
+    const CACHE_BASE: &str = "fn target() { alpha(); beta(); }\n\
+fn alpha() { let x = 1; }\n\
+fn beta() { let y = 2; }\n";
+
+    fn footer_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let (width, height) = (buffer.area.width, buffer.area.height);
+        (0..width)
+            .map(|x| buffer[(x, height - 1)].symbol())
+            .collect()
+    }
+
+    fn sample_line() -> Line<'static> {
+        Line::from(vec![
+            Span::raw(LINE_BODY),
+            Span::styled(LINE_TAIL, Style::default().fg(Color::Red)),
+        ])
+    }
+
+    fn painted(spans: &[Span<'_>]) -> String {
+        spans
+            .iter()
+            .filter(|span| span.style.bg == Some(Color::Yellow))
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn flash_survives_a_redraw_without_a_state_change() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = target_app(analyze(
+            "fn target() { let x = 1; }",
+            "fn target() { let x = 2; }",
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        app.handle_key(KeyCode::Char('f'));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let first = footer_text(&terminal);
+        assert!(first.contains(FLASH_SAMPLE), "{first}");
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(footer_text(&terminal), first);
+    }
+
+    #[test]
+    fn flash_is_dropped_once_its_time_is_up() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = target_app(analyze(
+            "fn target() { let x = 1; }",
+            "fn target() { let x = 2; }",
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        app.set_flash(FLASH_SAMPLE);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(footer_text(&terminal).contains(FLASH_SAMPLE));
+        expire_flash(&mut app);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(app.flash.is_none());
+        assert!(!footer_text(&terminal).contains(FLASH_SAMPLE));
+    }
+
+    #[test]
+    fn draw_never_rebuilds_the_diff_body() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = target_app(analyze(
+            "fn target() { let x = 1; }",
+            "fn target() { let x = 2; }",
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let generation = app.detail_generation;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(
+            app.detail_generation, generation,
+            "a repaint must not re-highlight the diff"
+        );
+    }
+
+    #[test_case(KeyModifiers::NONE, true; "no_modifier_is_text")]
+    #[test_case(KeyModifiers::SHIFT, true; "shift_is_text")]
+    #[test_case(KeyModifiers::CONTROL, false; "ctrl_is_not_text")]
+    #[test_case(KeyModifiers::ALT, false; "alt_is_not_text")]
+    #[test_case(KeyModifiers::CONTROL | KeyModifiers::ALT, false; "ctrl_alt_is_not_text")]
+    fn search_guards_skip_ctrl_and_alt(modifiers: KeyModifiers, typed: bool) {
+        let expected = if typed {
+            GUARD_CHAR.to_string()
+        } else {
+            String::new()
+        };
+        let mut tree = search_app();
+        tree.handle_key(KeyCode::Char('/'));
+        tree.handle_event(KeyEvent::new(KeyCode::Char(GUARD_CHAR), modifiers));
+        assert_eq!(tree.search_query, expected, "tree search");
+
+        let mut diff = search_app();
+        diff.handle_key(KeyCode::Tab);
+        diff.handle_key(KeyCode::Char('/'));
+        diff.handle_event(KeyEvent::new(KeyCode::Char(GUARD_CHAR), modifiers));
+        assert_eq!(diff.detail_query, expected, "diff search");
+    }
+
+    #[test_case(""; "empty_query")]
+    #[test_case(ABSENT_QUERY; "no_match")]
+    fn lines_without_a_match_keep_their_spans(query: &str) {
+        let line = sample_line();
+        let mut spans = Vec::new();
+        push_highlighted(&mut spans, &line, query, Style::default());
+        assert_eq!(spans.len(), line.spans.len(), "no per-character pieces");
+        assert_eq!(spans[0].content.as_ref(), LINE_BODY);
+        assert_eq!(spans[1].style, Style::default().fg(Color::Red));
+        assert_eq!(painted(&spans), "");
+    }
+
+    #[test]
+    fn draw_without_a_detail_query_never_scans_diff_lines() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = target_app(analyze(
+            "fn target() { let x = 1; }",
+            "fn target() { let x = 2; }",
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let before = SCANNED_LINES.load(Ordering::Relaxed);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(
+            SCANNED_LINES.load(Ordering::Relaxed),
+            before,
+            "a repaint without a query must not scan a line"
+        );
+        app.detail_query = "let x".into();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(
+            SCANNED_LINES.load(Ordering::Relaxed) > before,
+            "a live query scans the visible lines"
+        );
+    }
+
+    #[test]
+    fn highlight_paints_matches_that_cross_spans() {
+        let line = sample_line();
+        let mut spans = Vec::new();
+        push_highlighted(&mut spans, &line, CROSS_SPAN_QUERY, Style::default());
+        assert_eq!(painted(&spans), CROSS_SPAN_QUERY);
+    }
+
+    #[test]
+    fn detail_match_rows_follow_the_query_and_the_selection() {
+        let head = CACHE_BASE.replace("let x = 1", "let x = 5");
+        let a = analyze(CACHE_BASE, &head);
+        let roots = vec![analysis::node_key("src/lib.rs", "target")];
+        let mut app = App::new(a, roots, false);
+        let row_of = |app: &App, name: &str| {
+            app.rows
+                .iter()
+                .position(|r| r.key == analysis::node_key("src/lib.rs", name))
+                .expect(name)
+        };
+        app.detail_query = "let x".into();
+        app.sel = row_of(&app, "alpha");
+        app.update_detail();
+        assert!(!app.detail_match_rows().is_empty());
+        app.sel = row_of(&app, "beta");
+        app.update_detail();
+        assert!(
+            app.detail_match_rows().is_empty(),
+            "cached rows follow the selected diff"
+        );
+        app.detail_query = "let y".into();
+        assert!(
+            !app.detail_match_rows().is_empty(),
+            "cached rows follow the query"
+        );
+    }
+
+    #[test]
+    fn batched_scroll_equals_single_steps() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut batched = search_app();
+        let mut stepped = search_app();
+        let mut batched_term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut stepped_term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        batched_term.draw(|f| draw(f, &mut batched)).unwrap();
+        stepped_term.draw(|f| draw(f, &mut stepped)).unwrap();
+
+        let before = batched.detail_generation;
+        batched.scroll_rows(3);
+        for _ in 0..3 {
+            stepped.handle_key(KeyCode::Down);
+        }
+        assert_eq!(batched.sel, stepped.sel);
+        assert_eq!(
+            batched.detail_generation,
+            before + 1,
+            "one rebuild per gesture"
+        );
+        batched_term.draw(|f| draw(f, &mut batched)).unwrap();
+        stepped_term.draw(|f| draw(f, &mut stepped)).unwrap();
+        assert_eq!(
+            batched_term.backend().buffer(),
+            stepped_term.backend().buffer()
+        );
+
+        batched.focus = Focus::Detail;
+        stepped.focus = Focus::Detail;
+        batched.select_detail(0);
+        stepped.select_detail(0);
+        batched.scroll_rows(2);
+        for _ in 0..2 {
+            stepped.handle_key(KeyCode::Down);
+        }
+        batched_term.draw(|f| draw(f, &mut batched)).unwrap();
+        stepped_term.draw(|f| draw(f, &mut stepped)).unwrap();
+        assert_eq!(batched.detail_scroll, stepped.detail_scroll);
+        assert_eq!(
+            batched_term.backend().buffer(),
+            stepped_term.backend().buffer()
+        );
+    }
+
+    #[test]
+    fn tree_window_covers_the_cursor_and_the_previous_offset() {
+        let viewport = 14;
+        let window = tree_window(120, 122, viewport, 200);
+        assert!(window.contains(&120) && window.contains(&122));
+        assert!(
+            window.len() <= viewport * 2 + (122 - 120) + 1,
+            "one viewport on each side of the cursor/offset spread"
+        );
+        let tail = tree_window(195, 199, viewport, 200);
+        assert_eq!(tail.end, 200);
+        assert!(tail.contains(&195) && tail.contains(&199));
+    }
+
+    #[test]
+    fn long_tree_still_draws_its_tail_rows() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut head = String::new();
+        for i in 0..200 {
+            head.push_str(&format!("pub fn fn_{i:03}() -> usize {{ {i} }}\n"));
+        }
+        let a = analysis::analyze(&analysis::Inputs {
+            files: vec![("src/lib.rs".into(), None, Some(head))],
+            extra_head: vec![],
+            include_tests: false,
+        });
+        let roots = a.entry_points.clone();
+        let mut app = App::new(a, roots, false);
+        assert!(
+            app.rows.len() > 100,
+            "the tree needs more rows than a window"
+        );
+        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        app.handle_key(KeyCode::End);
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let drawn: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            app.tree_state.offset() > 100,
+            "the list scrolled to the tail"
+        );
+        assert!(drawn.contains("fn_198"), "rows above the cursor are drawn");
+        assert!(!drawn.contains("fn_000"), "rows outside the window are not");
     }
 }
