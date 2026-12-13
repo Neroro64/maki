@@ -3,7 +3,7 @@ local DEFAULT_FORMAT = "markdown"
 local SKIP_TAGS = { "script", "style", "noscript" }
 local MARKDOWN_SKIP_TAGS = { "script", "style", "noscript", "iframe", "object", "svg", "template" }
 local CONTENT_ROOT_TAGS = { "main" }
-local PROSE_TYPES = { "text/html", "text/markdown", "text/plain" }
+local PROSE_TYPES = { ["text/html"] = true, ["text/markdown"] = true, ["text/plain"] = true }
 -- `read` cuts a line at 500 bytes by default, and a paragraph is one line.
 local WRAP_BYTES = 400
 local UTF8_CONTINUATION = "^[\128-\191]"
@@ -47,13 +47,13 @@ local function web_view_opts(ctx)
   return { max_lines = (tol and tol.web) or 3, keep = "head" }
 end
 
-local function is_prose(content_type: string): boolean
-  for _, prose_type in ipairs(PROSE_TYPES) do
-    if content_type:find(prose_type, 1, true) then
-      return true
-    end
-  end
-  return false
+local function normalized_media_type(content_type: string): string
+  local media_type = content_type:match("^%s*([^;%s]+)") or ""
+  return media_type:lower()
+end
+
+local function is_prose(media_type: string): boolean
+  return PROSE_TYPES[media_type] == true
 end
 
 type Heading = { level: number, entry: string }
@@ -207,7 +207,8 @@ maki.api.register_tool({
     end
 
     local ct = resp.content_type or ""
-    if ct:find("^image/") and not ct:find("svg") then
+    local media_type = normalized_media_type(ct)
+    if media_type:find("^image/") and not media_type:find("svg") then
       return { llm_output = "error: image content cannot be displayed as text", is_error = true }
     end
     -- Text never has NUL, PDFs and zips almost always do. The model can act on this error,
@@ -218,7 +219,7 @@ maki.api.register_tool({
 
     -- Decode before truncating, so the cut counts final bytes and not legacy ones that triple.
     local body = maki.text.to_utf8(resp.body)
-    local is_html = ct:find("text/html") ~= nil
+    local is_html = media_type == "text/html"
 
     if fmt == "markdown" and is_html then
       local converted =
@@ -231,7 +232,7 @@ maki.api.register_tool({
 
     local llm_output
     local inline_bytes = max_bytes and math.min(max_bytes, opts.max_inline_bytes)
-    if inline_bytes and #body > inline_bytes and fmt ~= "html" and is_prose(ct) then
+    if inline_bytes and #body > inline_bytes and fmt ~= "html" and is_prose(media_type) then
       local save_err
       llm_output, save_err = save_page(ctx, body, max_lines, inline_bytes)
       if not llm_output then

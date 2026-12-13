@@ -6446,6 +6446,7 @@ mod tests {
     use super::*;
     use crate::api::card::OwedPaints;
     use crate::api::card::test_support::busy_painter;
+    use crate::api::pwsh::{test_support as pwsh_support, with_pwsh};
     use crate::api::tool::ToolCallReply;
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     use crate::jobs::JobSpec;
@@ -6565,6 +6566,7 @@ mod tests {
     const SLEEPING_JOB: &str = "sleep 600";
     const TEST_PLUGIN: &str = "test-plugin";
     const DEPTH_SEAM: &str = "seam";
+    const TEST_SESSION: &str = "01965087-4c71-7f00-8000-0000000000ff";
 
     /// Every type Lua can own whose `Drop` gives something back.
     enum LuaOwned {
@@ -6575,6 +6577,7 @@ mod tests {
         Waiting,
         HighlightWait,
         Painter,
+        PwshCall,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6601,6 +6604,7 @@ mod tests {
     #[test_case(LuaOwned::Waiting ; "waiting")]
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
     #[test_case(LuaOwned::Painter ; "painter")]
+    #[test_case(LuaOwned::PwshCall ; "pwsh_call")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6699,6 +6703,19 @@ mod tests {
                 );
                 owed.paint();
                 assert_eq!(changes.load(Ordering::SeqCst), 1, "the frame still lands");
+            }
+            LuaOwned::PwshCall => {
+                let (session, _lines) = pwsh_support::session(Box::new(std::io::sink()));
+                with_pwsh(&lua, |store| {
+                    pwsh_support::adopt(store, TEST_SESSION, Arc::clone(&session));
+                });
+
+                drop_in_collector(&lua, pwsh_support::call(session));
+
+                assert!(
+                    !pwsh_support::has_session(&lua, TEST_SESSION),
+                    "the next store access must kill the session the guard abandoned"
+                );
             }
             LuaOwned::HighlightWait => {
                 let mut cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);

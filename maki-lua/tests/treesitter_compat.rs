@@ -309,6 +309,30 @@ parser:destroy()
 }
 
 #[test]
+fn parse_stays_lazy_and_can_reparse_after_destroy() {
+    let (_reg, host) = setup();
+    let src = format!(
+        r#"
+local source = [==[{RUST_SOURCE}]==]
+local parser = maki.treesitter.get_parser(source, "rust")
+
+assert(#parser:trees() == 0, "get_parser must not parse")
+
+local trees = parser:parse()
+assert(#trees == 1 and trees[1] ~= nil)
+assert(#parser:trees() == 1)
+
+parser:destroy()
+assert(#parser:trees() == 0, "destroy must drop the cached tree")
+
+local reparsed = parser:parse()
+assert(reparsed[1] ~= nil, "parse after destroy must reparse")
+"#
+    );
+    run_lua(&host, "lazy_parse", &src);
+}
+
+#[test]
 fn language_module() {
     let (_reg, host) = setup();
     run_lua(

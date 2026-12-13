@@ -462,11 +462,11 @@ local function handler(input, ctx)
         if t.workflow_only then
           return maki.agent.call_tool(ctx, name, tool_input)
         end
-        -- The script clock stops while a tool call is awaited, so an explicit
-        -- longer timeout on the call has to win over the script budget.
+        -- The script clock stops while a tool call is awaited, so the call keeps
+        -- its own timeout: only the call's own `timeout` bounds it.
         local explicit = type(tool_input) == "table" and tonumber(tool_input.timeout) or nil
-        local deadline = math.max(timeout, explicit or 0)
-        return maki.agent.call_tool(ctx, name, tool_input, { timeout = deadline })
+        local call_opts = explicit and explicit > 0 and { timeout = explicit } or nil
+        return maki.agent.call_tool(ctx, name, tool_input, call_opts)
       end
     end
   end

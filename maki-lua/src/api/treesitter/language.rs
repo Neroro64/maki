@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Table, Value as LuaValue};
@@ -7,6 +7,10 @@ use mlua::{Lua, Table, Value as LuaValue};
 use crate::api::util::pair::{Pair, err_pair};
 use crate::language::Language;
 
+static REGISTRY: LazyLock<Arc<Mutex<LangRegistry>>> =
+    LazyLock::new(|| Arc::new(Mutex::new(LangRegistry::default())));
+
+#[derive(Default)]
 struct LangRegistry {
     lang_to_filetypes: HashMap<String, Vec<String>>,
     filetype_to_lang: HashMap<String, String>,
@@ -122,14 +126,19 @@ fn get_filetypes(
     #[ctx] reg: Arc<Mutex<LangRegistry>>,
     lang: String,
 ) -> mlua::Result<Table> {
-    let guard = reg
-        .lock()
-        .map_err(|_| mlua::Error::runtime("language registry lock poisoned"))?;
+    let filetypes = {
+        let guard = reg
+            .lock()
+            .map_err(|_| mlua::Error::runtime("language registry lock poisoned"))?;
+        guard
+            .lang_to_filetypes
+            .get(&lang)
+            .cloned()
+            .unwrap_or_default()
+    };
     let tbl = lua.create_table()?;
-    if let Some(fts) = guard.lang_to_filetypes.get(&lang) {
-        for (i, ft) in fts.iter().enumerate() {
-            tbl.raw_set(i + 1, ft.as_str())?;
-        }
+    for (i, ft) in filetypes.iter().enumerate() {
+        tbl.raw_set(i + 1, ft.as_str())?;
     }
     Ok(tbl)
 }
@@ -193,11 +202,30 @@ lua_table! {
 }
 
 pub(crate) fn create_language_module(lua: &Lua) -> mlua::Result<Table> {
-    let reg = Arc::new(Mutex::new(LangRegistry {
-        lang_to_filetypes: HashMap::new(),
-        filetype_to_lang: HashMap::new(),
-    }));
     let t = lua.create_table()?;
-    language_fns(&t, lua, reg)?;
+    language_fns(&t, lua, Arc::clone(&REGISTRY))?;
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use mlua::Function;
+
+    use super::*;
+
+    const LANG: &str = "shared-registry-lang";
+    const FILETYPE: &str = "shared-registry-ft";
+
+    #[test]
+    fn registry_is_shared_between_lua_vms() {
+        let first = Lua::new();
+        let second = Lua::new();
+        let registered = create_language_module(&first).unwrap();
+        let seen = create_language_module(&second).unwrap();
+        let register: Function = registered.get("register").unwrap();
+        register.call::<()>((LANG, FILETYPE)).unwrap();
+        let get_filetypes: Function = seen.get("get_filetypes").unwrap();
+        let filetypes: Table = get_filetypes.call(LANG).unwrap();
+        assert_eq!(filetypes.raw_get::<String>(1).unwrap(), FILETYPE);
+    }
 }

@@ -181,9 +181,12 @@ local function build_grep_view(entries, ctx)
   end
 
   view:finish()
-
-  apply_grep_highlights(hl_tasks, view)
   view:flush()
+
+  maki.async.run(function()
+    apply_grep_highlights(hl_tasks, view)
+    view:flush()
+  end)
 
   buf:on("click", function()
     view:toggle()
@@ -219,6 +222,15 @@ local function parse_llm_output(text)
     end
   end
   return entries
+end
+
+-- A call sometimes wraps the whole pattern in quotes, though the schema asks for a bare regex.
+local function search_pattern(pattern: string): string
+  local inner = pattern:sub(2, -2)
+  if inner ~= "" and pattern:sub(1, 1) == '"' and pattern:sub(-1) == '"' and inner:sub(-1) ~= "\\" then
+    return inner
+  end
+  return pattern
 end
 
 maki.api.register_prompt_hint({
@@ -261,7 +273,7 @@ maki.api.register_tool({
 
   header = function(input)
     local buf = maki.ui.buf()
-    local pattern = (input.pattern or ""):gsub('"$', "")
+    local pattern = search_pattern(input.pattern or "")
     local spans = { { pattern, "tool" } }
     if input.include then
       spans[#spans + 1] = { " [" .. input.include .. "]", "dim" }
@@ -286,7 +298,7 @@ maki.api.register_tool({
     if not pattern then
       return { llm_output = "error: pattern is required", is_error = true }
     end
-    pattern = pattern:gsub('"$', "")
+    pattern = search_pattern(pattern)
 
     local max_lines, max_bytes = output_limits.resolve(opts, ctx)
 

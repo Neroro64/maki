@@ -9,7 +9,7 @@ use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Result as LuaResult, Table};
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use image::{ImageBuffer, Rgba, RgbaImage};
+use image::{Rgba, RgbaImage};
 
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::Pair;
@@ -155,31 +155,9 @@ fn save_png(img: &RgbaImage, path: &std::path::Path) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-fn bgra_to_rgba(img: &RgbaImage) -> Vec<u8> {
-    img.pixels()
-        .flat_map(|p| [p[2], p[1], p[0], p[3]])
-        .collect()
-}
-
 fn rgba_to_image(width: usize, height: usize, bytes: &[u8]) -> Option<RgbaImage> {
-    if bytes.len() < width * height * 4 {
-        return None;
-    }
-    let mut img = ImageBuffer::new(width as u32, height as u32);
-    for (i, chunk) in bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .take(width * height)
-        .enumerate()
-    {
-        img.put_pixel(
-            (i % width) as u32,
-            (i / width) as u32,
-            Rgba([chunk[2], chunk[1], chunk[0], chunk[3]]),
-        );
-    }
-    Some(img)
+    let len = width.checked_mul(height)?.checked_mul(4)?;
+    RgbaImage::from_raw(width as u32, height as u32, bytes.get(..len)?.to_vec())
 }
 
 /// Capture the desktop to PNG: Windows virtual desktop, X11 root, or Unix portal.
@@ -467,11 +445,10 @@ fn computer_clipboard(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
             Err(e) => return Ok((None, Some(e.to_string()))),
         };
         let (width, height) = loaded.dimensions();
-        let bytes = bgra_to_rgba(&loaded);
         let data = arboard::ImageData {
             width: width as usize,
             height: height as usize,
-            bytes: std::borrow::Cow::Owned(bytes),
+            bytes: std::borrow::Cow::Owned(loaded.into_raw()),
         };
         return match clipboard(|c| c.set_image(data)) {
             Ok(Ok(())) => {
@@ -544,6 +521,8 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    const RED: [u8; 4] = [255, 0, 0, 255];
+
     #[test_case("enter" => Some(Key::Return); "enter")]
     #[test_case("esc" => Some(Key::Escape); "esc")]
     #[test_case("pgup" => Some(Key::PageUp); "pgup")]
@@ -562,12 +541,10 @@ mod tests {
     }
 
     #[test]
-    fn bgra_roundtrip_preserves_channels() {
-        let img = RgbaImage::from_pixel(1, 1, Rgba([10, 20, 30, 255]));
-        let bytes = bgra_to_rgba(&img);
-        assert_eq!(bytes, vec![30, 20, 10, 255]);
-        let back = rgba_to_image(1, 1, &bytes).expect("roundtrip");
-        assert_eq!(back.get_pixel(0, 0).0, [10, 20, 30, 255]);
+    fn rgba_to_image_keeps_the_channel_order() {
+        let img = RgbaImage::from_pixel(1, 1, Rgba(RED));
+        let back = rgba_to_image(1, 1, &img.into_raw()).expect("known pixel");
+        assert_eq!(back.get_pixel(0, 0).0, RED);
     }
 
     #[test]

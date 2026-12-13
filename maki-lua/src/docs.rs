@@ -130,7 +130,7 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::{DocKind, api_docs};
-    use crate::api::{Owner, create_maki_global};
+    use crate::api::{Owner, build_all_namespaces, create_maki_global};
     use crate::plugin_permissions::{PluginPermissions, PluginReach};
     use maki_providers::plugin::DeclAuthority;
 
@@ -149,11 +149,11 @@ mod tests {
             .pairs::<String, Value>()
             .map(|pair| pair.unwrap().0)
             .collect();
-        // `maki.notify` is stashed in the `__index` table (see
+        // `maki.notify` is stashed in the metatable's fallback table (see
         // `create_maki_global`), so the drift check has to see through the
         // metatable to consider it registered.
         if let Some(mt) = table.metatable()
-            && let Ok(idx) = mt.get::<Table>("__index")
+            && let Ok(idx) = mt.get::<Table>("__index_fallback")
         {
             keys.extend(idx.pairs::<String, Value>().map(|p| p.unwrap().0));
         }
@@ -199,6 +199,7 @@ mod tests {
     fn docs_match_registered_api() {
         let lua = Lua::new();
         let maki = global(&lua, PluginPermissions::trusted());
+        build_all_namespaces(&maki).unwrap();
         let mut documented: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for module in api_docs() {
             if module.kind == DocKind::Table {

@@ -11,8 +11,8 @@ const NODE_NOT_FOUND_MSG: &str = "node not found in tree";
 #[derive(Clone)]
 pub(crate) struct LuaNode {
     pub(crate) tree: Arc<Tree>,
-    start: usize,
-    end: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     id: usize,
 }
 
@@ -151,8 +151,7 @@ fn end_(_lua: &Lua, this: &LuaNode) -> LuaResult<(i64, i64, i64)> {
 /// @return (integer) Byte length.
 #[lua_fn]
 fn byte_length(_lua: &Lua, this: &LuaNode) -> LuaResult<i64> {
-    let node = this.ts_node()?;
-    Ok((node.end_byte() - node.start_byte()) as i64)
+    Ok((this.end - this.start) as i64)
 }
 
 /// Returns the child at position {index} (0-based), including anonymous nodes like punctuation.
@@ -458,4 +457,55 @@ lua_class! {
     /// end
     /// ```
     "maki.treesitter.Node" => LuaNode, DOCS [r#type, symbol, id, range, start, end_, byte_length, child, named_child, child_count, named_child_count, children, named_children, iter_children, field, parent, next_sibling, prev_sibling, next_named_sibling, prev_named_sibling, child_with_descendant, descendant_for_range, named_descendant_for_range, named, extra, missing, has_error, has_changes, equal, sexpr, tree]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mlua::Lua;
+    use tree_sitter::{Parser, Tree};
+
+    use super::*;
+    use crate::api::treesitter::get_node_text;
+    use crate::language::Language;
+
+    const SOURCE: &str = "fn main() {}";
+    const DETACHED_ID: usize = usize::MAX;
+
+    fn rust_root() -> LuaNode {
+        let mut parser = Parser::new();
+        parser.set_language(&Language::Rust.ts_language()).unwrap();
+        let tree: Arc<Tree> = Arc::new(parser.parse(SOURCE, None).unwrap());
+        LuaNode::new(tree.root_node(), Arc::clone(&tree))
+    }
+
+    #[test]
+    fn accessors_read_the_cached_fields() {
+        let lua = Lua::new();
+        let node = rust_root();
+        let ts = node.ts_node().unwrap();
+        assert_eq!(id(&lua, &node).unwrap(), ts.id().to_string());
+        assert_eq!(
+            byte_length(&lua, &node).unwrap(),
+            (ts.end_byte() - ts.start_byte()) as i64
+        );
+        assert_eq!(node_text(&lua, &node), SOURCE);
+
+        let mut detached = node.clone();
+        detached.id = DETACHED_ID;
+        assert_eq!(id(&lua, &detached).unwrap(), DETACHED_ID.to_string());
+        assert_eq!(
+            byte_length(&lua, &detached).unwrap(),
+            (node.end - node.start) as i64
+        );
+        assert_eq!(node_text(&lua, &detached), SOURCE);
+    }
+
+    fn node_text(lua: &Lua, node: &LuaNode) -> String {
+        let ud = lua.create_userdata(node.clone()).unwrap();
+        let source = lua.create_string(SOURCE).unwrap();
+        let text = get_node_text(lua, ud, source).unwrap();
+        text.to_str().unwrap().to_owned()
+    }
 }

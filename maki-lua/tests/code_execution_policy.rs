@@ -85,6 +85,36 @@ const WRITE_WITHOUT_APPEND: &str = r#"maki.api.register_tool({
     schema = { type = "object", properties = { path = { type = "string" }, content = { type = "string" } } },
     handler = function(input) maki.fs.write(input.path, input.content) return "ok" end,
 })"#;
+const CHILD_TIMEOUT_TOOL: &str = "child_timeout_seen";
+const NO_CHILD_TIMEOUT: &str = "none";
+const CHILD_TIMEOUT_SECS: &str = "5";
+
+/// Appended to the real plugin's source, because each plugin gets its own
+/// `maki` table: the sandbox's own `call_tool` lookup is the only seam that
+/// sees the options it hands a child.
+fn child_timeout_spy() -> String {
+    format!(
+        r#"
+do
+  local call_tool = maki.agent.call_tool
+  local seen
+  maki.agent.call_tool = function(ctx, name, input, opts)
+    seen = tostring(opts and opts.timeout or "{NO_CHILD_TIMEOUT}")
+    return call_tool(ctx, name, input, opts)
+  end
+  maki.api.register_tool({{
+    name = "{CHILD_TIMEOUT_TOOL}",
+    description = "reports the timeout the sandbox handed to call_tool",
+    schema = {{ type = "object", properties = {{}}, additionalProperties = false }},
+    audiences = {{ "main" }},
+    handler = function()
+      return seen or "{NO_CHILD_TIMEOUT}"
+    end,
+  }})
+end
+"#
+    )
+}
 
 fn fixture_plugin() -> String {
     format!(
@@ -158,8 +188,12 @@ maki.api.register_tool({{
 }
 
 fn setup_with(reg: Arc<ToolRegistry>) -> (Arc<ToolRegistry>, PluginHost) {
+    setup_with_source(reg, CODE_EXECUTION_SRC)
+}
+
+fn setup_with_source(reg: Arc<ToolRegistry>, source: &str) -> (Arc<ToolRegistry>, PluginHost) {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("code_execution", CODE_EXECUTION_SRC)
+    host.load_source("code_execution", source)
         .expect("real plugin should load");
     host.load_source("policy_fixtures", &fixture_plugin())
         .expect("fixture plugin should load");
@@ -304,6 +338,26 @@ fn interpreter_calls_advertised_tool_end_to_end() {
     let out = run_code("result = await interp_echo(msg='hi')\nprint(result)")
         .expect("advertised tool must be callable");
     assert!(out.contains(&format!("{ECHO_PREFIX}hi")), "got: {out}");
+}
+
+/// Report 2.8: a child used to get `math.max(script_timeout, ...)`, so
+/// `await bash(...)` died on the script's budget instead of bash's own
+/// timeout. Asserted on the options the sandbox passes, so no test sleeps.
+#[test_case::test_case("", NO_CHILD_TIMEOUT ; "no_explicit_timeout")]
+#[test_case::test_case(
+    &format!(", timeout = {CHILD_TIMEOUT_SECS}"),
+    CHILD_TIMEOUT_SECS ;
+    "explicit_timeout"
+)]
+fn a_child_keeps_its_own_timeout_unless_the_script_sets_one(args: &str, expected: &str) {
+    let source = format!("{CODE_EXECUTION_SRC}\n{}", child_timeout_spy());
+    let (reg, _host) = setup_with_source(Arc::new(ToolRegistry::new()), &source);
+    let ctx = shaped_ctx(&reg, |_| {});
+    exec_code(&reg, &ctx, &format!("await interp_echo(msg='hi'{args})"))
+        .expect("the script must run");
+    let seen =
+        run_tool(&reg, &ctx, CHILD_TIMEOUT_TOOL, serde_json::json!({})).expect("the spy answers");
+    assert_eq!(seen, expected);
 }
 
 /// The list form covers a model that forgets the `*`. It must run rather than

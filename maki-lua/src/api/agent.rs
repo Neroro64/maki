@@ -67,6 +67,7 @@ use agent_fork::{
 };
 
 const INTERRUPT_OPT: &str = "interrupt";
+const SPILL_OPT: &str = "spill";
 const DEFAULT_SESSION_AUDIENCE: ToolAudience = ToolAudience::GENERAL_SUB;
 const OUTPUT_MODE_ERR: &str = "output_mode must be 'full' or 'compact'";
 const OPTS_REQUIRED_ERR: &str = "opts table is required";
@@ -857,6 +858,10 @@ async fn callable_tools(lua: Lua, ctx: mlua::UserDataRef<LuaCtx>) -> LuaResult<P
 ///     "compact" returns what the model would get, with output limits and
 ///     RTK rewriting. Permissions and hooks apply in both modes, and hooks
 ///     see the mode as `ctx.output_mode`.
+///   `spill` (boolean?) - store output past the configured thresholds and
+///     answer the stub that points the model at it, like a model call does.
+///     Compact mode only: full output is a caller that reads the text itself,
+///     and a failed call always comes back whole.
 ///   `on_live_buf` (function?) - called with a `BufHandle` for each live buffer
 ///     the tool publishes. Must not yield.
 ///   `on_annotation` (function?) - called with an annotation string for each
@@ -924,6 +929,7 @@ async fn dispatch_child(
     tctx.live_sink = Some(live_tx);
     let (mut on_buf, mut on_ann, mut on_usage, mut on_movable, mut on_task) =
         (None, None, None, None, None);
+    let spill = opts.as_ref().and_then(|o| o.opt_bool(SPILL_OPT)) == Some(true);
     if let Some(o) = opts {
         if let Some(mode) = o.opt::<String>("output_mode")? {
             let Some(mode) = ToolOutputMode::parse(&mode) else {
@@ -932,6 +938,11 @@ async fn dispatch_child(
             tctx.output_mode = mode;
         }
         if let Some(secs) = o.opt::<u64>("timeout")? {
+            // A longer timeout than the caller has left may only shorten that.
+            let secs = match tctx.deadline.cap_timeout(secs) {
+                Ok(secs) => secs,
+                Err(e) => return Ok(Err(e)),
+            };
             tctx.deadline = Deadline::after(Duration::from_secs(secs));
         }
         on_buf = o.opt::<Function>("on_live_buf")?;
@@ -953,7 +964,20 @@ async fn dispatch_child(
     if let Err(e) = tctx.deadline.check() {
         return Ok(Err(e.to_string()));
     }
-    let done = dispatch_racing_live(&tctx, name, &input_json, live_rx, &cbs).await;
+    let mut done = dispatch_racing_live(&tctx, name, &input_json, live_rx, &cbs).await;
+    // A child runs nested, so the pipeline never spills it. A caller that
+    // wants a batch child stored asks here, and full mode stays inline: its
+    // caller reads the text itself.
+    if spill && tctx.output_mode != ToolOutputMode::Full && !done.is_error {
+        tool_dispatch::spill_final_output(
+            &tctx,
+            name,
+            &done.id,
+            &mut done.output,
+            &mut done.annotation,
+        )
+        .await;
+    }
     // Same fallback the UI applies on tool completion, so a batch child's
     // header carries the annotation its standalone run would get.
     let annotation = done
@@ -1868,6 +1892,7 @@ impl TurnHost for PromptHost<'_> {
                 provider: &*self.state.params.provider,
                 model: &self.state.params.model,
                 history: &self.state.history,
+                thinking: self.state.opts.thinking,
                 fast,
                 session_id,
                 event_tx: &self.state.sub_event_tx,

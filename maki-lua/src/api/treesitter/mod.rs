@@ -115,12 +115,11 @@ fn language_for_path(_lua: &Lua, path: String) -> LuaResult<Option<String>> {
 #[lua_fn]
 fn get_node_text(lua: &Lua, node: AnyUserData, source: LuaString) -> LuaResult<LuaString> {
     let lua_node = node.borrow::<LuaNode>()?;
-    let ts = lua_node.ts_node()?;
     // Borrowed, not copied: indexers call this once per node with the whole
     // file, and a copy per call made big files quadratic.
     let source = source.as_bytes();
     let text = source
-        .get(ts.start_byte()..ts.end_byte())
+        .get(lua_node.start..lua_node.end)
         .ok_or_else(|| mlua::Error::runtime("node range exceeds source length"))?;
     lua.create_string(text)
 }

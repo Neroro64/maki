@@ -993,7 +993,9 @@ lua_table! {
     /// 2. Maki's alerts, then the focused floating window, then Maki's
     ///    prompts and modals, then the focused split, then Maki's pickers.
     ///    They take every key, except the plan form and the `/` command list,
-    ///    which pass on the keys they do not use. The focused window runs its
+    ///    which pass on the keys they do not use. A `/` command list shown as
+    ///    the preview of the `<C-r>` history search takes none: the search
+    ///    owns every key until it ends. The focused window runs its
     ///    buffer's bindings, then its `win:recv`. A hidden focused window, or
     ///    one sized to nothing, takes no keys here.
     /// 3. Windows on screen, front first: each one's buffer bindings, then

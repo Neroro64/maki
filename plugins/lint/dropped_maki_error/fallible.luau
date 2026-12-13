@@ -70,6 +70,8 @@ return {
   ["maki.model.set"] = true,
   ["maki.model.tier"] = true,
   ["maki.net.connect"] = true,
+  ["maki.net.connect_unix"] = true,
+  ["maki.net.listen_unix"] = true,
   ["maki.net.request"] = true,
   ["maki.output.search"] = true,
   ["maki.output.store"] = true,

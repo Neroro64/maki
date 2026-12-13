@@ -13,12 +13,14 @@ use mlua::{Function, Lua, Result as LuaResult, Table};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::task::spawn_blocking;
 use tokio::time::{Instant as TokioInstant, sleep_until, timeout_at};
 
 use crate::api::util::convert::TableExt;
@@ -68,30 +70,33 @@ struct PwshRequest<'a> {
     seq: u32,
 }
 
-struct PwshSession {
-    stdin: Arc<AsyncMutex<ChildStdin>>,
+pub(crate) struct PwshSession {
+    /// Held for the whole call, so a session runs one command at a time.
+    turn: Arc<AsyncMutex<()>>,
+    /// The child's stdin. Only the turn holder writes it, from the blocking pool.
+    stdin: Arc<Mutex<Box<dyn Write + Send>>>,
     lines: Arc<AsyncMutex<mpsc::UnboundedReceiver<String>>>,
     pid: u32,
     started: Instant,
     seq: AtomicU32,
     reaped: Arc<AtomicBool>,
+    /// Set by a call dropped mid-flight; [`PwshStore::kill_abandoned`] kills it.
+    abandoned: AtomicBool,
 }
 
-struct PwshCall<'a> {
-    lua: &'a Lua,
-    session: &'a str,
-    pwsh: &'a Arc<PwshSession>,
+/// One command in flight. The collector frees it when it collects the awaiting
+/// coroutine, inside a sweep where any `Lua` call aborts the process, so it
+/// holds no `Lua` and only flags the session: [`with_pwsh`] kills it at its
+/// next access.
+pub(crate) struct PwshCall {
+    pwsh: Arc<PwshSession>,
     completed: bool,
 }
 
-impl Drop for PwshCall<'_> {
+impl Drop for PwshCall {
     fn drop(&mut self) {
         if !self.completed {
-            with_pwsh(self.lua, |store| {
-                if store.is_current(self.session, self.pwsh) {
-                    store.kill(self.session);
-                }
-            });
+            self.pwsh.abandoned.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -137,7 +142,9 @@ impl PwshStore {
             Err(e) => return Err(e.to_string()),
         };
         let pid = child.id();
-        let stdin = Arc::new(AsyncMutex::new(child.stdin.take().expect("piped stdin")));
+        let stdin = Arc::new(Mutex::new(
+            Box::new(child.stdin.take().expect("piped stdin")) as Box<dyn Write + Send>,
+        ));
         let (tx, rx) = mpsc::unbounded_channel();
 
         macro_rules! spawn_reader {
@@ -183,12 +190,14 @@ impl PwshStore {
             .ok();
 
         let pwsh = Arc::new(PwshSession {
+            turn: Arc::new(AsyncMutex::new(())),
             stdin,
             lines: Arc::new(AsyncMutex::new(rx)),
             pid,
             started: Instant::now(),
             seq: AtomicU32::new(0),
             reaped,
+            abandoned: AtomicBool::new(false),
         });
         self.sessions.insert(session.to_owned(), Arc::clone(&pwsh));
         Ok(pwsh)
@@ -204,6 +213,18 @@ impl PwshStore {
         if let Some(pwsh) = self.sessions.remove(session) {
             kill_pwsh(&pwsh);
         }
+    }
+
+    /// Kills the sessions whose call was dropped mid-flight. A guard cannot
+    /// reach the store from its `Drop`, so it flags the session instead.
+    fn kill_abandoned(&mut self) {
+        self.sessions.retain(|_, pwsh| {
+            if !pwsh.abandoned.load(Ordering::Relaxed) {
+                return true;
+            }
+            kill_pwsh(pwsh);
+            false
+        });
     }
 
     pub(crate) fn kill_session(&mut self, session: MakiId) {
@@ -259,6 +280,7 @@ pub(crate) fn with_pwsh<R>(lua: &Lua, f: impl FnOnce(&mut PwshStore) -> R) -> R 
     let mut store = lua
         .app_data_mut::<PwshStore>()
         .expect("pwsh store was just installed");
+    store.kill_abandoned();
     f(&mut store)
 }
 
@@ -311,23 +333,21 @@ async fn pwsh_exec(lua: Lua, opts: Table) -> LuaResult<Pair<Table>> {
     let prepared = timeout_at(deadline, async {
         loop {
             let pwsh = with_pwsh(&lua, |store| store.ensure(&session))?;
-            let stdin = Arc::clone(&pwsh.stdin).lock_owned().await;
+            let turn = Arc::clone(&pwsh.turn).lock_owned().await;
             // A reset or timeout may replace the process while this call waits.
             if with_pwsh(&lua, |store| store.is_current(&session, &pwsh)) {
-                return Ok((pwsh, stdin));
+                return Ok((pwsh, turn));
             }
         }
     })
     .await
     .unwrap_or_else(|_| Err(SESSION_WAIT_TIMEOUT.to_owned()));
-    let (pwsh, mut stdin) = match prepared {
+    let (pwsh, _turn) = match prepared {
         Ok(prepared) => prepared,
         Err(err) => return Ok((None, Some(err))),
     };
     let mut call = PwshCall {
-        lua: &lua,
-        session: &session,
-        pwsh: &pwsh,
+        pwsh: Arc::clone(&pwsh),
         completed: false,
     };
     let seq = pwsh.seq.fetch_add(1, Ordering::Relaxed);
@@ -338,10 +358,16 @@ async fn pwsh_exec(lua: Lua, opts: Table) -> LuaResult<Pair<Table>> {
     })
     .map_err(mlua::Error::external)?;
     script.push('\n');
-    let write = stdin
-        .write_all(script.as_bytes())
-        .and_then(|()| stdin.flush());
-    if write.is_err() {
+    let writer = Arc::clone(&pwsh.stdin);
+    let write = spawn_blocking(move || {
+        let mut stdin = writer.lock().unwrap_or_else(PoisonError::into_inner);
+        stdin
+            .write_all(script.as_bytes())
+            .and_then(|()| stdin.flush())
+    })
+    .await;
+    let wrote = write.is_ok_and(|write| write.is_ok());
+    if !wrote {
         return Ok((None, Some(SESSION_DEAD.to_owned())));
     }
 
@@ -399,6 +425,17 @@ async fn pwsh_exec(lua: Lua, opts: Table) -> LuaResult<Pair<Table>> {
                 break;
             }
         }
+    }
+
+    // A dead or timed out session is killed here, at a safe point: the guard
+    // cannot reach the store from its Drop.
+    if !call.completed {
+        with_pwsh(&lua, |store| {
+            if store.is_current(&session, &pwsh) {
+                store.kill(&session);
+            }
+        });
+        call.completed = true;
     }
 
     let tbl = lua.create_table()?;
@@ -462,17 +499,86 @@ lua_table! {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::{PwshCall, PwshSession, PwshStore, with_pwsh};
+    use mlua::Lua;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
+    /// A session with no process behind it: the writer takes the request, the
+    /// pid is already reaped so killing it signals nobody, and the returned
+    /// sender decides when a call sees output.
+    pub(crate) fn session(
+        writer: Box<dyn Write + Send>,
+    ) -> (Arc<PwshSession>, mpsc::UnboundedSender<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Arc::new(PwshSession {
+            turn: Arc::new(AsyncMutex::new(())),
+            stdin: Arc::new(Mutex::new(writer)),
+            lines: Arc::new(AsyncMutex::new(rx)),
+            pid: 0,
+            started: Instant::now(),
+            seq: AtomicU32::new(0),
+            reaped: Arc::new(AtomicBool::new(true)),
+            abandoned: AtomicBool::new(false),
+        });
+        (session, tx)
+    }
+
+    pub(crate) fn adopt(store: &mut PwshStore, name: &str, session: Arc<PwshSession>) {
+        store.sessions.insert(name.to_owned(), session);
+    }
+
+    pub(crate) fn has_session(lua: &Lua, name: &str) -> bool {
+        with_pwsh(lua, |store| store.sessions.contains_key(name))
+    }
+
+    /// The guard `pwsh_exec` holds while it waits, for a call somebody drops.
+    pub(crate) fn call(session: Arc<PwshSession>) -> PwshCall {
+        PwshCall {
+            pwsh: session,
+            completed: false,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support;
     use super::{SESSION_WAIT_TIMEOUT, parse_marker, pwsh_exec, with_pwsh};
     use futures::FutureExt;
     use mlua::{Lua, Table};
+    use std::io::{self, Write};
     use std::sync::Arc;
     use test_case::test_case;
+    use tokio::sync::oneshot;
 
     const SEQ: u32 = 3;
     const SESSION: &str = "test-session";
     const PROBE_VALUE: &str = "42";
     const TIMEOUT_SECS: u64 = 10;
+    const EARLY_RETURN: &str = "the call must wait for output, not finish";
+    const NO_STDIN_WRITE: &str = "the request must reach the session's stdin";
+    const ABANDONED_SESSION_LIVE: &str = "the next store access must kill the abandoned session";
+
+    /// Signals the first request that reaches the session's stdin.
+    struct SignalWrite(Option<oneshot::Sender<()>>);
+
+    impl Write for SignalWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(signal) = self.0.take() {
+                let _ = signal.send(());
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     fn command_opts(lua: &Lua, command: &str, timeout: u64) -> Table {
         let opts = lua.create_table().unwrap();
@@ -538,7 +644,7 @@ mod tests {
                 .await
                 .unwrap();
             let pwsh = with_pwsh(&lua, |store| store.ensure(SESSION)).unwrap();
-            let held = Arc::clone(&pwsh.stdin).lock_owned().await;
+            let held = Arc::clone(&pwsh.turn).lock_owned().await;
             let (output, error) = pwsh_exec(lua.clone(), command_opts(&lua, "$probe = 0", timeout))
                 .await
                 .unwrap();
@@ -553,6 +659,33 @@ mod tests {
             assert_eq!(
                 output.unwrap().get::<String>("output").unwrap(),
                 PROBE_VALUE
+            );
+        });
+    }
+
+    #[test]
+    fn a_call_dropped_while_awaiting_output_releases_the_session() {
+        crate::test_support::runtime().block_on(async {
+            let lua = Lua::new();
+            let (signal, wrote) = oneshot::channel();
+            let (session, _lines) = test_support::session(Box::new(SignalWrite(Some(signal))));
+            with_pwsh(&lua, |store| {
+                test_support::adopt(store, SESSION, session);
+            });
+            let mut call = Box::pin(pwsh_exec(
+                lua.clone(),
+                command_opts(&lua, "Write-Output 1", TIMEOUT_SECS),
+            ));
+            tokio::select! {
+                wrote = wrote => assert!(wrote.is_ok(), "{NO_STDIN_WRITE}"),
+                _ = &mut call => panic!("{EARLY_RETURN}"),
+            }
+
+            drop(call);
+
+            assert!(
+                !test_support::has_session(&lua, SESSION),
+                "{ABANDONED_SESSION_LIVE}"
             );
         });
     }

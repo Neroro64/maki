@@ -1,14 +1,18 @@
 local dir_listing = require("maki.dir_listing")
 local indexer = require("indexer")
+local output_limits = require("maki.output_limits")
 local ToolView = require("maki.tool_view")
 local shorten_path = require("maki.shorten_path")
 
 local TRUNCATED_SUFFIX = indexer.TRUNCATED_SUFFIX
 local TRUNCATED_INFIX = " more truncated]"
+local FILE_CUT_HINT = "index has no depth or symbol filter; use read with offset/limit on the"
+  .. " line numbers above, or grep for the symbol you need."
+local DIR_CUT_HINT = "index lists one directory at a time; use glob with a pattern, or list a subdirectory."
 
-local opts = maki.api.register_options({
+local opts = maki.api.register_options(output_limits.extend({
   max_file_size_mb = { default = 2, min = 1, desc = "Refuse to index files larger than this many MB." },
-})
+}))
 
 local function split_trailing_range(line)
   local pos = line:find(" %[%d[%d%-,]*%]$")
@@ -129,6 +133,20 @@ local function render_index(skeleton, ctx, ext, line_meta)
   return buf
 end
 
+-- Charges the note to the byte budget, so the cut never grows past what the limits promise.
+local function bound_output(text, hint, ctx)
+  local max_lines, max_bytes = output_limits.resolve(opts, ctx)
+  if not max_bytes then
+    return text
+  end
+  local note = "\n\n[output cut: " .. hint .. "]"
+  local cut = output_limits.cut_middle(text, max_lines, max_bytes - #note)
+  if cut == text then
+    return text
+  end
+  return cut .. note
+end
+
 maki.api.register_prompt_hint({
   slot = "tool_usage",
   content = "- Use **index** first only for the supported file types listed in its description, then **read** with offset/limit for the section needed. Skip index for unsupported types (including PowerShell .ps1/.psm1/.psd1); locate relevant lines with **grep**, then use bounded **read**. Directories remain supported.",
@@ -189,7 +207,7 @@ Return a compact overview of a source file: imports, type definitions, function 
         return { llm_output = "error: " .. tostring(err), is_error = true }
       end
       return {
-        llm_output = listing.text,
+        llm_output = bound_output(listing.text, DIR_CUT_HINT, ctx),
         body = dir_listing.view(listing.text, ctx),
         annotation = listing.count .. " entries",
       }
@@ -228,7 +246,7 @@ Return a compact overview of a source file: imports, type definitions, function 
 
     local highlight_ext = ext or indexer.LANG_TO_EXT[lang] or ""
     return {
-      llm_output = skeleton:gsub("\n+$", ""),
+      llm_output = bound_output(skeleton:gsub("\n+$", ""), FILE_CUT_HINT, ctx),
       body = render_index(skeleton, ctx, highlight_ext, line_meta),
     }
   end,
