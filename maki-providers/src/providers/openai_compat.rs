@@ -78,6 +78,7 @@ impl From<OpenAiCompatConfig> for Cow<'static, OpenAiCompatConfig> {
 
 pub(crate) struct OpenAiCompatProvider {
     client: Client,
+    stream_client: Client,
     config: Cow<'static, OpenAiCompatConfig>,
     stream_timeout: Duration,
     /// Env / `providers.toml` override, resolved once at construction. The
@@ -102,14 +103,15 @@ impl OpenAiCompatProvider {
         };
         Self {
             client: super::http_client(timeouts),
+            stream_client: super::http_client_streaming(timeouts),
             config,
             stream_timeout: timeouts.stream,
             resolved_base_url,
         }
     }
 
-    pub(crate) fn client(&self) -> &Client {
-        &self.client
+    pub(crate) fn stream_client(&self) -> &Client {
+        &self.stream_client
     }
 
     pub(crate) fn config(&self) -> &OpenAiCompatConfig {
@@ -285,7 +287,7 @@ impl OpenAiCompatProvider {
             "sending API request"
         );
 
-        super::ok_sse(&self.client, request, self.stream_timeout, |body| {
+        super::ok_sse(&self.stream_client, request, self.stream_timeout, |body| {
             parse_sse(body, event_tx, self.config.usage_cost)
         })
         .await
@@ -1745,6 +1747,7 @@ data: [DONE]\n\n";
     fn test_provider() -> OpenAiCompatProvider {
         OpenAiCompatProvider {
             client: super::super::http_client(super::super::Timeouts::default()),
+            stream_client: super::super::http_client_streaming(super::super::Timeouts::default()),
             config: Cow::Borrowed(&TEST_CONFIG),
             stream_timeout: TEST_STREAM_TIMEOUT,
             resolved_base_url: None,

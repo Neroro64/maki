@@ -22,6 +22,9 @@ use crate::{
 
 const RESPONSES_PATH: &str = "/responses";
 const FAILED_RESPONSE_STATUS: u16 = 500;
+/// Below this the endpoint rejects the request outright, whatever the caller
+/// meant to spend, so it is raised here once instead of at every call site.
+const MIN_OUTPUT_TOKENS: u32 = 16;
 
 pub(crate) enum SystemChannel {
     Instructions,
@@ -77,7 +80,7 @@ pub(crate) fn build_body(
         }),
     };
     if let Some(max_output) = model.output_tokens() {
-        body["max_output_tokens"] = json!(max_output);
+        body["max_output_tokens"] = json!(max_output.max(MIN_OUTPUT_TOKENS));
     }
     if wire_tools.as_array().is_some_and(|a| !a.is_empty()) {
         body["tools"] = wire_tools;
@@ -597,6 +600,8 @@ mod tests {
     const TOOL_NAME: &str = "word_count";
     const TOOL_DESCRIPTION: &str = "Count words.";
     const TOOL_MUST_SURVIVE: &str = "a tool without a schema still belongs in the request";
+    const KEEPALIVE_TOKENS: u32 = 1;
+    const TURN_TOKENS: u32 = 4_096;
 
     #[test]
     fn strip_summary_keeps_effort() {
@@ -663,6 +668,25 @@ mod tests {
             input.last().unwrap()["content"][0]["text"],
             json!(USER_PROMPT)
         );
+    }
+
+    /// A keepalive asks for a single token to refresh the cache, and the
+    /// endpoint takes no fewer than [`MIN_OUTPUT_TOKENS`].
+    #[test_case(KEEPALIVE_TOKENS, MIN_OUTPUT_TOKENS ; "a_keepalive_ask_is_raised_to_the_floor")]
+    #[test_case(MIN_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS ; "the_floor_itself_is_accepted")]
+    #[test_case(TURN_TOKENS, TURN_TOKENS ; "a_turn_budget_goes_through")]
+    fn build_body_never_asks_for_less_output_than_the_endpoint_takes(asked: u32, expected: u32) {
+        let model = Model::from_spec(GPT_SPEC).unwrap().with_turn_output(asked);
+        let body = build_body(
+            &model,
+            &[],
+            "",
+            &json!([]),
+            false,
+            SystemChannel::DeveloperMessage,
+        );
+
+        assert_eq!(body["max_output_tokens"], json!(expected));
     }
 
     /// Keys are sorted, see `request_body_wire_format` in `anthropic/shared.rs`.

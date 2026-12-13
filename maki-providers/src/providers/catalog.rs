@@ -885,7 +885,7 @@ impl CatalogTransport {
                 );
                 body["model"] = serde_json::json!(model.id);
                 body["stream"] = serde_json::json!(true);
-                let client = self.chat_compat.client();
+                let client = self.chat_compat.stream_client();
                 let request = auth.finish(
                     client
                         .post(format!(

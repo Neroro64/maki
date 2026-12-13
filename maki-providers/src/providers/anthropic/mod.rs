@@ -400,6 +400,7 @@ fn resolve_auth_from_key(
 
 pub struct Anthropic {
     client: Client,
+    stream_client: Client,
     auth: Arc<Mutex<super::ResolvedAuth>>,
     key_pool: Option<KeyPool>,
     system_prefix: Option<String>,
@@ -424,6 +425,7 @@ impl Anthropic {
         debug!(keys = pool.len(), "using API key authentication");
         Ok(Self {
             client: super::http_client(timeouts),
+            stream_client: super::http_client_streaming(timeouts),
             auth: Arc::new(Mutex::new(resolved)),
             key_pool: Some(pool),
             system_prefix: None,
@@ -441,6 +443,7 @@ impl Anthropic {
     ) -> Self {
         Self {
             client: super::http_client(timeouts),
+            stream_client: super::http_client_streaming(timeouts),
             auth,
             key_pool: None,
             system_prefix: None,
@@ -513,7 +516,7 @@ impl Anthropic {
                 .body(json_body),
             betas,
         )?;
-        super::ok_sse(&self.client, request, self.stream_timeout, |body| {
+        super::ok_sse(&self.stream_client, request, self.stream_timeout, |body| {
             parse_sse(body, event_tx, display)
         })
         .await

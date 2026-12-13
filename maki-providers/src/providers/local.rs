@@ -175,7 +175,7 @@ impl Provider for LocalEndpoint {
                 body["return_progress"] = serde_json::Value::Bool(true);
                 // TODO: wire thinking budget into responses API when llama.cpp supports it
                 return responses::do_stream(
-                    self.compat.client(),
+                    self.compat.stream_client(),
                     model,
                     &HeaderMap::new(),
                     &body,

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use futures::stream::try_unfold;
 use futures::{Stream, TryStreamExt};
 use reqwest::header::{HeaderMap, HeaderName};
@@ -469,16 +469,27 @@ impl SseErrorPayload {
 }
 
 impl Timeouts {
-    /// The connect and stall bounds every request to a provider runs under.
+    /// The connect and stall bounds a request with a buffered body runs under.
     /// No total cap: a slow but moving download is not a dead one. The read
     /// timeout is one window from the send to the response head, so sending
     /// the request body counts against it where curl counted those bytes as
     /// progress, and is then re-armed by every frame of the body, which
     /// stands in for curl's window of under a byte per second.
+    ///
+    /// A body read as a stream takes [`Self::stream_bound`]: its own pause is
+    /// as long as `stream`, and this one is armed from the send, so it would
+    /// cut a prefill before that stream deadline ever elapsed.
     pub fn bound(&self, builder: ClientBuilder) -> ClientBuilder {
         builder
             .connect_timeout(self.connect)
             .read_timeout(self.low_speed)
+    }
+
+    /// The connect bound alone, so a streamed body has one stall bound: the
+    /// stream deadline [`sse_events`] re-arms per chunk. Two stall timers of
+    /// different lengths on one body mean the shorter one decides.
+    pub(crate) fn stream_bound(&self, builder: ClientBuilder) -> ClientBuilder {
+        builder.connect_timeout(self.connect)
     }
 }
 
@@ -517,23 +528,52 @@ pub fn with_system_trust(builder: ClientBuilder) -> ClientBuilder {
 /// without CA roots) must not take maki down at startup, so the client is
 /// built without roots instead and every TLS connect fails with the reason,
 /// as under curl.
-pub(crate) fn http_client(timeouts: Timeouts) -> Client {
-    timeouts
-        .bound(client_builder())
-        .build()
-        .unwrap_or_else(|error| {
-            warn!(%error, "no trust roots could be loaded, TLS connections will fail");
-            timeouts
-                .bound(client_builder())
-                .tls_certs_only(iter::empty())
-                .build()
-                .expect("an HTTP client without trust roots always builds")
-        })
+fn build_client(bound: impl Fn(ClientBuilder) -> ClientBuilder) -> Client {
+    bound(client_builder()).build().unwrap_or_else(|error| {
+        warn!(%error, "no trust roots could be loaded, TLS connections will fail");
+        bound(client_builder())
+            .tls_certs_only(iter::empty())
+            .build()
+            .expect("an HTTP client without trust roots always builds")
+    })
 }
 
-/// `Client::execute` arms the timeouts as it is called, so the send and the
-/// read of the response sit together here, the one place `execute` appears
-/// (bedrock excepted, which signs and sends its own request).
+/// The client for a request with a buffered body.
+pub(crate) fn http_client(timeouts: Timeouts) -> Client {
+    build_client(|builder| timeouts.bound(builder))
+}
+
+/// The client for a request whose body is read as a stream; see
+/// [`Timeouts::stream_bound`]. Everything else goes through [`http_client`].
+pub(crate) fn http_client_streaming(timeouts: Timeouts) -> Client {
+    build_client(|builder| timeouts.stream_bound(builder))
+}
+
+/// `Client::execute` arms the client's timeouts as it is called, so the send
+/// and the read of the response sit together here, the one place `execute`
+/// appears.
+///
+/// `stall` is the deadline of a body whose client arms no read timeout: the
+/// send and the response head then sit under it, as one window, the same way
+/// they sit under the read timeout it stands in for.
+pub(crate) async fn execute(
+    client: &Client,
+    request: Request,
+    stall: Option<Duration>,
+) -> Result<Response, AgentError> {
+    let sent = client.execute(request);
+    let response = match stall {
+        Some(stall) => timeout(stall, sent)
+            .await
+            .map_err(|_| AgentError::Timeout {
+                secs: stall.as_secs(),
+            })?,
+        None => sent.await,
+    };
+    response.map_err(AgentError::from)
+}
+
+/// The request sent and the response handed to `read`.
 pub(crate) async fn send_request<T, F, Fut>(
     client: &Client,
     request: Request,
@@ -543,8 +583,7 @@ where
     F: FnOnce(Response) -> Fut,
     Fut: Future<Output = Result<T, AgentError>>,
 {
-    let response = client.execute(request).await?;
-    read(response).await
+    read(execute(client, request, None).await?).await
 }
 
 /// For the flows that decide per status themselves.
@@ -570,7 +609,9 @@ pub(crate) async fn ok_text(client: &Client, request: Request) -> Result<String,
     .await
 }
 
-/// A 200 handed to the SSE parser, anything else read as an API error.
+/// A 200 handed to the SSE parser, anything else read as an API error. The
+/// response head is opened under the stream deadline as well: a client that
+/// arms no read timeout has nothing else bounding the wait for it.
 pub(crate) async fn ok_sse<T, F, Fut>(
     client: &Client,
     request: Request,
@@ -581,28 +622,52 @@ where
     F: FnOnce(SseBody) -> Fut,
     Fut: Future<Output = Result<T, AgentError>>,
 {
-    send_request(client, request, |response| async move {
-        if response.status().as_u16() != 200 {
-            return Err(AgentError::from_response(response).await);
-        }
-        parse(sse_events(body_chunks(response), stream_timeout)).await
-    })
+    let response = execute(client, request, Some(stream_timeout)).await?;
+    if response.status().as_u16() != 200 {
+        return Err(AgentError::from_response(response).await);
+    }
+    parse(sse_events(
+        body_chunks(response, stream_timeout),
+        stream_timeout,
+    ))
     .await
 }
 
-/// The body in the chunks it arrives in. A stall is an io timeout, so it
-/// retries as transient and never as the stream deadline, and the URL is left
-/// out before the error is worded.
-fn body_chunks(
+/// The body in the chunks it arrives in. A stall is the stream deadline, so it
+/// spends the timeout budget instead of the unbounded transient one, and the
+/// URL is left out before the error is worded.
+pub(crate) fn body_chunks(
     response: Response,
-) -> impl Stream<Item = Result<impl Buf + Send, AgentError>> + Send {
-    response.bytes_stream().map_err(|e| {
-        let kind = if e.is_timeout() {
-            io::ErrorKind::TimedOut
-        } else {
-            io::ErrorKind::Other
-        };
-        io::Error::new(kind, error_chain(&e.without_url())).into()
+    stream_timeout: Duration,
+) -> impl Stream<Item = Result<Bytes, AgentError>> + Send {
+    response.bytes_stream().map_err(move |e| {
+        if e.is_timeout() {
+            return AgentError::Timeout {
+                secs: stream_timeout.as_secs(),
+            };
+        }
+        io::Error::other(error_chain(&e.without_url())).into()
+    })
+}
+
+/// Already-arrived chunks under a per-chunk deadline. Every chunk re-arms
+/// `stream_timeout`, so a stream that keeps sending holds open and a stalled one
+/// fails as a timeout, for a provider that frames the bytes itself.
+pub(crate) fn bounded_chunks<S, B>(
+    chunks: S,
+    stream_timeout: Duration,
+) -> impl Stream<Item = Result<B, AgentError>> + Send
+where
+    S: Stream<Item = Result<B, AgentError>> + Send + 'static,
+    B: Buf + Send + 'static,
+{
+    try_unfold(Box::pin(chunks), move |mut chunks| async move {
+        match timeout(stream_timeout, chunks.try_next()).await {
+            Ok(chunk) => Ok(chunk?.map(|chunk| (chunk, chunks))),
+            Err(_) => Err(AgentError::Timeout {
+                secs: stream_timeout.as_secs(),
+            }),
+        }
     })
 }
 
@@ -614,14 +679,7 @@ where
     S: Stream<Item = Result<B, AgentError>> + Send + 'static,
     B: Buf + Send + 'static,
 {
-    let chunks = try_unfold(Box::pin(chunks), move |mut chunks| async move {
-        match timeout(stream_timeout, chunks.try_next()).await {
-            Ok(chunk) => Ok(chunk?.map(|chunk| (chunk, chunks))),
-            Err(_) => Err(AgentError::Timeout {
-                secs: stream_timeout.as_secs(),
-            }),
-        }
-    });
+    let chunks = bounded_chunks(chunks, stream_timeout);
     Box::pin(SseByteStream::new(chunks).map_err(sse_error))
 }
 
@@ -804,18 +862,25 @@ impl<'a> KeyRotation<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Instant;
 
     use maki_storage::auth::{load_tokens, save_tokens};
+    use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::retry::RetryKind;
+    use crate::model::Model;
+    use crate::provider::Provider;
+    use crate::retry::{RetryKind, RetryState};
+    use crate::{Message, RequestOptions};
     use futures::{StreamExt, stream};
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
     use tokio::time::sleep;
 
     use crate::test_support::{Canned, serve, sse_body, transport::LOOPBACK_HOST};
@@ -828,6 +893,13 @@ mod tests {
     const UNAVAILABLE_STATUS: u16 = 502;
     const UNAVAILABLE_TAG: &str = "provider_unavailable";
     const TEST_PROVIDER: &str = "openai";
+    const PROMPT: &str = "hi";
+    const ZAI_MODEL: &str = "zai/glm-5.4";
+    const ANTHROPIC_MODEL: &str = "anthropic/claude-opus-5";
+    const GOOGLE_MODEL: &str = "google/gemini-2.5-pro";
+    const BUNDLED_SPEC: &str = "a bundled model spec always resolves";
+    const BEDROCK_BASE_URL_ENV: &str = "ANTHROPIC_BEDROCK_BASE_URL";
+    const BEDROCK_SKIP_AUTH_ENV: &str = "CLAUDE_CODE_SKIP_BEDROCK_AUTH";
     const PROXY_LOGIN_PAGE: &str = "<html><body>Sign in to continue</body></html>";
     const ON_DISK: &str = "on-disk-access";
     const FRESH: &str = "fresh-access";
@@ -841,6 +913,15 @@ mod tests {
     /// Wide enough for a loaded machine to answer the response head within
     /// it, since the read timeout covers the head as well as the body.
     const SHORT: Duration = Duration::from_millis(500);
+    /// Short enough that a timer armed with it cannot miss firing before any
+    /// real pause in these tests, so one that never fires proves it was not
+    /// armed at all.
+    const TINY: Duration = Duration::from_millis(1);
+    /// A pool with nowhere to rotate to, which is all a retry budget needs.
+    const ONE_KEY: usize = 1;
+    /// More rounds than any budget allows, so an unbounded one ends the loop
+    /// instead of the test.
+    const MANY: u32 = 100;
     const LONG: Duration = Duration::from_secs(10);
     /// Long enough for a caller polling the file lock to get in if the lock
     /// ever stops covering the request. Correct code never lets it in, so a
@@ -1073,57 +1154,220 @@ mod tests {
     }
 
     /// The provider client without the shell's proxy, so a request goes where
-    /// the test points it.
-    fn direct_client(timeouts: Timeouts) -> Client {
-        let builder = client_builder().no_proxy();
-        timeouts.bound(builder).build().unwrap()
+    /// the test points it, under the same bound the code under test would give
+    /// it: [`Timeouts::bound`] for a buffered body, [`Timeouts::stream_bound`]
+    /// for a streamed one.
+    fn direct_client(
+        timeouts: Timeouts,
+        stall: fn(&Timeouts, ClientBuilder) -> ClientBuilder,
+    ) -> Client {
+        stall(&timeouts, client_builder().no_proxy())
+            .build()
+            .unwrap()
     }
 
+    /// The first event of a streamed body, through the path a provider takes.
     async fn first_sse_event(
         client: &Client,
         url: &str,
         stream: Duration,
     ) -> Result<Option<Sse>, AgentError> {
         let request = client.get(url).build()?;
-        send_request(client, request, |response| async move {
-            sse_events(body_chunks(response), stream).try_next().await
+        ok_sse(client, request, stream, |mut body| async move {
+            body.try_next().await
         })
         .await
-    }
-
-    fn is_io_timeout(error: &AgentError) -> bool {
-        matches!(error, AgentError::Io(e) if e.kind() == io::ErrorKind::TimedOut)
     }
 
     fn is_stream_timeout(error: &AgentError) -> bool {
         matches!(error, AgentError::Timeout { .. })
     }
 
-    #[test_case(SHORT, LONG, is_io_timeout, RetryKind::Transient  ; "a_stalled_body_is_an_io_timeout")]
-    #[test_case(LONG, SHORT, is_stream_timeout, RetryKind::Timeout ; "the_stream_deadline_is_its_own_kind")]
-    #[tokio::test]
-    async fn the_shorter_bound_fires_first(
-        low_speed: Duration,
-        stream: Duration,
-        expected: fn(&AgentError) -> bool,
-        kind: RetryKind,
-    ) {
-        let (url, _hold) = stalled_sse_server(SSE_HEAD);
-        let client = direct_client(Timeouts {
-            low_speed,
-            stream,
+    /// A server that answers an SSE head and then says nothing.
+    pub(crate) fn stalled_stream_server() -> (String, mpsc::Sender<()>) {
+        stalled_sse_server(SSE_HEAD)
+    }
+
+    /// The bounds a stall test runs under: `low_speed` short enough that a
+    /// read timeout fires at once, `stream` long enough to prove it did not.
+    pub(crate) fn stall_timeouts() -> Timeouts {
+        Timeouts {
+            low_speed: TINY,
+            stream: SHORT,
             ..Timeouts::default()
-        });
-        let error = first_sse_event(&client, &url, stream).await.unwrap_err();
-        assert!(expected(&error), "{error}");
-        assert_eq!(error.retry_kind(), Some(kind));
+        }
+    }
+
+    /// A stalled streamed request of any provider ends on the stream deadline,
+    /// never on the shorter `low_speed` a read timeout would fire after.
+    pub(crate) async fn assert_cut_by_the_stream_deadline(
+        request: impl Future<Output = Result<(), AgentError>>,
+    ) {
+        let started = Instant::now();
+        let error = request.await.expect_err("a stalled stream must fail");
+        // A timer never fires early, so a stall that lasted this long cannot be
+        // `low_speed`'s.
+        assert!(
+            started.elapsed() >= SHORT / 2,
+            "cut before the stream deadline: {error}"
+        );
+        assert!(is_stream_timeout(&error), "{error}");
+    }
+
+    /// A provider family's own streamed request, under `timeouts`.
+    pub(crate) type StreamedRequest = Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send>>;
+
+    async fn stream_once(provider: &dyn Provider, spec: &str) -> Result<(), AgentError> {
+        let model = Model::from_spec(spec).expect(BUNDLED_SPEC);
+        let (tx, _rx) = unbounded_channel();
+        provider
+            .stream_message(
+                &model,
+                &[Message::user(PROMPT.to_owned())],
+                "",
+                &json!([]),
+                &tx,
+                RequestOptions::default(),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn compat_stream_request(timeouts: Timeouts, base_url: String) -> StreamedRequest {
+        Box::pin(async move {
+            let auth = Arc::new(Mutex::new(ResolvedAuth::for_test(
+                Some(base_url),
+                Vec::new(),
+            )));
+            stream_once(&zai::Zai::with_auth(auth, timeouts), ZAI_MODEL).await
+        })
+    }
+
+    fn anthropic_stream_request(timeouts: Timeouts, base_url: String) -> StreamedRequest {
+        Box::pin(async move {
+            let auth = Arc::new(Mutex::new(ResolvedAuth::for_test(
+                Some(base_url),
+                Vec::new(),
+            )));
+            stream_once(
+                &anthropic::Anthropic::with_auth(auth, timeouts),
+                ANTHROPIC_MODEL,
+            )
+            .await
+        })
+    }
+
+    fn google_stream_request(timeouts: Timeouts, base_url: String) -> StreamedRequest {
+        Box::pin(async move {
+            let auth = Arc::new(Mutex::new(ResolvedAuth::for_test(
+                Some(base_url),
+                Vec::new(),
+            )));
+            stream_once(&google::Google::with_auth(auth, timeouts), GOOGLE_MODEL).await
+        })
+    }
+
+    fn bedrock_stream_request(timeouts: Timeouts, base_url: String) -> StreamedRequest {
+        Box::pin(async move {
+            // SAFETY: nextest gives each test its own process, `Bedrock::new`
+            // reads both once, and nothing else in that process touches them.
+            unsafe {
+                env::set_var(BEDROCK_BASE_URL_ENV, &base_url);
+                env::set_var(BEDROCK_SKIP_AUTH_ENV, "1");
+            }
+            stream_once(&anthropic::bedrock::Bedrock::new(timeouts), ANTHROPIC_MODEL).await
+        })
+    }
+
+    /// A streamed body is bounded by the stream deadline whichever provider
+    /// sends it: a client with a read timeout would cut a prefill that is
+    /// still thinking, and the whole turn with it.
+    #[test_case(compat_stream_request ; "openai_compat")]
+    #[test_case(anthropic_stream_request ; "anthropic")]
+    #[test_case(google_stream_request ; "google")]
+    #[test_case(bedrock_stream_request ; "bedrock")]
+    #[tokio::test]
+    async fn a_provider_streams_through_the_client_without_a_read_timeout(
+        request: fn(Timeouts, String) -> StreamedRequest,
+    ) {
+        let (url, _hold) = stalled_stream_server();
+        assert_cut_by_the_stream_deadline(request(stall_timeouts(), url)).await;
+    }
+
+    /// The stall of a streamed body is the stream deadline, not `low_speed`: a
+    /// client that arms the read timeout there cuts a prefill that has not
+    /// answered yet, and its stall then draws from the unbounded transient
+    /// budget instead of the timeout one.
+    #[tokio::test]
+    async fn a_streamed_body_stalls_on_the_stream_deadline_only() {
+        let (url, _hold) = stalled_sse_server(SSE_HEAD);
+        let timeouts = Timeouts {
+            low_speed: TINY,
+            stream: SHORT,
+            ..Timeouts::default()
+        };
+        let client = direct_client(timeouts, Timeouts::stream_bound);
+        let started = Instant::now();
+        let error = first_sse_event(&client, &url, timeouts.stream)
+            .await
+            .unwrap_err();
+        // A timer never fires early, so a stall that lasted this long cannot be
+        // `low_speed`'s.
+        assert!(started.elapsed() >= SHORT / 2, "{error}");
+        let kind = error.retry_kind().expect("a stalled stream is retryable");
+        assert_eq!(kind, RetryKind::Timeout);
+        let mut retry = RetryState::new(timeouts.retry, ONE_KEY);
+        let mut retries = 0;
+        while retries < MANY && retry.next_delay(kind, None).is_some() {
+            retries += 1;
+        }
+        assert_eq!(retries, timeouts.retry.max_timeout_retries);
+    }
+
+    /// The wait for the response head is under the stream deadline too. Nothing
+    /// else bounds it once the client arms no read timeout, and a server that
+    /// takes the request and says nothing must not hold the turn.
+    #[tokio::test]
+    async fn the_wait_for_a_streamed_head_is_the_stream_deadline() {
+        let (url, _hold) = stalled_sse_server(b"");
+        let timeouts = Timeouts {
+            low_speed: TINY,
+            stream: SHORT,
+            ..Timeouts::default()
+        };
+        let client = direct_client(timeouts, Timeouts::stream_bound);
+        let error = first_sse_event(&client, &url, timeouts.stream)
+            .await
+            .unwrap_err();
+        assert!(is_stream_timeout(&error), "{error}");
+        assert_eq!(error.retry_kind(), Some(RetryKind::Timeout));
+    }
+
+    /// A buffered body keeps `low_speed`: a metadata call must not sit out the
+    /// stream deadline.
+    #[tokio::test]
+    async fn a_buffered_body_is_bounded_by_low_speed() {
+        let (url, _hold) = stalled_sse_server(SSE_HEAD);
+        let timeouts = Timeouts {
+            low_speed: SHORT,
+            stream: LONG,
+            ..Timeouts::default()
+        };
+        let client = direct_client(timeouts, Timeouts::bound);
+        let request = client.get(&url).build().unwrap();
+        let error = ok_text(&client, request).await.unwrap_err();
+        assert!(
+            matches!(&error, AgentError::Http(e) if e.is_timeout()),
+            "{error}"
+        );
     }
 
     #[tokio::test]
     async fn a_body_cut_mid_stream_retries_as_transient() {
         let (url, hold) = stalled_sse_server(CHUNKED_HEAD);
         drop(hold);
-        let client = direct_client(Timeouts::default());
+        let client = direct_client(Timeouts::default(), Timeouts::stream_bound);
         let error = first_sse_event(&client, &url, LONG).await.unwrap_err();
         assert!(
             matches!(&error, AgentError::Io(e) if e.kind() == io::ErrorKind::Other),
@@ -1135,7 +1379,7 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_is_read_as_the_api_error_it_is() {
         let (base_url, requests) = serve(REDIRECT_SCRIPT);
-        let client = direct_client(Timeouts::default());
+        let client = direct_client(Timeouts::default(), Timeouts::bound);
         let error = async {
             let request = client.get(base_url.as_str()).build()?;
             ok_text(&client, request).await

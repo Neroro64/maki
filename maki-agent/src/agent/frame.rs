@@ -36,8 +36,7 @@ const UPDATE_CLOSE: &str = "\n</context-update>";
 pub(crate) const PLAN_ENDED: &str = "Plan mode ended. You may edit files again.";
 const INSTRUCTIONS_GONE: &str = "No project instructions apply anymore.";
 const FINGERPRINT_BYTES: usize = 16;
-pub(crate) const FRAME_REBUILT: &str =
-    "The tools or the system prompt changed, so the prompt was rebuilt and its cache starts over.";
+pub(crate) const FRAME_REBUILT: &str = "The tools, the system prompt or the provider changed, so the prompt was rebuilt and its cache starts over.";
 
 /// What a session would start with if it started now, for one model.
 pub struct RunContext {
@@ -181,14 +180,19 @@ fn hint_facts(slots: &ResolvedPrompts) -> BTreeMap<String, String> {
     hints
 }
 
-/// Hashes what no update can describe: the base tools, the MCP deferral mode
-/// (it shapes every MCP entry) and the host's own prompt text. The hash is the
-/// same in every process, so a resumed session can tell if its frame still fits.
+/// Hashes what no update can describe: the base tools, the provider dialect
+/// (its reasoning fields are bound to it), the MCP deferral mode (it shapes
+/// every MCP entry) and the host's own prompt text. The hash is the same in
+/// every process, so a resumed session can tell if its frame still fits.
 pub(crate) fn fingerprint(context: &RunContext, mcp: Option<&McpSession>, model: &Model) -> String {
     let mut hasher = Sha256::new();
     hasher.update(context.tools.definitions().to_string());
     hasher.update([0]);
     hasher.update(&context.authored);
+    hasher.update([0]);
+    hasher.update(model.provider.as_bytes());
+    hasher.update([0]);
+    hasher.update(format!("{:?}", model.family));
     if mcp.is_some() {
         hasher.update([0]);
         hasher.update(format!("{:?}", ToolDeferral::for_model(model)));
@@ -288,6 +292,9 @@ pub(crate) enum FrameFit {
 /// cache is gone anyway, so the signatures go here and the text stays for the
 /// transcript. Only lenient accounts lose anything: the old reasoning they
 /// still showed the model.
+///
+/// Another provider reads a signature its own way, so a switch of provider
+/// takes this branch too (see [`fingerprint`]).
 pub(crate) fn fit_frame(
     history: &mut History,
     context: RunContext,
@@ -416,6 +423,7 @@ mod tests {
     use crate::AgentConfig;
     use crate::mcp::test_support::stub_session;
     use arc_swap::ArcSwap;
+    use maki_providers::{ContentBlock, Role};
     use serde_json::json;
     use test_case::test_case;
 
@@ -425,6 +433,11 @@ mod tests {
     const NATIVE_MODEL: &str = "anthropic/claude-opus-5";
     const OTHER_NATIVE_MODEL: &str = "anthropic/claude-sonnet-5";
     const CLIENT_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+    const GOOGLE_MODEL: &str = "google/gemini-2.5-pro";
+    const REASONING: &str = "weigh both options";
+    const SIGNATURE: &str = "sig";
+    const TOOL_ID: &str = "call_1";
+    const TOOL_NAME: &str = "read";
     const INSTRUCTIONS: &str = "\n\nProject instructions:\nbe nice";
     const APPEND: &str = "You review the auth module only.";
     const APPENDED: &str = "\nYou review the auth module only.";
@@ -543,6 +556,74 @@ mod tests {
             fingerprint(&context("a", ""), Some(&mcp), &model(CLIENT_MODEL)),
             "a model without tool search shapes the MCP entries another way"
         );
+    }
+
+    #[test_case(NATIVE_MODEL, GOOGLE_MODEL,    false ; "another_provider_differs")]
+    #[test_case(NATIVE_MODEL, OTHER_NATIVE_MODEL, true ; "same_provider_matches")]
+    fn fingerprint_follows_the_provider(left: &str, right: &str, same: bool) {
+        let _home = isolated_home();
+        let left = fingerprint(&context("a", ""), None, &model(left));
+        let right = fingerprint(&context("a", ""), None, &model(right));
+        assert_eq!(left == right, same);
+    }
+
+    fn signed_message() -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: REASONING.into(),
+                    signature: Some(SIGNATURE.into()),
+                    reasoning_id: None,
+                    reasoning_opaque: None,
+                },
+                ContentBlock::ToolUse {
+                    id: TOOL_ID.into(),
+                    name: TOOL_NAME.into(),
+                    input: json!({}),
+                    thought_signature: Some(SIGNATURE.into()),
+                    input_error: None,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// A signature is read back by the provider that wrote it, and Anthropic
+    /// sends a foreign one verbatim, so the switch has to rebuild the frame.
+    #[test_case(GOOGLE_MODEL, NATIVE_MODEL,       FrameFit::Rebuilt, false ; "another_provider_unbinds")]
+    #[test_case(NATIVE_MODEL, OTHER_NATIVE_MODEL, FrameFit::Kept,     true  ; "same_provider_keeps")]
+    fn switching_the_model_fits_the_signed_history(
+        before: &str,
+        after: &str,
+        fit: FrameFit,
+        signed: bool,
+    ) {
+        let _home = isolated_home();
+        let mut history = History::new(vec![Message::user("go".into())]);
+        fit_frame(&mut history, context("a", ""), None, &model(before));
+        history.push(signed_message());
+
+        assert_eq!(
+            fit_frame(&mut history, context("a", ""), None, &model(after)),
+            fit
+        );
+        let blocks = &history.as_slice()[1].content;
+        assert!(
+            matches!(&blocks[0], ContentBlock::Thinking { thinking, .. } if thinking == REASONING),
+            "the reasoning text stays for the transcript"
+        );
+        let bound: Vec<bool> = blocks
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Thinking { signature, .. } => signature.is_some(),
+                ContentBlock::ToolUse {
+                    thought_signature, ..
+                } => thought_signature.is_some(),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(bound, [signed, signed]);
     }
 
     fn host_context(host: &HostPrompt) -> RunContext {

@@ -192,9 +192,10 @@ pub fn error_chain(error: &(dyn Error + 'static)) -> String {
 /// tunnel.
 ///
 /// A timeout stays out: both the connect timeout and the read timeout answer
-/// `is_timeout()`, and an expired connect and a stall on a stream that was
-/// already flowing want opposite budgets, which the error alone cannot say.
-/// So a timeout retries as transient, unbounded, and a blackholed SYN keeps
+/// `is_timeout()`, and an expired connect and a stall on a buffered body want
+/// opposite budgets, which the error alone cannot say. A streamed body never
+/// reaches here, since its reader reports a stall as a timeout of its own. So
+/// a timeout retries as transient, unbounded, and a blackholed SYN keeps
 /// trying where a refused port gives up in seconds. Splitting the two means
 /// tracking whether any byte ever arrived.
 pub fn is_connect_failure(error: &ReqwestError) -> bool {

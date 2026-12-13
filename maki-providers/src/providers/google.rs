@@ -26,7 +26,10 @@ use crate::{
     StreamResponse, ThinkingConfig, TokenUsage,
 };
 
-use super::{KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseBody, http_client, ok_sse, ok_text};
+use super::{
+    KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseBody, SseErrorDetail, SseErrorPayload,
+    http_client, http_client_streaming, ok_sse, ok_text,
+};
 
 pub(crate) const SLUG: &str = "google";
 const DISPLAY_NAME: &str = "Google";
@@ -119,6 +122,7 @@ fn resolve_auth_from_key(key: &str, base_url: Option<String>) -> Result<Resolved
 
 pub struct Google {
     client: Client,
+    stream_client: Client,
     auth: Arc<Mutex<ResolvedAuth>>,
     key_pool: Option<KeyPool>,
     stream_timeout: Duration,
@@ -136,6 +140,7 @@ impl Google {
         let resolved = resolve_auth_from_key(pool.current(), resolved_base_url.clone())?;
         Ok(Self {
             client: http_client(timeouts),
+            stream_client: http_client_streaming(timeouts),
             auth: Arc::new(Mutex::new(resolved)),
             key_pool: Some(pool),
             stream_timeout: timeouts.stream,
@@ -151,6 +156,7 @@ impl Google {
         let resolved_base_url = auth.lock().unwrap().base_url.clone();
         Self {
             client: http_client(timeouts),
+            stream_client: http_client_streaming(timeouts),
             auth,
             key_pool: None,
             stream_timeout: timeouts.stream,
@@ -246,7 +252,7 @@ impl Google {
                 .body(json_body),
         )?;
 
-        ok_sse(&self.client, request, self.stream_timeout, |body| {
+        ok_sse(&self.stream_client, request, self.stream_timeout, |body| {
             parse_sse(body, event_tx)
         })
         .await
@@ -524,6 +530,8 @@ struct SseUsageMetadata {
 struct SseResponse {
     candidates: Option<Vec<SseCandidate>>,
     usage_metadata: Option<SseUsageMetadata>,
+    /// A streamed failure rides inside a 200, so this object is the only failure signal.
+    error: Option<SseErrorDetail>,
 }
 
 #[derive(Deserialize)]
@@ -581,6 +589,20 @@ fn push_or_extend_thinking(
     }
 }
 
+/// A later `finishReason` must not erase what an earlier chunk already said: `ToolUse`
+/// carries the tool blocks that still have to run, and `EndTurn` is what any tag this build
+/// does not know becomes.
+fn merge_stop_reason(slot: &mut Option<StopReason>, next: StopReason) {
+    let replaces = match slot {
+        None | Some(StopReason::EndTurn) => true,
+        Some(StopReason::MaxTokens) => next != StopReason::EndTurn,
+        Some(StopReason::ToolUse) => false,
+    };
+    if replaces {
+        *slot = Some(next);
+    }
+}
+
 async fn parse_sse(
     mut events: SseBody,
     event_tx: &UnboundedSender<ProviderEvent>,
@@ -602,6 +624,10 @@ async fn parse_sse(
             }
         };
 
+        if let Some(error) = chunk.error {
+            return Err(SseErrorPayload { error }.into_agent_error());
+        }
+
         if let Some(meta) = chunk.usage_metadata {
             if let Some(cached) = meta.cached_content_token_count {
                 usage.cache_read = cached;
@@ -619,7 +645,7 @@ async fn parse_sse(
 
         for candidate in candidates {
             if let Some(reason) = candidate.finish_reason {
-                stop_reason = Some(StopReason::from_google(&reason)).or(stop_reason);
+                merge_stop_reason(&mut stop_reason, StopReason::from_google(&reason));
             }
 
             let Some(content) = candidate.content else {
@@ -645,7 +671,7 @@ async fn parse_sse(
                         thought_signature,
                         input_error: None,
                     });
-                    stop_reason = Some(StopReason::ToolUse);
+                    merge_stop_reason(&mut stop_reason, StopReason::ToolUse);
                 } else if let Some(text) = part.text {
                     if part.thought.unwrap_or(false) {
                         if !text.is_empty() {
@@ -683,6 +709,14 @@ mod tests {
     const PATH_PROP: &str = "path";
     const EMPTY_PROPERTIES_REJECTED: &str =
         "Gemini rejects a function whose parameters is an object with no properties";
+    const ERROR_MESSAGE: &str = "quota exceeded";
+    const TOOL_CALL_CHUNK: &str = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"bash","args":{"cmd":"ls"}}}]}}]}"#;
+    const STOP_CHUNK: &str =
+        r#"{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}]}"#;
+    const MAX_TOKENS_CHUNK: &str =
+        r#"{"candidates":[{"content":{"parts":[{"text":"trunc"}]},"finishReason":"MAX_TOKENS"}]}"#;
+    const RATE_LIMIT_STATUS: u16 = 429;
+    const UNAVAILABLE_STATUS: u16 = 503;
 
     fn test_auth() -> Arc<Mutex<ResolvedAuth>> {
         Arc::new(Mutex::new(ResolvedAuth::for_test(
@@ -1167,6 +1201,50 @@ mod tests {
             &result.message.content[1],
             ContentBlock::Text { text } if text == "answer"
         ));
+    }
+
+    /// Gemini repeats `finishReason` on the chunk that ends the candidate, which arrives
+    /// after the functionCall it does not mention. A tool block that streamed stays a tool
+    /// call, and a truncation stays one.
+    #[test_case(TOOL_CALL_CHUNK, STOP_CHUNK, StopReason::ToolUse ; "stop_after_a_tool_call_keeps_tool_use")]
+    #[test_case(TOOL_CALL_CHUNK, MAX_TOKENS_CHUNK, StopReason::ToolUse ; "max_tokens_after_a_tool_call_keeps_tool_use")]
+    #[test_case(MAX_TOKENS_CHUNK, STOP_CHUNK, StopReason::MaxTokens ; "stop_after_max_tokens_keeps_max_tokens")]
+    #[test_case(STOP_CHUNK, TOOL_CALL_CHUNK, StopReason::ToolUse ; "a_tool_call_still_wins")]
+    #[tokio::test]
+    async fn a_later_finish_reason_does_not_erase_an_earlier_one(
+        first: &str,
+        second: &str,
+        expected: StopReason,
+    ) {
+        let data = format!("data: {first}\n\ndata: {second}\n\n");
+        let (tx, _rx) = unbounded_channel();
+        let result = parse_sse(sse_body(data), &tx).await.unwrap();
+        assert_eq!(result.stop_reason, Some(expected));
+    }
+
+    /// An error object arrives in a 200 body, so nothing before this check treats it as one.
+    #[test_case(RATE_LIMIT_STATUS ; "rate_limited")]
+    #[test_case(UNAVAILABLE_STATUS ; "unavailable")]
+    #[tokio::test]
+    async fn a_midstream_error_payload_is_an_api_error(status: u16) {
+        let data = format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}),
+            json!({"error": {"code": status, "message": ERROR_MESSAGE, "status": "FAILED_PRECONDITION"}}),
+        );
+        let (tx, _rx) = unbounded_channel();
+        let error = parse_sse(sse_body(data), &tx).await.unwrap_err();
+        match error {
+            AgentError::Api {
+                status: got,
+                message,
+                ..
+            } => {
+                assert_eq!(got, status);
+                assert_eq!(message, ERROR_MESSAGE);
+            }
+            other => panic!("expected an Api error, got: {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -116,6 +116,7 @@ const NANO_AIU_PER_USD: f64 = 100_000_000_000.0;
 
 pub struct Copilot {
     client: Client,
+    stream_client: Client,
     stream_timeout: Duration,
     credentials: Credentials,
     system_prefix: Option<String>,
@@ -137,6 +138,7 @@ impl Copilot {
         auth::load_token()?;
         Ok(Self {
             client: super::http_client(timeouts),
+            stream_client: super::http_client_streaming(timeouts),
             stream_timeout: timeouts.stream,
             credentials: Credentials::Discovered(AsyncMutex::default()),
             system_prefix: None,
@@ -150,6 +152,7 @@ impl Copilot {
     ) -> Self {
         Self {
             client: super::http_client(timeouts),
+            stream_client: super::http_client_streaming(timeouts),
             stream_timeout: timeouts.stream,
             credentials: Credentials::Routed(auth),
             system_prefix: None,
@@ -298,7 +301,7 @@ impl Copilot {
         }
 
         let request = self.build_post(&auth, CHAT_COMPLETIONS_PATH, &body, &[], turn.session_id)?;
-        super::ok_sse(&self.client, request, self.stream_timeout, |body| {
+        super::ok_sse(&self.stream_client, request, self.stream_timeout, |body| {
             openai_compat::parse_sse(body, turn.event_tx, false)
         })
         .await
@@ -335,7 +338,7 @@ impl Copilot {
             headers.insert(INTERACTION_ID_HEADER, value);
         }
         responses::do_stream(
-            &self.client,
+            &self.stream_client,
             turn.model,
             &headers,
             &body,
@@ -362,7 +365,7 @@ impl Copilot {
             &[("anthropic-version", super::anthropic::API_VERSION)],
             turn.session_id,
         )?;
-        super::ok_sse(&self.client, request, self.stream_timeout, |body| {
+        super::ok_sse(&self.stream_client, request, self.stream_timeout, |body| {
             super::anthropic::parse_sse(body, turn.event_tx, ThinkingDisplay::Summarized)
         })
         .await
@@ -1081,11 +1084,14 @@ mod tests {
     const TOKEN: &str = "ghu-test-discovery";
     const GATEWAY_HEADER: &str = "x-gateway-key";
     const UNSET_VAR_VALUE: &str = "${MAKI_TEST_COPILOT_UNSET}";
+    const CHAT_MODEL: &str = "gemini-4-carbon";
+    const CLAUDE_MODEL: &str = "claude-opus-5";
+    const GPT_MODEL: &str = "gpt-5.4";
+    const CHAT_MODEL_SPEC: &str = "copilot/gemini-4-carbon";
 
-    #[test]
-    fn endpoint_prefers_messages_then_responses_then_chat() {
-        let mut model = CopilotModel {
-            id: "claude-sonnet-4.5".into(),
+    fn catalog_model(id: &str, endpoints: &[&str]) -> CopilotModel {
+        CopilotModel {
+            id: id.into(),
             policy: None,
             capabilities: CopilotModelCapabilities {
                 model_type: "chat".into(),
@@ -1095,8 +1101,57 @@ mod tests {
             is_chat_default: false,
             model_picker_enabled: true,
             model_picker_category: None,
-            supported_endpoints: vec![CHAT_COMPLETIONS_PATH.into(), MESSAGES_PATH.into()],
-        };
+            supported_endpoints: endpoints
+                .iter()
+                .map(|endpoint| (*endpoint).into())
+                .collect(),
+        }
+    }
+
+    /// A turn that streams is cut by the stream deadline, not by `low_speed`:
+    /// the read timeout would end a prefill Copilot has not answered yet.
+    #[test_case(CHAT_MODEL, &[CHAT_COMPLETIONS_PATH], CHAT_MODEL_SPEC ; "chat_completions")]
+    #[test_case(CLAUDE_MODEL, &[MESSAGES_PATH], CLAUDE_SPEC ; "messages")]
+    #[test_case(GPT_MODEL, &[RESPONSES_PATH], GPT_SPEC ; "responses")]
+    #[tokio::test]
+    async fn a_streamed_turn_is_cut_by_the_stream_deadline_only(
+        model_id: &str,
+        endpoints: &[&str],
+        spec: &str,
+    ) {
+        let (endpoint, _hold) = crate::providers::tests::stalled_stream_server();
+        let auth = ResolvedAuth::for_test(
+            Some(endpoint),
+            vec![("Authorization".into(), format!("Bearer {TOKEN}"))],
+        );
+        let copilot = Copilot::with_auth(
+            Arc::new(Mutex::new(auth)),
+            crate::providers::tests::stall_timeouts(),
+        );
+        copilot.remember(vec![catalog_model(model_id, endpoints)]);
+        let model = Model::from_spec(spec).unwrap();
+        let (tx, _rx) = unbounded_channel();
+
+        crate::providers::tests::assert_cut_by_the_stream_deadline(async {
+            copilot
+                .stream_message(
+                    &model,
+                    &[Message::user("hi".into())],
+                    "sys",
+                    &json!([]),
+                    &tx,
+                    RequestOptions::default(),
+                    None,
+                )
+                .await
+                .map(|_| ())
+        })
+        .await;
+    }
+
+    #[test]
+    fn endpoint_prefers_messages_then_responses_then_chat() {
+        let mut model = catalog_model("claude-sonnet-4.5", &[CHAT_COMPLETIONS_PATH, MESSAGES_PATH]);
         assert_eq!(model.endpoint(), Endpoint::Messages);
 
         model.supported_endpoints = vec![RESPONSES_PATH.into()];

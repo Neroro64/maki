@@ -138,7 +138,7 @@ impl Provider for Xai {
                     .with_retry(|| async {
                         let auth = self.auth.current();
                         responses::do_stream(
-                            self.compat.client(),
+                            self.compat.stream_client(),
                             model,
                             &parse_headers(proxy_request_headers(model, session_id))?,
                             &body,

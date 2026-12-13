@@ -4,9 +4,12 @@
 //! Provider prompt caches (Anthropic ephemeral breakpoints, Gemini implicit
 //! prefix caches, OpenAI sticky slots) expire after ~5 minutes of inactivity.
 //! Re-sending the session's exact `system`, `tools`, and `messages` prefix with
-//! a minimal 1-token output budget (`ThinkingConfig::Off`, discarded reply)
-//! refreshes the server's cache TTL at cached-read rates instead of paying a
-//! full uncached prompt rebuild when the tool or background subagent settles.
+//! the session's own thinking settings and the smallest output budget its
+//! endpoint takes (discarded reply) refreshes the server's cache TTL at
+//! cached-read rates instead of paying a full uncached prompt rebuild when the
+//! tool or background subagent settles. Anthropic only reuses an entry for a
+//! request whose thinking matches the one that wrote it, so a ping that
+//! rewrote it would write a second entry and leave the session's own alone.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +28,8 @@ use super::history::{History, UNAVAILABLE_RESULT, close_dangling_tool_calls};
 use crate::cancel::CancelToken;
 use crate::{AgentEvent, CacheKeepaliveEvent, EventSender, RunLedger};
 
+/// Smallest output a ping asks for on its own. An endpoint with a higher floor
+/// raises the number where it builds its body.
 const KEEPALIVE_MAX_TOKENS: u32 = 1;
 const KEEPALIVE_PING_TEXT: &str = ".";
 const MIN_SLEEP_SKIP_SECS: f64 = 30.0;
@@ -33,10 +38,33 @@ pub struct KeepaliveSpec<'a> {
     pub provider: &'a dyn Provider,
     pub model: &'a Model,
     pub history: &'a History,
+    /// What the session runs its turns with. The ping has to send it too, or
+    /// the provider keys a cache entry the session never reads.
+    pub thinking: ThinkingConfig,
     pub fast: bool,
     pub session_id: Option<&'a SessionRef>,
     pub event_tx: &'a EventSender,
     pub ledger: Option<&'a RunLedger>,
+}
+
+impl KeepaliveSpec<'_> {
+    /// The `max_tokens` the ping carries, and the request options it sends
+    /// them with. A dialect spends at most half its `max_tokens` on thinking
+    /// ([`Model::thinking_ceiling`], and `planned_output` sizes a turn the
+    /// same way), so anything under twice the session's budget arrives cut
+    /// down: a different thinking block than the one the cached entry holds.
+    fn request(&self) -> (Model, RequestOptions) {
+        let opts = RequestOptions {
+            thinking: self.thinking,
+            fast: self.fast,
+        }
+        .clamped(self.model);
+        let budget = opts
+            .thinking
+            .reserved_thinking(self.model)
+            .map_or(KEEPALIVE_MAX_TOKENS, |budget| budget.saturating_mul(2));
+        (self.model.with_turn_output(budget), opts)
+    }
 }
 
 /// True when any tool call in the round is an explicit long sleep (`sleep`,
@@ -151,7 +179,7 @@ fn parse_duration_secs(arg: &str) -> Option<f64> {
     num.parse::<f64>().ok().map(|v| v * mult)
 }
 
-/// Sends one 1-token keepalive request over `spec.history` without mutating it.
+/// Sends one keepalive request over `spec.history` without mutating it.
 /// Dangling tool calls (in-flight tool wait) are closed on a scratch clone, and
 /// a trailing assistant reply gets a 1-char synthetic user turn so every API
 /// accepts the message sequence while reading the entire history from cache.
@@ -177,12 +205,7 @@ pub async fn send_keepalive_once(spec: KeepaliveSpec<'_>, cancel: &CancelToken) 
     else {
         return;
     };
-    let fitted = spec.model.with_turn_output(KEEPALIVE_MAX_TOKENS);
-    let opts = RequestOptions {
-        thinking: ThinkingConfig::Off,
-        fast: spec.fast,
-    }
-    .clamped(&fitted);
+    let (fitted, opts) = spec.request();
     let (ptx, _prx) = unbounded_channel();
     let result = cancel
         .race(spec.provider.stream_message(
@@ -237,6 +260,7 @@ pub async fn keepalive_loop(interval: Duration, spec: KeepaliveSpec<'_>, cancel:
                 provider: spec.provider,
                 model: spec.model,
                 history: spec.history,
+                thinking: spec.thinking,
                 fast: spec.fast,
                 session_id: spec.session_id,
                 event_tx: spec.event_tx,
@@ -257,6 +281,7 @@ mod tests {
     use maki_providers::provider::BoxFuture;
     use maki_providers::{ContentBlock, ModelInfo, ProviderEvent, StreamResponse, TokenUsage};
     use maki_storage::id::MakiId;
+    use maki_storage::sessions::Effort;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
     use test_case::test_case;
@@ -279,6 +304,7 @@ mod tests {
         max_output: Option<u32>,
         message_count: usize,
         session_id: Option<String>,
+        thinking: ThinkingConfig,
     }
 
     struct RecordingProvider {
@@ -293,13 +319,14 @@ mod tests {
             _system: &'a str,
             _tools: &'a Value,
             _event_tx: &'a UnboundedSender<ProviderEvent>,
-            _opts: RequestOptions,
+            opts: RequestOptions,
             session_id: Option<&'a SessionRef>,
         ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
             self.seen.lock().unwrap().push(SeenCall {
                 max_output: model.output_tokens(),
                 message_count: messages.len(),
                 session_id: session_id.map(|s| s.as_str().to_owned()),
+                thinking: opts.thinking,
             });
             Box::pin(async {
                 Ok(StreamResponse {
@@ -322,6 +349,78 @@ mod tests {
 
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, crate::AgentError>> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    const EXPLICIT_THINKING: u32 = 4_096;
+
+    async fn ping(model: &Model, thinking: ThinkingConfig, history: &History) -> Vec<SeenCall> {
+        let provider = RecordingProvider {
+            seen: Mutex::new(Vec::new()),
+        };
+        let session = SessionRef::from(MakiId::generate());
+        let (tx, _rx) = unbounded_channel::<Envelope>();
+        let event_tx = EventSender::new(tx, 1);
+        send_keepalive_once(
+            KeepaliveSpec {
+                provider: &provider,
+                model,
+                history,
+                thinking,
+                fast: false,
+                session_id: Some(&session),
+                event_tx: &event_tx,
+                ledger: None,
+            },
+            &CancelToken::none(),
+        )
+        .await;
+        provider.seen.lock().unwrap().drain(..).collect()
+    }
+
+    fn framed(model: &Model) -> History {
+        let mut history = History::new(vec![Message::user("audit repo".into())]);
+        fit_frame(
+            &mut history,
+            RunContext::fixed("sys".into(), RequestTools::default()),
+            None,
+            model,
+        );
+        history
+    }
+
+    /// A ping that sends other thinking than the session writes a second cache
+    /// entry and refreshes nothing the session reads, and one whose budget cuts
+    /// that thinking down sends a third. Both have to match a live turn.
+    #[test_case(ThinkingConfig::Off ; "thinking_off")]
+    #[test_case(ThinkingConfig::Effort(Effort::High) ; "an_effort_level")]
+    #[test_case(ThinkingConfig::Budget(EXPLICIT_THINKING) ; "an_explicit_budget")]
+    #[tokio::test]
+    async fn a_ping_sends_the_sessions_thinking_with_room_above_it(thinking: ThinkingConfig) {
+        let model = Model::from_spec("anthropic/claude-sonnet-4-5").unwrap();
+        let seen = ping(&model, thinking, &framed(&model)).await;
+
+        assert_eq!(seen.len(), 1);
+        let sent = seen[0].thinking;
+        assert_eq!(
+            sent,
+            thinking.clamped(&model),
+            "a live turn sends {thinking}"
+        );
+        let max_output = seen[0].max_output.expect("a ping always sizes its output");
+        match thinking.reserved_thinking(&model) {
+            Some(budget) => {
+                assert!(
+                    max_output > budget,
+                    "{max_output} leaves no room above {budget}"
+                );
+                assert_eq!(
+                    sent.request_thinking(&model.with_turn_output(max_output)),
+                    Some(budget),
+                    "the ping's budget must not cut the thinking a live turn sends"
+                );
+            }
+            None => assert_eq!(max_output, KEEPALIVE_MAX_TOKENS),
         }
     }
 
@@ -359,6 +458,7 @@ mod tests {
                 provider: &provider,
                 model: &model,
                 history: &history,
+                thinking: ThinkingConfig::Off,
                 fast: false,
                 session_id: Some(&session),
                 event_tx: &event_tx,

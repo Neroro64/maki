@@ -607,7 +607,7 @@ impl Provider for CompatProvider {
                     body = hook.call(body, &ctx).await?;
                 }
                 return responses::do_stream(
-                    self.compat.client(),
+                    self.compat.stream_client(),
                     model,
                     &HeaderMap::new(),
                     &body,

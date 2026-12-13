@@ -145,8 +145,24 @@ struct MessageStartEvent {
 enum SseContentBlock {
     Text,
     Thinking,
-    RedactedThinking { data: String },
-    ToolUse { id: String, name: String },
+    RedactedThinking {
+        data: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+    },
+    /// A block this build does not model. It keeps its slot so later `index` values still
+    /// land on the block they name.
+    #[serde(other)]
+    Unmodeled,
+}
+
+/// A slot per announced block, so a delta's `index` addresses its own block even when the
+/// block itself is one this build cannot hold.
+enum BlockSlot {
+    Modeled(ContentBlock),
+    Unmodeled,
 }
 
 #[derive(Deserialize)]
@@ -449,7 +465,7 @@ pub(crate) fn build_request_body_with_system(
 }
 
 pub(super) struct EventParser {
-    content_blocks: Vec<ContentBlock>,
+    content_blocks: Vec<BlockSlot>,
     current_tool_json: String,
     current_block_idx: usize,
     usage: TokenUsage,
@@ -495,22 +511,24 @@ impl EventParser {
                     self.current_block_idx = ev.index;
                     match ev.content_block {
                         SseContentBlock::Text => {
-                            self.content_blocks.push(ContentBlock::Text {
-                                text: String::new(),
-                            });
+                            self.content_blocks
+                                .push(BlockSlot::Modeled(ContentBlock::Text {
+                                    text: String::new(),
+                                }));
                         }
                         SseContentBlock::Thinking => {
-                            self.content_blocks.push(ContentBlock::Thinking {
-                                thinking: String::new(),
-                                signature: None,
-                                reasoning_id: None,
-                                progress_update: false,
-                                reasoning_opaque: None,
-                            });
+                            self.content_blocks
+                                .push(BlockSlot::Modeled(ContentBlock::Thinking {
+                                    thinking: String::new(),
+                                    signature: None,
+                                    reasoning_id: None,
+                                    reasoning_opaque: None,
+                                    progress_update: false,
+                                }));
                         }
                         SseContentBlock::RedactedThinking { data } => {
                             self.content_blocks
-                                .push(ContentBlock::RedactedThinking { data });
+                                .push(BlockSlot::Modeled(ContentBlock::RedactedThinking { data }));
                         }
                         SseContentBlock::ToolUse { id, name } => {
                             self.current_tool_json.clear();
@@ -519,65 +537,40 @@ impl EventParser {
                                 name: name.clone(),
                             })?;
                             self.content_blocks
-                                .push(ContentBlock::tool_use(id, name, Value::Null));
+                                .push(BlockSlot::Modeled(ContentBlock::tool_use(
+                                    id,
+                                    name,
+                                    Value::Null,
+                                )));
+                        }
+                        SseContentBlock::Unmodeled => {
+                            self.content_blocks.push(BlockSlot::Unmodeled)
                         }
                     }
                 }
                 Err(e) => warn!(error = %e, "failed to parse content_block_start"),
             },
             "content_block_delta" => match serde_json::from_str::<ContentBlockDeltaEvent>(data) {
-                Ok(ev) => {
-                    self.current_block_idx = ev.index;
-                    let block = self.content_blocks.get_mut(self.current_block_idx);
-                    match ev.delta {
-                        Delta::Text { text } => {
-                            if !text.is_empty() {
-                                if let Some(ContentBlock::Text { text: t }) = block {
-                                    t.push_str(&text);
-                                }
-                                event_tx.send(ProviderEvent::TextDelta { text })?;
-                            }
-                        }
-                        Delta::Thinking { thinking } => {
-                            if !thinking.is_empty() {
-                                if let Some(ContentBlock::Thinking { thinking: t, .. }) = block {
-                                    t.push_str(&thinking);
-                                }
-                                if !self.progress_updates {
-                                    event_tx
-                                        .send(ProviderEvent::ThinkingDelta { text: thinking })?;
-                                }
-                            }
-                        }
-                        Delta::Signature { signature } => {
-                            if let Some(ContentBlock::Thinking { signature: sig, .. }) = block {
-                                *sig = Some(signature);
-                            }
-                        }
-                        Delta::InputJson { partial_json } => {
-                            self.current_tool_json.push_str(&partial_json);
-                        }
-                    }
-                }
+                Ok(ev) => self.delta(ev, event_tx)?,
                 Err(e) => warn!(error = %e, "failed to parse content_block_delta"),
             },
             "content_block_stop" => match self.content_blocks.get_mut(self.current_block_idx) {
-                Some(ContentBlock::Thinking {
+                Some(BlockSlot::Modeled(ContentBlock::Thinking {
                     thinking,
                     progress_update,
                     ..
-                }) if self.progress_updates && !thinking.is_empty() => {
+                })) if self.progress_updates && !thinking.is_empty() => {
                     *progress_update = true;
                     event_tx.send(ProviderEvent::ProgressUpdate {
                         text: thinking.clone(),
                     })?;
                 }
-                Some(ContentBlock::ToolUse {
+                Some(BlockSlot::Modeled(ContentBlock::ToolUse {
                     name,
                     input,
                     input_error,
                     ..
-                }) => {
+                })) => {
                     match parse_tool_input(name, &self.current_tool_json) {
                         Ok(v) => *input = v,
                         Err(error) => {
@@ -639,11 +632,59 @@ impl EventParser {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// Deltas for a block this build does not model are dropped, never applied elsewhere.
+    fn delta(
+        &mut self,
+        ev: ContentBlockDeltaEvent,
+        event_tx: &UnboundedSender<ProviderEvent>,
+    ) -> Result<(), AgentError> {
+        self.current_block_idx = ev.index;
+        let Some(BlockSlot::Modeled(block)) = self.content_blocks.get_mut(ev.index) else {
+            return Ok(());
+        };
+        match ev.delta {
+            Delta::Text { text } => {
+                if !text.is_empty() {
+                    if let ContentBlock::Text { text: t } = block {
+                        t.push_str(&text);
+                    }
+                    event_tx.send(ProviderEvent::TextDelta { text })?;
+                }
+            }
+            Delta::Thinking { thinking } => {
+                if !thinking.is_empty() {
+                    if let ContentBlock::Thinking { thinking: t, .. } = block {
+                        t.push_str(&thinking);
+                    }
+                    if !self.progress_updates {
+                        event_tx.send(ProviderEvent::ThinkingDelta { text: thinking })?;
+                    }
+                }
+            }
+            Delta::Signature { signature } => {
+                if let ContentBlock::Thinking { signature: sig, .. } = block {
+                    sig.get_or_insert_default().push_str(&signature);
+                }
+            }
+            Delta::InputJson { partial_json } => {
+                self.current_tool_json.push_str(&partial_json);
+            }
+        }
+        Ok(())
+    }
+
     pub fn finish(self) -> StreamResponse {
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
-                content: self.content_blocks,
+                content: self
+                    .content_blocks
+                    .into_iter()
+                    .filter_map(|slot| match slot {
+                        BlockSlot::Modeled(block) => Some(block),
+                        BlockSlot::Unmodeled => None,
+                    })
+                    .collect(),
                 ..Default::default()
             },
             usage: self.usage,
@@ -655,22 +696,109 @@ impl EventParser {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
     use std::sync::Arc;
 
     use maki_config::ThinkingDisplay;
     use serde_json::{Value, json};
     use test_case::test_case;
+    use tokio::sync::mpsc::unbounded_channel;
 
     use super::{
-        LONG_CONTEXT_SUFFIX, LONG_CONTEXT_WINDOW, SystemBlock, build_request_body_with_system,
-        direct_model_id, long_context_window, strip_long_context,
+        EventParser, LONG_CONTEXT_SUFFIX, LONG_CONTEXT_WINDOW, SystemBlock,
+        build_request_body_with_system, direct_model_id, long_context_window, strip_long_context,
     };
     use crate::model::{FactSources, Model, ModelFamily, ModelPricing, ModelTier};
     use crate::providers::wire_fixture::{LOADED_TOOL, SYSTEM, deferred, tool_load_turn, tools};
-    use crate::{Message, ThinkingConfig};
+    use crate::{ContentBlock, Effort, Message, ProviderEvent, StreamResponse, ThinkingConfig};
 
     const OBSERVATION_BODY: &str = "Background task find auth finished:\n\nok";
     const OBSERVATION_LINE: &str = "Background agent finished: find auth";
+    const BLOCK_TEXT: &str = "Hello";
+    const UNMODELED_BLOCK_START: &str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_1"}}"#;
+    const UNMODELED_BLOCK_STOP: &str = r#"{"type":"content_block_stop","index":0}"#;
+    const THINKING_BLOCK_START: &str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#;
+    const THINKING_DELTA: &str = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#;
+    const FIRST_SIGNATURE_CHUNK: &str = "c2lnbmF0";
+    const SECOND_SIGNATURE_CHUNK: &str = "dXJlLTE=";
+    const EXPLICIT_THINKING: u32 = 2_048;
+
+    fn parse_stream(steps: &[(&str, &str)]) -> (StreamResponse, Vec<ProviderEvent>) {
+        let (tx, mut rx) = unbounded_channel();
+        let mut parser = EventParser::new();
+        for (event, data) in steps {
+            let _ = parser.process(event, data, &tx).unwrap();
+        }
+        (
+            parser.finish(),
+            iter::from_fn(|| rx.try_recv().ok()).collect(),
+        )
+    }
+
+    fn text_block_start(index: usize) -> String {
+        format!(
+            r#"{{"type":"content_block_start","index":{index},"content_block":{{"type":"text","text":""}}}}"#
+        )
+    }
+
+    fn text_delta(index: usize, text: &str) -> String {
+        format!(
+            r#"{{"type":"content_block_delta","index":{index},"delta":{{"type":"text_delta","text":"{text}"}}}}"#
+        )
+    }
+
+    fn signature_delta(signature: &str) -> String {
+        format!(
+            r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"signature_delta","signature":"{signature}"}}}}"#
+        )
+    }
+
+    /// An unmodeled block still takes its slot: the block announced after it keeps the index
+    /// its deltas address, instead of losing them to a shifted `content_blocks`.
+    #[test]
+    fn an_unmodeled_block_keeps_later_indices_aligned() {
+        let (resp, events) = parse_stream(&[
+            ("content_block_start", UNMODELED_BLOCK_START),
+            ("content_block_stop", UNMODELED_BLOCK_STOP),
+            ("content_block_start", &text_block_start(1)),
+            ("content_block_delta", &text_delta(1, BLOCK_TEXT)),
+        ]);
+
+        assert!(
+            matches!(&resp.message.content[..], [ContentBlock::Text { text }] if text == BLOCK_TEXT)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, ProviderEvent::TextDelta { text } if text == BLOCK_TEXT)),
+            "{events:?}"
+        );
+    }
+
+    /// A signature arrives in chunks; keeping only the last one loses the rest of it.
+    #[test]
+    fn signature_deltas_append_across_chunks() {
+        let (resp, _events) = parse_stream(&[
+            ("content_block_start", THINKING_BLOCK_START),
+            ("content_block_delta", THINKING_DELTA),
+            (
+                "content_block_delta",
+                &signature_delta(FIRST_SIGNATURE_CHUNK),
+            ),
+            (
+                "content_block_delta",
+                &signature_delta(SECOND_SIGNATURE_CHUNK),
+            ),
+        ]);
+
+        let expected = format!("{FIRST_SIGNATURE_CHUNK}{SECOND_SIGNATURE_CHUNK}");
+        assert!(
+            matches!(&resp.message.content[0], ContentBlock::Thinking { signature, .. }
+                if signature.as_deref() == Some(expected.as_str())),
+            "{:?}",
+            resp.message.content
+        );
+    }
 
     #[test_case("claude-opus-4-8-1m", "claude-opus-4-8" ; "strips_suffix")]
     #[test_case("claude-opus-4-8", "claude-opus-4-8" ; "leaves_plain_id")]
@@ -831,5 +959,42 @@ mod tests {
         insta::with_settings!({sort_maps => true}, {
             insta::assert_json_snapshot!(body);
         });
+    }
+
+    /// A keepalive ping only refreshes the entry a turn reads if it carries
+    /// that turn's thinking, and the API refuses a `max_tokens` that leaves the
+    /// budget no room. Sizing the ping at twice the budget is what keeps both
+    /// true, since a dialect spends at most half its `max_tokens` on thinking.
+    #[test_case(ThinkingConfig::Effort(Effort::High) ; "an_effort_level")]
+    #[test_case(ThinkingConfig::Budget(EXPLICIT_THINKING) ; "an_explicit_budget")]
+    fn a_ping_budget_keeps_the_thinking_a_turn_sends(thinking: ThinkingConfig) {
+        let declared = test_model();
+        let budget = thinking
+            .reserved_thinking(&declared)
+            .expect("a thinking budget is sent");
+
+        let body = build_request_body_with_system(
+            &declared.with_turn_output(budget * 2),
+            &[Message::user("hi".into())],
+            &[SystemBlock {
+                r#type: "text",
+                text: "sys",
+                cache_control: None,
+            }],
+            &json!([]),
+            thinking,
+            None,
+        );
+
+        assert_eq!(
+            body["thinking"]["budget_tokens"],
+            json!(budget),
+            "a ping must send the thinking of the turn it refreshes"
+        );
+        assert!(
+            body["max_tokens"].as_u64() > Some(u64::from(budget)),
+            "{} is not above a {budget} token thinking budget",
+            body["max_tokens"]
+        );
     }
 }

@@ -6,7 +6,7 @@ use maki_storage::id::SessionRef;
 use maki_storage::sessions::Effort;
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::ThinkingConfig;
@@ -310,13 +310,21 @@ fn apply_plan_fast(
     }
 }
 
+/// The session's routing key rides every request body, so an API key gets the
+/// cache-shard affinity a coding plan does. The headers are the plan backend's
+/// own, so they stay on the path that reads them.
 fn apply_session_affinity(
     body: &mut Value,
     auth: &mut ResolvedAuth,
     session: &SessionRef,
 ) -> Result<(), HeaderError> {
     if is_coding_plan(auth) {
-        SESSION_AFFINITY.apply(session, body, auth)?;
+        return SESSION_AFFINITY.apply(session, body, auth);
+    }
+    if let (Some(field), Some(object)) =
+        (SESSION_AFFINITY.body_field.as_deref(), body.as_object_mut())
+    {
+        object.insert(field.to_owned(), json!(session.as_str()));
     }
     Ok(())
 }
@@ -561,7 +569,7 @@ impl Provider for OpenAi {
                         );
                         apply_plan_fast(&mut body, opts.fast, &codex_auth, discovered.as_deref());
                         super::responses::do_stream(
-                            self.compat.client(),
+                            self.compat.stream_client(),
                             model,
                             &HeaderMap::new(),
                             &body,
@@ -1102,13 +1110,16 @@ mod tests {
 
     #[test_case(true ; "coding_plan")]
     #[test_case(false ; "api_key")]
-    fn session_affinity_keys_only_coding_plan_requests(oauth: bool) {
+    fn session_affinity_keys_every_request_and_headers_only_the_plan(oauth: bool) {
         let session = SessionRef::generate();
-        let expected = oauth.then_some(session.as_str());
         let mut auth = plan_auth(oauth, Some(ACCOUNT_ID));
         let mut body = json!({});
         apply_session_affinity(&mut body, &mut auth, &session).unwrap();
-        assert_eq!(body[PROMPT_CACHE_KEY_FIELD].as_str(), expected);
+        assert_eq!(
+            body[PROMPT_CACHE_KEY_FIELD].as_str(),
+            Some(session.as_str())
+        );
+        let expected = oauth.then_some(session.as_str());
         for header in SESSION_AFFINITY_HEADERS {
             assert_eq!(auth.header(header), expected, "{header}");
         }

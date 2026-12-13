@@ -204,7 +204,8 @@ impl History {
         self.publish();
     }
 
-    /// The fingerprint skips the model, so a kept frame follows a switch here.
+    /// The fingerprint covers the provider dialect, not the model, so a kept
+    /// frame follows a switch within one provider here.
     pub(crate) fn refit_live(&mut self, model: &Model) {
         let spec = model.spec();
         if let Some(live) = &mut self.live

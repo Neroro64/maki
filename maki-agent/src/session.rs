@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use maki_providers::{ContextGauge, Message, TokenUsage};
+use maki_providers::{ContextGauge, Message, ThinkingConfig, TokenUsage};
 use maki_storage::StateDir;
 use maki_storage::frame::StoredFrame;
 use maki_storage::id::{MakiId, SessionRef};
@@ -216,6 +216,10 @@ impl SessionTrack {
 
     pub(crate) fn fast(&self) -> bool {
         self.store.session.meta.fast
+    }
+
+    pub(crate) fn thinking(&self) -> ThinkingConfig {
+        self.store.session.meta.thinking.into()
     }
 
     pub(crate) fn spend(&self) -> &RunLedger {

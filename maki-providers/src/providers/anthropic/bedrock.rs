@@ -17,6 +17,8 @@ use aws_credential_types::provider::error::CredentialsError;
 use aws_sigv4::http_request::{self as sigv4, SignableBody, SignableRequest, SigningSettings};
 use aws_sigv4::sign::v4;
 use base64::Engine;
+use bytes::Bytes;
+use futures::{Stream, TryStreamExt};
 use maki_config::ThinkingDisplay;
 use maki_storage::id::SessionRef;
 use reqwest::header::{HeaderName, HeaderValue};
@@ -40,6 +42,26 @@ const SKIP_AUTH_ENV: &str = "CLAUDE_CODE_SKIP_BEDROCK_AUTH";
 const BASE_URL_ENV: &str = "ANTHROPIC_BEDROCK_BASE_URL";
 const BEDROCK_API_VERSION: &str = "bedrock-2023-05-31";
 const MIN_EVENTSTREAM_FRAME: usize = 16;
+/// `total_len`, `headers_len` and the prelude CRC, ahead of the headers.
+const PRELUDE_SIZE: usize = 12;
+/// The message CRC that closes the frame.
+const MESSAGE_CRC_SIZE: usize = 4;
+const STRING_HEADER_TYPE: u8 = 7;
+/// Header value widths by type tag, from the eventstream wire spec: bool true, bool false,
+/// byte, short, integer, long, byte array, string, timestamp, uuid. The two arrays carry a
+/// `u16` length instead.
+const HEADER_VALUE_WIDTHS: [Option<u8>; 10] = [
+    Some(0),
+    Some(0),
+    Some(1),
+    Some(2),
+    Some(4),
+    Some(8),
+    None,
+    None,
+    Some(8),
+    Some(16),
+];
 const DEFAULT_REGION: &str = "us-east-1";
 const SIGNING_NAME: &str = "bedrock";
 const CONTENT_TYPE: &str = "content-type";
@@ -278,6 +300,10 @@ fn decode_eventstream_frame(buf: &[u8]) -> Result<(usize, Option<Vec<u8>>), Agen
     let total_len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
     let headers_len = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
 
+    let malformed = |what: &'static str| io_error(std::io::ErrorKind::InvalidData, what);
+    if total_len < MIN_EVENTSTREAM_FRAME {
+        return Err(malformed("eventstream frame shorter than its prelude"));
+    }
     if buf.len() < total_len {
         return Err(io_error(
             std::io::ErrorKind::UnexpectedEof,
@@ -285,53 +311,24 @@ fn decode_eventstream_frame(buf: &[u8]) -> Result<(usize, Option<Vec<u8>>), Agen
         ));
     }
 
-    let prelude_size = 12; // total_len(4) + headers_len(4) + prelude_crc(4)
-    let message_crc_size = 4;
-    let headers_end = prelude_size + headers_len;
-    let payload_end = total_len - message_crc_size;
+    let payload_end = total_len - MESSAGE_CRC_SIZE;
+    let headers_end = PRELUDE_SIZE
+        .checked_add(headers_len)
+        .filter(|end| *end <= payload_end)
+        .ok_or_else(|| malformed("eventstream headers run past the frame"))?;
 
-    let headers_bytes = &buf[prelude_size..headers_end];
+    let headers_bytes = &buf[PRELUDE_SIZE..headers_end];
     let payload_bytes = &buf[headers_end..payload_end];
 
     let mut event_type = None;
     let mut exception_type = None;
     let mut pos = 0;
 
-    while pos < headers_bytes.len() {
-        let name_len = headers_bytes[pos] as usize;
-        pos += 1;
-        if pos + name_len > headers_bytes.len() {
-            break;
-        }
-        let name = std::str::from_utf8(&headers_bytes[pos..pos + name_len]).unwrap_or("");
-        pos += name_len;
-
-        if pos >= headers_bytes.len() {
-            break;
-        }
-        let header_type = headers_bytes[pos];
-        pos += 1;
-
-        if header_type == 7 {
-            if pos + 2 > headers_bytes.len() {
-                break;
-            }
-            let value_len =
-                u16::from_be_bytes([headers_bytes[pos], headers_bytes[pos + 1]]) as usize;
-            pos += 2;
-            if pos + value_len > headers_bytes.len() {
-                break;
-            }
-            let value = std::str::from_utf8(&headers_bytes[pos..pos + value_len]).unwrap_or("");
-            pos += value_len;
-
-            match name {
-                ":event-type" => event_type = Some(value.to_string()),
-                ":exception-type" => exception_type = Some(value.to_string()),
-                _ => {}
-            }
-        } else {
-            break;
+    while let Some((name, value)) = next_header(headers_bytes, &mut pos) {
+        match (name, value) {
+            (":event-type", Some(value)) => event_type = Some(value.to_string()),
+            (":exception-type", Some(value)) => exception_type = Some(value.to_string()),
+            _ => {}
         }
     }
 
@@ -356,11 +353,40 @@ fn decode_eventstream_frame(buf: &[u8]) -> Result<(usize, Option<Vec<u8>>), Agen
     Ok((total_len, payload))
 }
 
+/// One header off the front of an encoded header block: its name and, for a string header,
+/// its value. Advances `pos` past the whole header, whatever its type, and answers `None`
+/// where the block ends or a length runs past it.
+fn next_header<'a>(headers: &'a [u8], pos: &mut usize) -> Option<(&'a str, Option<&'a str>)> {
+    let name_len = usize::from(*headers.get(*pos)?);
+    *pos += 1;
+    let name = std::str::from_utf8(headers.get(*pos..*pos + name_len)?).ok()?;
+    *pos += name_len;
+    let kind = *headers.get(*pos)?;
+    *pos += 1;
+
+    let value_len = match *HEADER_VALUE_WIDTHS.get(usize::from(kind))? {
+        Some(width) => usize::from(width),
+        None => {
+            let width = headers.get(*pos..*pos + 2)?;
+            *pos += 2;
+            usize::from(u16::from_be_bytes([width[0], width[1]]))
+        }
+    };
+    let value = headers.get(*pos..*pos + value_len)?;
+    *pos += value_len;
+
+    let value =
+        (kind == STRING_HEADER_TYPE).then(|| std::str::from_utf8(value).unwrap_or_default());
+    Some((name, value))
+}
+
 pub(crate) struct Bedrock {
     client: Client,
+    stream_client: Client,
     auth: Auth,
     base_url: Option<String>,
     top_p: Option<f64>,
+    stream_timeout: Duration,
     /// Resolved on the first request, so building the provider reads nothing.
     region: OnceCell<Region>,
 }
@@ -369,9 +395,11 @@ impl Bedrock {
     pub fn new(timeouts: super::super::Timeouts) -> Self {
         Self {
             client: super::super::http_client(timeouts),
+            stream_client: super::super::http_client_streaming(timeouts),
             auth: auth_from_env(),
             base_url: env::var(BASE_URL_ENV).ok(),
             top_p: resolve_bedrock_top_p(),
+            stream_timeout: timeouts.stream,
             region: OnceCell::new(),
         }
     }
@@ -515,13 +543,15 @@ impl Provider for Bedrock {
             };
 
             let json_body = serde_json::to_vec(&body)?;
-            let mut request = invoke_request(&self.client, &url)?;
+            let mut request = invoke_request(&self.stream_client, &url)?;
             self.authorize(&mut request, &json_body, region).await?;
             *request.body_mut() = Some(json_body.into());
 
             debug!(model = %model_id, %region, "sending Bedrock request");
 
-            let mut response = self.client.execute(request).await?;
+            let response =
+                super::super::execute(&self.stream_client, request, Some(self.stream_timeout))
+                    .await?;
             let status = response.status().as_u16();
             if status != 200 {
                 // SigV4 rejections are 403s, which never reach `refresh_auth`.
@@ -532,37 +562,13 @@ impl Provider for Bedrock {
             }
 
             let mut parser = shared::EventParser::new(ThinkingDisplay::Summarized);
-            let mut frame_buf = Vec::new();
-
-            while let Some(chunk) = response.chunk().await? {
-                frame_buf.extend_from_slice(&chunk);
-
-                while frame_buf.len() >= MIN_EVENTSTREAM_FRAME {
-                    let peek_total = u32::from_be_bytes([
-                        frame_buf[0],
-                        frame_buf[1],
-                        frame_buf[2],
-                        frame_buf[3],
-                    ]) as usize;
-                    if frame_buf.len() < peek_total {
-                        break;
-                    }
-
-                    let (consumed, payload) = decode_eventstream_frame(&frame_buf)?;
-                    frame_buf.drain(..consumed);
-
-                    let Some(payload) = payload else {
-                        continue;
-                    };
-
-                    let (event_type, json) = decode_event_payload(&payload)?;
-
-                    if let ControlFlow::Break(()) = parser.process(&event_type, &json, event_tx)? {
-                        return Ok(parser.finish());
-                    }
-                }
-            }
-
+            read_frames(
+                super::super::body_chunks(response, self.stream_timeout),
+                self.stream_timeout,
+                &mut parser,
+                event_tx,
+            )
+            .await?;
             Ok(parser.finish())
         })
     }
@@ -643,6 +649,49 @@ fn decode_event_payload(payload: &[u8]) -> Result<(String, String), AgentError> 
     Ok((event_type, json))
 }
 
+/// The frames off the body, every chunk read under `stream_timeout` so a stalled stream
+/// fails as a timeout instead of hanging the turn. Stops at `message_stop`.
+async fn read_frames<S>(
+    body: S,
+    stream_timeout: Duration,
+    parser: &mut shared::EventParser,
+    event_tx: &UnboundedSender<ProviderEvent>,
+) -> Result<(), AgentError>
+where
+    S: Stream<Item = Result<Bytes, AgentError>> + Send + 'static,
+{
+    let mut frame_buf = Vec::new();
+    let mut body = Box::pin(super::super::bounded_chunks(body, stream_timeout));
+
+    while let Some(chunk) = body.try_next().await? {
+        frame_buf.extend_from_slice(&chunk);
+
+        while frame_buf.len() >= MIN_EVENTSTREAM_FRAME {
+            let peek_total =
+                u32::from_be_bytes([frame_buf[0], frame_buf[1], frame_buf[2], frame_buf[3]])
+                    as usize;
+            if frame_buf.len() < peek_total {
+                break;
+            }
+
+            let (consumed, payload) = decode_eventstream_frame(&frame_buf)?;
+            frame_buf.drain(..consumed);
+
+            let Some(payload) = payload else {
+                continue;
+            };
+
+            let (event_type, json) = decode_event_payload(&payload)?;
+
+            if let ControlFlow::Break(()) = parser.process(&event_type, &json, event_tx)? {
+                return Ok(());
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::{Ready, ready};
@@ -654,6 +703,8 @@ mod tests {
 
     use super::*;
     use crate::{ContentBlock, ProviderEvent};
+    use futures::stream;
+    use std::io::ErrorKind;
     use test_case::test_case;
 
     const ACCESS_KEY: &str = "AKID";
@@ -664,6 +715,14 @@ mod tests {
     const CHAIN_FAILED: &str = "sso endpoint unreachable";
     /// 2024-01-01T00:00:00Z, when the signature below was pinned.
     const SIGNED_AT: Duration = Duration::from_secs(1_704_067_200);
+    const EVENT_TYPE_HEADER: &str = ":event-type";
+    const CHUNK_EVENT: &str = "chunk";
+    const DATE_HEADER: &str = ":date";
+    const DATE_HEADER_VALUE: i64 = 1_704_067_200;
+    const TIMESTAMP_HEADER_KIND: u8 = 8;
+    const HEADERS_LEN_PAST_FRAME: u32 = 13;
+    const LONG_ENOUGH_FRAME: u32 = 64;
+    const STREAM_TIMEOUT: Duration = Duration::from_millis(50);
 
     fn credentials(access_key: &str, expiry: Option<SystemTime>) -> Credentials {
         Credentials::new(access_key, SECRET_KEY, None, expiry, "test")
@@ -868,25 +927,39 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 
-    fn build_eventstream_frame(header_name: &str, header_value: &str, payload: &[u8]) -> Vec<u8> {
-        let mut header_buf = Vec::new();
-        header_buf.push(header_name.len() as u8);
-        header_buf.extend_from_slice(header_name.as_bytes());
-        header_buf.push(7);
-        header_buf.extend_from_slice(&(header_value.len() as u16).to_be_bytes());
-        header_buf.extend_from_slice(header_value.as_bytes());
+    fn push_string_header(headers: &mut Vec<u8>, name: &str, value: &str) {
+        headers.push(name.len() as u8);
+        headers.extend_from_slice(name.as_bytes());
+        headers.push(STRING_HEADER_TYPE);
+        headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        headers.extend_from_slice(value.as_bytes());
+    }
 
+    fn push_timestamp_header(headers: &mut Vec<u8>, name: &str, value: i64) {
+        headers.push(name.len() as u8);
+        headers.extend_from_slice(name.as_bytes());
+        headers.push(TIMESTAMP_HEADER_KIND);
+        headers.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn wrap_frame(header_buf: &[u8], payload: &[u8]) -> Vec<u8> {
         let headers_len = header_buf.len() as u32;
-        let total_len = 12 + headers_len + payload.len() as u32 + 4;
+        let total_len = PRELUDE_SIZE as u32 + headers_len + payload.len() as u32 + 4;
 
         let mut frame = Vec::new();
         frame.extend_from_slice(&total_len.to_be_bytes());
         frame.extend_from_slice(&headers_len.to_be_bytes());
         frame.extend_from_slice(&0u32.to_be_bytes());
-        frame.extend_from_slice(&header_buf);
+        frame.extend_from_slice(header_buf);
         frame.extend_from_slice(payload);
         frame.extend_from_slice(&0u32.to_be_bytes());
         frame
+    }
+
+    fn build_eventstream_frame(header_name: &str, header_value: &str, payload: &[u8]) -> Vec<u8> {
+        let mut header_buf = Vec::new();
+        push_string_header(&mut header_buf, header_name, header_value);
+        wrap_frame(&header_buf, payload)
     }
 
     #[test]
@@ -904,6 +977,61 @@ mod tests {
         let (consumed, data) = decode_eventstream_frame(&frame).unwrap();
         assert_eq!(consumed, frame.len());
         assert!(data.is_none());
+    }
+
+    /// A prelude can claim any lengths it likes; the slices must be checked against what the
+    /// buffer actually holds instead of panicking on the subtraction.
+    #[test_case(PRELUDE_SIZE as u32, 0 ; "total_len_below_the_prelude")]
+    #[test_case(MIN_EVENTSTREAM_FRAME as u32, HEADERS_LEN_PAST_FRAME ; "headers_run_past_the_frame")]
+    #[test_case(LONG_ENOUGH_FRAME, LONG_ENOUGH_FRAME ; "headers_len_past_total_len")]
+    fn malformed_eventstream_lengths_are_invalid_data(total_len: u32, headers_len: u32) {
+        let mut frame = vec![0u8; LONG_ENOUGH_FRAME as usize];
+        frame[..4].copy_from_slice(&total_len.to_be_bytes());
+        frame[4..8].copy_from_slice(&headers_len.to_be_bytes());
+
+        let error = decode_eventstream_frame(&frame).unwrap_err();
+        assert!(
+            matches!(error, AgentError::Io(ref e) if e.kind() == ErrorKind::InvalidData),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_empty_eventstream_buffer_is_unexpected_eof() {
+        let error = decode_eventstream_frame(&[]).unwrap_err();
+        assert!(
+            matches!(error, AgentError::Io(ref e) if e.kind() == ErrorKind::UnexpectedEof),
+            "{error}"
+        );
+    }
+
+    /// The header loop stops at the first header it cannot read as a string, which would hide
+    /// the `:event-type` behind a bool, a number or a timestamp.
+    #[test]
+    fn a_non_string_header_does_not_hide_the_event_type() {
+        let payload = b"{\"type\":\"content_block_delta\"}";
+        let mut headers = Vec::new();
+        push_timestamp_header(&mut headers, DATE_HEADER, DATE_HEADER_VALUE);
+        push_string_header(&mut headers, EVENT_TYPE_HEADER, CHUNK_EVENT);
+
+        let frame = wrap_frame(&headers, payload);
+        let (consumed, data) = decode_eventstream_frame(&frame).unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(data.unwrap(), payload);
+    }
+
+    /// `response.chunk()` had no deadline, so a stream that stopped after its headers hung the
+    /// turn until the socket died.
+    #[tokio::test]
+    async fn a_stalled_body_stream_is_a_timeout() {
+        let (tx, _rx) = unbounded_channel();
+        let mut parser = shared::EventParser::new(ThinkingDisplay::Summarized);
+        let stalled = stream::pending::<Result<Bytes, AgentError>>();
+
+        let error = read_frames(stalled, STREAM_TIMEOUT, &mut parser, &tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AgentError::Timeout { .. }), "{error}");
     }
 
     #[test_case("ValidationException", 400, "Access denied" ; "validation_exception")]
