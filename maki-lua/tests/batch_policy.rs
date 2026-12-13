@@ -4,6 +4,7 @@
 mod common;
 
 use maki_lua::test_support::wait_next;
+use std::fs;
 use std::iter;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
@@ -14,6 +15,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use common::{Chat, call_ctx, exec, next_task_done, poll_until, request_move};
 use maki_agent::cancel::{CancelToken, CancelTrigger};
+use maki_agent::output_store::{OutputQuery, query_outputs};
 use maki_agent::tools::test_support::{stub_ctx, stub_ctx_with};
 use maki_agent::tools::{ToolContext, ToolExecResult, ToolRegistry};
 use maki_agent::{
@@ -24,7 +26,11 @@ use maki_config::ToolOutputLines;
 use maki_lua::test_support::runtime;
 use maki_lua::{KILL_GRACE, MoveOutcome, PluginHost, PluginPermissions, UiAction};
 use maki_providers::{TaskAnswer, TaskSettled};
+use maki_storage::StateDir;
+use maki_storage::id::SessionRef;
+use maki_storage::paths::session_outputs_dir;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_case::test_case;
 
 const BATCH_PLUGIN_SRC: &str = include_str!("../../plugins/batch/init.lua");
@@ -1881,4 +1887,210 @@ fn background_subagent_siblings_wake_once_when_all_finish() {
     assert_eq!(woken.len(), 2);
     assert!(matches!(woken[0].answers, Some(TaskAnswer::Part(_))));
     assert!(woken[1].settles().is_some());
+}
+
+/// The spill tests below run the real batch plugin over the real
+/// `maki.agent.call_tool`, so their children dispatch for real and the spill
+/// policy in Rust applies to them. The stubbed host above never reaches it.
+const REAL_CHILD_TOOLS_SRC: &str = r#"
+maki.api.register_tool({
+  name = "echo_text",
+  description = "child answering the text it was given",
+  schema = {
+    type = "object",
+    properties = { text = { type = "string" }, fail = { type = "boolean" } },
+  },
+  audiences = { "main" },
+  handler = function(input)
+    if input.fail then
+      return { llm_output = input.text, is_error = true }
+    end
+    return input.text
+  end,
+})
+
+maki.api.register_tool({
+  name = "relay",
+  description = "child asking call_tool for another tool",
+  schema = {
+    type = "object",
+    properties = { text = { type = "string" }, opts = { type = "object" } },
+  },
+  audiences = { "main" },
+  handler = function(input, ctx)
+    local out, err = maki.agent.call_tool(ctx, "echo_text", { text = input.text }, input.opts)
+    return { llm_output = out or err, is_error = err ~= nil }
+  end,
+})
+"#;
+
+const SPILL_CHILD_TOOL: &str = "echo_text";
+const RELAY_TOOL: &str = "relay";
+const READ_TOOL: &str = "read";
+/// Small enough that one child crosses it, far under the model's own caps.
+const SPILL_THRESHOLD_BYTES: usize = 512;
+const SPILL_HEAD: &str = "head of the child output\n";
+const SPILL_LINE: &str = "a line of child output that adds up quickly\n";
+const SPILL_LINES: usize = 200;
+const SPILL_MIDDLE: &str = "MIDDLE-MARKER-ONLY-IN-THE-STORED-TEXT";
+const SPILL_TAIL: &str = "TAIL-MARKER-ONLY-IN-THE-STORED-TEXT";
+const SPILL_STORED_REF: &str = "out_01";
+const SPILL_STUB_PREFIX: &str = "[Output stored as out_01 (";
+const SPILL_ANNOTATION: &str = "stored as out_01";
+const SPILL_SMALL_TEXT: &str = "small enough to stay inline";
+const SPILL_READ_FILE: &str = "spill-read.txt";
+const COMPACT_MODE: &str = "compact";
+
+/// A child output longer than the preview keeps, with markers the preview
+/// drops, so an inline copy and a stub cannot be mistaken for each other.
+fn spill_child_text() -> String {
+    format!(
+        "{SPILL_HEAD}{}{SPILL_MIDDLE}\n{}{SPILL_TAIL}\n",
+        SPILL_LINE.repeat(SPILL_LINES / 2),
+        SPILL_LINE.repeat(SPILL_LINES / 2),
+    )
+}
+
+fn real_batch_setup(state: &TempDir) -> (Arc<ToolRegistry>, PluginHost, ToolContext) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("batch", BATCH_PLUGIN_SRC).unwrap();
+    host.load_source("batch_children", REAL_CHILD_TOOLS_SRC)
+        .unwrap();
+    host.load_source(READ_TOOL, include_str!("../../plugins/read/init.lua"))
+        .unwrap();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.registry = Arc::clone(&reg);
+    ctx.session_id = Some(SessionRef::generate());
+    ctx.state_dir = Some(StateDir::from_path(state.path().to_path_buf()));
+    ctx.config.spill_threshold_bytes = SPILL_THRESHOLD_BYTES;
+    ctx.config.spill_threshold_lines = 0;
+    (reg, host, ctx)
+}
+
+/// What `output_search` finds in the artifact behind a ref.
+fn stored_search(state: &TempDir, ctx: &ToolContext, id: &str, query: &str) -> String {
+    let session = ctx.session_id.as_ref().unwrap().id();
+    query_outputs(
+        &session_outputs_dir(state.path(), session),
+        &OutputQuery {
+            target: Some(id.to_owned()),
+            query: Some(query.to_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn oversized_child_spills_and_keeps_its_full_text_on_disk() {
+    let state = TempDir::new().unwrap();
+    let (reg, _host, ctx) = real_batch_setup(&state);
+    let out = exec_with_ctx(
+        &reg,
+        BATCH_TOOL,
+        batch_input(json!([
+            { "tool": SPILL_CHILD_TOOL, "parameters": { "text": spill_child_text() } },
+            { "tool": SPILL_CHILD_TOOL, "parameters": { "text": SPILL_SMALL_TEXT } },
+        ])),
+        &ctx,
+    )
+    .expect("batch failed");
+
+    let llm = out.as_text();
+    assert!(llm.contains(SPILL_STUB_PREFIX), "{llm}");
+    assert!(!llm.contains(SPILL_MIDDLE), "{llm}");
+    assert!(llm.contains(SPILL_SMALL_TEXT), "{llm}");
+    let stored = stored_search(&state, &ctx, SPILL_STORED_REF, SPILL_MIDDLE);
+    assert!(stored.contains(SPILL_MIDDLE), "{stored}");
+
+    let state_json = out.state().cloned().expect("no batch state");
+    let annotation = state_json["children"][0]["annotation"].as_str().unwrap();
+    assert!(annotation.contains(SPILL_ANNOTATION), "{annotation}");
+}
+
+#[test]
+fn spill_excluded_tool_child_stays_inline() {
+    let state = TempDir::new().unwrap();
+    let (reg, _host, ctx) = real_batch_setup(&state);
+    let path = state.path().join(SPILL_READ_FILE);
+    fs::write(&path, spill_child_text()).unwrap();
+    let out = exec_with_ctx(
+        &reg,
+        BATCH_TOOL,
+        batch_input(json!([{ "tool": READ_TOOL, "parameters": { "path": path, "limit": 0 } }])),
+        &ctx,
+    )
+    .expect("batch failed");
+
+    let llm = out.as_text();
+    assert!(llm.contains(SPILL_MIDDLE), "{llm}");
+    assert!(!llm.contains(SPILL_STUB_PREFIX), "{llm}");
+}
+
+#[test]
+fn small_children_keep_their_exact_llm_output() {
+    let state = TempDir::new().unwrap();
+    let (reg, _host, ctx) = real_batch_setup(&state);
+    let out = exec_with_ctx(
+        &reg,
+        BATCH_TOOL,
+        batch_input(
+            json!([{ "tool": SPILL_CHILD_TOOL, "parameters": { "text": SPILL_SMALL_TEXT } }]),
+        ),
+        &ctx,
+    )
+    .expect("batch failed");
+
+    assert_eq!(
+        out.as_text(),
+        format!(
+            "{}{}",
+            section(SPILL_CHILD_TOOL, SPILL_SMALL_TEXT),
+            summary_all_ok(1)
+        )
+    );
+}
+
+#[test]
+fn failed_child_error_stays_inline() {
+    let state = TempDir::new().unwrap();
+    let (reg, _host, ctx) = real_batch_setup(&state);
+    let out = exec_with_ctx(
+        &reg,
+        BATCH_TOOL,
+        batch_input(json!([
+            { "tool": SPILL_CHILD_TOOL, "parameters": { "text": spill_child_text(), "fail": true } },
+        ])),
+        &ctx,
+    )
+    .expect("batch failed");
+
+    let llm = out.as_text();
+    assert!(llm.contains(SPILL_MIDDLE), "{llm}");
+    assert!(!llm.contains(SPILL_STUB_PREFIX), "{llm}");
+}
+
+/// The option on its own: without it a nested call keeps its text, and full
+/// mode keeps it even when asked, because that caller reads the text itself.
+#[test]
+fn call_tool_spills_only_when_asked_in_compact_mode() {
+    let state = TempDir::new().unwrap();
+    let (reg, _host, ctx) = real_batch_setup(&state);
+    let relay = |opts: Value| {
+        exec_with_ctx(
+            &reg,
+            RELAY_TOOL,
+            json!({ "text": spill_child_text(), "opts": opts }),
+            &ctx,
+        )
+        .expect("relay failed")
+        .as_text()
+    };
+
+    assert!(
+        relay(json!({ "spill": true, "output_mode": COMPACT_MODE })).contains(SPILL_STUB_PREFIX)
+    );
+    assert!(!relay(json!({ "output_mode": COMPACT_MODE })).contains(SPILL_STUB_PREFIX));
+    assert!(!relay(json!({ "spill": true })).contains(SPILL_STUB_PREFIX));
 }

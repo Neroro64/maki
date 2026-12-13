@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -49,7 +49,7 @@ const NO_REGEX_MATCHES: &str = "No matches for regex.";
 const TRUNCATED_HINT: &str = "[output truncated; raise limit or narrow the query]";
 const PAGE_STORED_MARKER: &str = "Page stored as ";
 const STORED_STUB_MARKER: &str = "[Output stored as ";
-const EXISTING_REF_HEAD_LINES: usize = 2;
+const FENCE_MIN_LEN: usize = 3;
 const MAX_LINKED_PREVIEW_BYTES: usize = 256 * KIB;
 const LINKED_PREVIEW_EDGE_BYTES: usize = 64 * KIB;
 const LINKED_PREVIEW_SEPARATOR: &str = "\n...\n";
@@ -141,6 +141,8 @@ pub enum OutputStoreError {
 static SPILL_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
     LazyLock::new(Mutex::default);
 static OUTPUT_CACHE: LazyLock<Mutex<OutputCache>> = LazyLock::new(Mutex::default);
+#[cfg(test)]
+static ARTIFACT_READS: LazyLock<Mutex<Vec<PathBuf>>> = LazyLock::new(Mutex::default);
 
 pub fn should_spill(tool: &str, text: &str, policy: &SpillPolicy<'_>) -> bool {
     if policy.threshold_bytes == 0
@@ -449,11 +451,10 @@ fn linked_output(text: &str) -> Option<PathBuf> {
 }
 
 fn existing_output_ref(text: &str) -> Option<&str> {
-    let non_empty = || text.lines().map(str::trim).filter(|line| !line.is_empty());
-    non_empty()
-        .take(EXISTING_REF_HEAD_LINES)
-        .chain(non_empty().rev().take(FULL_OUTPUT_SCAN_LINES))
-        .find_map(stored_ref_in_line)
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(stored_ref_in_line)
 }
 
 fn stored_ref_in_line(line: &str) -> Option<&str> {
@@ -517,7 +518,7 @@ fn detect_kind(text: &str, is_markdown: bool) -> (OutputKind, Option<Value>) {
     {
         return (OutputKind::Json, Some(value));
     }
-    if is_markdown || headings(text).len() >= MIN_MARKDOWN_HEADINGS {
+    if is_markdown || headings(text, true).len() >= MIN_MARKDOWN_HEADINGS {
         (OutputKind::Markdown, None)
     } else {
         (OutputKind::Plain, None)
@@ -530,12 +531,43 @@ fn heading_level(line: &str) -> Option<usize> {
         .then_some(level)
 }
 
-fn headings(content: &str) -> Vec<(usize, usize, &str)> {
-    content
-        .lines()
-        .enumerate()
-        .filter_map(|(index, line)| heading_level(line).map(|level| (index + 1, level, line)))
-        .collect()
+/// In `prose` mode a `#` line only counts at the start of the text or under a
+/// blank line, so `# comment` lines in code never make it Markdown.
+fn headings(content: &str, prose: bool) -> Vec<(usize, usize, &str)> {
+    let mut fence = None;
+    let mut found = Vec::new();
+    let mut after_blank = true;
+    for (index, line) in content.lines().enumerate() {
+        match fence {
+            Some((marker, len)) => {
+                if fence_closes(line, marker, len) {
+                    fence = None;
+                }
+            }
+            None => match fence_open(line) {
+                Some(open) => fence = Some(open),
+                None => {
+                    if let Some(level) = heading_level(line).filter(|_| !prose || after_blank) {
+                        found.push((index + 1, level, line));
+                    }
+                }
+            },
+        }
+        after_blank = line.trim().is_empty();
+    }
+    found
+}
+
+fn fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let marker = trimmed.chars().next().filter(|&c| c == '`' || c == '~')?;
+    let len = trimmed.chars().take_while(|&c| c == marker).count();
+    (len >= FENCE_MIN_LEN).then_some((marker, len))
+}
+
+fn fence_closes(line: &str, marker: char, min_len: usize) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= min_len && trimmed.chars().all(|c| c == marker)
 }
 
 fn human_bytes(bytes: usize) -> String {
@@ -623,7 +655,7 @@ fn json_summary(value: &Value) -> String {
 }
 
 fn markdown_preview(content: &str, budget: usize) -> String {
-    let found = headings(content);
+    let found = headings(content, false);
     if found.is_empty() {
         return plain_preview(content, budget);
     }
@@ -758,56 +790,128 @@ fn chunk_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
     ranges
 }
 
-struct IndexedOutput {
-    entry: ManifestEntry,
-    text: String,
-    chunks: Vec<Chunk>,
+fn build_chunks(text: &str) -> Vec<Chunk> {
+    let lines: Vec<&str> = text.lines().collect();
+    chunk_ranges(&lines)
+        .into_iter()
+        .map(|(start, end)| Chunk::new(&lines, start, end))
+        .collect()
 }
 
-impl IndexedOutput {
-    fn new(entry: ManifestEntry, text: String) -> Self {
-        let chunks = {
-            let lines: Vec<&str> = text.lines().collect();
-            chunk_ranges(&lines)
-                .into_iter()
-                .map(|(start, end)| Chunk::new(&lines, start, end))
-                .collect()
-        };
+fn chunks_bytes(chunks: &[Chunk]) -> usize {
+    chunks
+        .iter()
+        .map(|chunk| {
+            std::mem::size_of::<Chunk>()
+                + chunk
+                    .terms
+                    .keys()
+                    .map(|term| term.len() + std::mem::size_of::<usize>())
+                    .sum::<usize>()
+        })
+        .sum()
+}
+
+#[derive(Clone, Default)]
+struct SlotData {
+    loaded: Option<Loaded>,
+    chunks: Option<Arc<Vec<Chunk>>>,
+}
+
+#[derive(Clone)]
+struct Loaded {
+    stamp: FileStamp,
+    text: Arc<str>,
+}
+
+struct OutputSlot {
+    entry: ManifestEntry,
+    artifact: PathBuf,
+    data: Mutex<SlotData>,
+}
+
+impl OutputSlot {
+    fn new(entry: ManifestEntry, artifact: PathBuf, data: SlotData) -> Self {
         Self {
             entry,
-            text,
-            chunks,
+            artifact,
+            data: Mutex::new(data),
         }
+    }
+
+    fn text(&self) -> Result<Arc<str>, OutputStoreError> {
+        let mut data = lock_or_recover(&self.data);
+        if let Some(loaded) = &data.loaded {
+            return Ok(Arc::clone(&loaded.text));
+        }
+        let (text, stamp) = read_artifact(&self.artifact)?;
+        let text: Arc<str> = Arc::from(text);
+        data.loaded = Some(Loaded {
+            stamp,
+            text: Arc::clone(&text),
+        });
+        Ok(text)
+    }
+
+    fn chunks(&self, text: &str) -> Arc<Vec<Chunk>> {
+        let mut data = lock_or_recover(&self.data);
+        Arc::clone(
+            data.chunks
+                .get_or_insert_with(|| Arc::new(build_chunks(text))),
+        )
+    }
+
+    fn loaded_bytes(&self) -> usize {
+        let data = lock_or_recover(&self.data);
+        let text = data.loaded.as_ref().map_or(0, |loaded| loaded.text.len());
+        text + data
+            .chunks
+            .as_ref()
+            .map_or(0, |chunks| chunks_bytes(chunks))
+    }
+
+    fn reuse(&self, entry: &ManifestEntry, artifact: &Path) -> Option<SlotData> {
+        if self.entry != *entry || self.artifact.as_path() != artifact {
+            return None;
+        }
+        let data = lock_or_recover(&self.data);
+        (data.loaded.as_ref()?.stamp == file_stamp(&self.artifact).ok()?).then(|| (*data).clone())
     }
 }
 
 #[derive(Default)]
 struct SessionOutputIndex {
-    outputs: Vec<IndexedOutput>,
-    bytes: usize,
+    outputs: Vec<OutputSlot>,
 }
 
 impl SessionOutputIndex {
-    fn build(outputs_dir: &Path) -> Result<Self, OutputStoreError> {
-        let outputs: Vec<IndexedOutput> = read_manifest(&outputs_dir.join(MANIFEST_FILE))?
+    fn build(
+        outputs_dir: &Path,
+        entries: Vec<ManifestEntry>,
+        previous: Option<&SessionOutputIndex>,
+    ) -> Self {
+        let outputs = entries
             .into_iter()
-            .filter_map(|entry| {
+            .map(|entry| {
                 let artifact = resolve_artifact(outputs_dir, &entry.path);
-                match fs::read_to_string(&artifact) {
-                    Ok(text) => Some(IndexedOutput::new(entry, text)),
-                    Err(source) => {
-                        warn!(
-                            artifact = %artifact.display(),
-                            error = %source,
-                            "skipping unreadable stored output"
-                        );
-                        None
-                    }
-                }
+                let data = previous
+                    .and_then(|index| index.reusable(&entry, &artifact))
+                    .unwrap_or_default();
+                OutputSlot::new(entry, artifact, data)
             })
             .collect();
-        let bytes = outputs.iter().map(|output| output.text.len()).sum();
-        Ok(Self { outputs, bytes })
+        Self { outputs }
+    }
+
+    fn reusable(&self, entry: &ManifestEntry, artifact: &Path) -> Option<SlotData> {
+        self.outputs
+            .iter()
+            .find(|slot| slot.entry.id == entry.id)?
+            .reuse(entry, artifact)
+    }
+
+    fn loaded_bytes(&self) -> usize {
+        self.outputs.iter().map(OutputSlot::loaded_bytes).sum()
     }
 }
 
@@ -821,13 +925,40 @@ fn resolve_artifact(outputs_dir: &Path, path: &str) -> PathBuf {
 }
 
 #[derive(PartialEq, Eq, Clone)]
-struct ManifestStamp {
+struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
 }
 
+impl FileStamp {
+    fn of(meta: &Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+fn file_stamp(path: &Path) -> io::Result<FileStamp> {
+    fs::metadata(path).map(|meta| FileStamp::of(&meta))
+}
+
+fn read_artifact(path: &Path) -> Result<(String, FileStamp), OutputStoreError> {
+    let mut file = File::open(path).map_err(|source| io_error(path, source))?;
+    let stamp = file
+        .metadata()
+        .map(|meta| FileStamp::of(&meta))
+        .map_err(|source| io_error(path, source))?;
+    #[cfg(test)]
+    lock_or_recover(&ARTIFACT_READS).push(path.to_path_buf());
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|source| io_error(path, source))?;
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), stamp))
+}
+
 struct CachedIndex {
-    stamp: ManifestStamp,
+    stamp: FileStamp,
     index: Arc<SessionOutputIndex>,
     touched: u64,
 }
@@ -839,10 +970,14 @@ struct OutputCache {
 }
 
 impl OutputCache {
-    fn evict(&mut self, keep: &Path) {
+    fn evict(&mut self, keep: &Path, budget: usize) {
         loop {
-            let total: usize = self.entries.values().map(|cached| cached.index.bytes).sum();
-            if total <= CACHE_BYTES && self.entries.len() <= CACHE_SESSIONS {
+            let total: usize = self
+                .entries
+                .values()
+                .map(|cached| cached.index.loaded_bytes())
+                .sum();
+            if total <= budget && self.entries.len() <= CACHE_SESSIONS {
                 break;
             }
             let oldest = self
@@ -859,11 +994,8 @@ impl OutputCache {
 
 fn load_index(outputs_dir: &Path) -> Result<Arc<SessionOutputIndex>, OutputStoreError> {
     let manifest_path = outputs_dir.join(MANIFEST_FILE);
-    let stamp = match fs::metadata(&manifest_path) {
-        Ok(meta) => ManifestStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        },
+    let stamp = match file_stamp(&manifest_path) {
+        Ok(stamp) => stamp,
         Err(source) if source.kind() == io::ErrorKind::NotFound => {
             return Ok(Arc::new(SessionOutputIndex::default()));
         }
@@ -879,9 +1011,17 @@ fn load_index(outputs_dir: &Path) -> Result<Arc<SessionOutputIndex>, OutputStore
         cached.touched = clock;
         return Ok(Arc::clone(&cached.index));
     }
+    let previous = cache
+        .entries
+        .get(outputs_dir)
+        .map(|cached| Arc::clone(&cached.index));
     drop(cache);
 
-    let index = Arc::new(SessionOutputIndex::build(outputs_dir)?);
+    let index = Arc::new(SessionOutputIndex::build(
+        outputs_dir,
+        read_manifest(&manifest_path)?,
+        previous.as_deref(),
+    ));
     let mut cache = lock_or_recover(&OUTPUT_CACHE);
     cache.clock += 1;
     let touched = cache.clock;
@@ -893,29 +1033,39 @@ fn load_index(outputs_dir: &Path) -> Result<Arc<SessionOutputIndex>, OutputStore
             touched,
         },
     );
-    cache.evict(outputs_dir);
+    cache.evict(outputs_dir, CACHE_BYTES);
     Ok(index)
 }
 
-fn find<'a>(
-    index: &'a SessionOutputIndex,
-    id: &str,
-) -> Result<&'a IndexedOutput, OutputStoreError> {
+fn find<'a>(index: &'a SessionOutputIndex, id: &str) -> Result<&'a OutputSlot, OutputStoreError> {
     index
         .outputs
         .iter()
-        .find(|output| output.entry.id == id)
+        .find(|slot| slot.entry.id == id)
         .ok_or_else(|| OutputStoreError::NotFound(id.to_string()))
 }
 
-fn select<'a>(
+fn load_selected<'a>(
     index: &'a SessionOutputIndex,
     target: Option<&str>,
-) -> Result<Vec<&'a IndexedOutput>, OutputStoreError> {
-    match target {
-        None => Ok(index.outputs.iter().collect()),
-        Some(id) => Ok(vec![find(index, id)?]),
+) -> Result<Vec<(&'a OutputSlot, Arc<str>)>, OutputStoreError> {
+    let slots: Vec<&OutputSlot> = match target {
+        None => index.outputs.iter().collect(),
+        Some(id) => vec![find(index, id)?],
+    };
+    let mut loaded = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot.text() {
+            Ok(text) => loaded.push((slot, text)),
+            Err(source) if target.is_some() => return Err(source),
+            Err(source) => warn!(
+                artifact = %slot.artifact.display(),
+                error = %source,
+                "skipping unreadable stored output"
+            ),
+        }
     }
+    Ok(loaded)
 }
 
 fn push_line(out: &mut String, line: &str) -> bool {
@@ -971,8 +1121,8 @@ fn windowed_read(
     id: &str,
     query: &OutputQuery,
 ) -> Result<String, OutputStoreError> {
-    let output = find(index, id)?;
-    let total = output.entry.lines;
+    let slot = find(index, id)?;
+    let total = slot.entry.lines;
     let offset = query.offset.unwrap_or(1).max(1);
     let limit = query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).max(1);
     if offset > total {
@@ -982,7 +1132,13 @@ fn windowed_read(
     }
     let mut out = String::new();
     let mut shown = 0;
-    for (number, line) in output.text.lines().enumerate().skip(offset - 1).take(limit) {
+    for (number, line) in slot
+        .text()?
+        .lines()
+        .enumerate()
+        .skip(offset - 1)
+        .take(limit)
+    {
         if !push_line(&mut out, &format!("{}: {line}", number + 1)) {
             break;
         }
@@ -998,6 +1154,12 @@ fn windowed_read(
     Ok(finish(out, hint))
 }
 
+struct SearchSource<'a> {
+    slot: &'a OutputSlot,
+    text: Arc<str>,
+    chunks: Arc<Vec<Chunk>>,
+}
+
 fn bm25_search(
     index: &SessionOutputIndex,
     target: Option<&str>,
@@ -1007,9 +1169,15 @@ fn bm25_search(
     let mut terms = tokenize(text);
     terms.sort_unstable();
     terms.dedup();
-    let chunks: Vec<(&IndexedOutput, &Chunk)> = select(index, target)?
-        .into_iter()
-        .flat_map(|output| output.chunks.iter().map(move |chunk| (output, chunk)))
+    let mut sources: Vec<SearchSource> = Vec::new();
+    for (slot, text) in load_selected(index, target)? {
+        let chunks = slot.chunks(&text);
+        sources.push(SearchSource { slot, text, chunks });
+    }
+    let chunks: Vec<(usize, &Chunk)> = sources
+        .iter()
+        .enumerate()
+        .flat_map(|(source, loaded)| loaded.chunks.iter().map(move |chunk| (source, chunk)))
         .collect();
     if terms.is_empty() || chunks.is_empty() {
         return Ok(NO_MATCHES.to_string());
@@ -1028,9 +1196,9 @@ fn bm25_search(
         })
         .collect();
 
-    let mut scored: Vec<(f64, &IndexedOutput, &Chunk)> = chunks
+    let mut scored: Vec<(f64, usize, &Chunk)> = chunks
         .iter()
-        .filter_map(|&(output, chunk)| {
+        .filter_map(|&(source, chunk)| {
             let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * chunk.len as f64 / avg_len);
             let score: f64 = terms
                 .iter()
@@ -1044,7 +1212,7 @@ fn bm25_search(
                     idf * tf * (BM25_K1 + 1.0) / (tf + norm)
                 })
                 .sum();
-            (score > 0.0).then_some((score, output, chunk))
+            (score > 0.0).then_some((score, source, chunk))
         })
         .collect();
     if scored.is_empty() {
@@ -1055,20 +1223,21 @@ fn bm25_search(
     let mut out = String::new();
     let mut lines_left = query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).max(1);
     let mut truncated = false;
-    'hits: for (_, output, chunk) in &scored {
+    'hits: for (_, source, chunk) in &scored {
         if lines_left == 0 {
             truncated = true;
             break;
         }
+        let loaded = &sources[*source];
         let header = format!(
             "[{}:{}-{}] ({})",
-            output.entry.id, chunk.start, chunk.end, output.entry.tool
+            loaded.slot.entry.id, chunk.start, chunk.end, loaded.slot.entry.tool
         );
         if !push_line(&mut out, &header) {
             truncated = true;
             break;
         }
-        let chunk_lines = output
+        let chunk_lines = loaded
             .text
             .lines()
             .enumerate()
@@ -1172,16 +1341,16 @@ fn regex_search(
     let mut any_match = false;
     let mut truncated = false;
 
-    'outputs: for output in select(index, target)? {
+    'outputs: for (slot, text) in load_selected(index, target)? {
         let mut sink = HunkSink::default();
         searcher
-            .search_slice(&matcher, output.text.as_bytes(), &mut sink)
-            .map_err(|source| io_error(Path::new(&output.entry.path), source))?;
+            .search_slice(&matcher, text.as_bytes(), &mut sink)
+            .map_err(|source| io_error(Path::new(&slot.entry.path), source))?;
         if sink.groups.is_empty() {
             continue;
         }
         any_match = true;
-        let header = format!("[{}] ({})", output.entry.id, output.entry.tool);
+        let header = format!("[{}] ({})", slot.entry.id, slot.entry.tool);
         if !push_line(&mut out, &header) {
             truncated = true;
             break;
@@ -1214,6 +1383,11 @@ mod tests {
 
     use test_case::test_case;
 
+    use maki_config::{
+        DEFAULT_SPILL_EXCLUDE_TOOLS, DEFAULT_SPILL_PREVIEW_BYTES, DEFAULT_SPILL_THRESHOLD_BYTES,
+        DEFAULT_SPILL_THRESHOLD_LINES,
+    };
+
     use super::*;
 
     const TOOL: &str = "bash";
@@ -1225,7 +1399,18 @@ mod tests {
     const JSON_OBJECT: &str = r#"{"result":[1,2,3],"status":"ok"}"#;
     const JSON_ARRAY: &str = r#"[{"id":1,"name":"a"},{"id":2,"name":"b"}]"#;
     const MARKDOWN: &str = "# Title\nintro\n## Install\nsteps\n## Usage\n";
+    const PROSE_MARKDOWN: &str = "# Title\n\nintro\n\n## Install\n\nsteps\n";
+    const FENCED_COMMENTS: &str = "```sh\n# alpha\n# beta\n```\nconsole.log(1)\n";
+    const SCRIPT_SHEBANG: &str = "#!/bin/sh";
+    const SCRIPT_FAILURE: &str = "boom: command not found";
+    const COMMENTED_SCRIPT_STEPS: usize = 20;
+    const BATCH_TOOL: &str = "batch";
     const MISSING_ARTIFACT: &str = "/nonexistent/maki-output-store/run.log";
+    const OUT_01: &str = "out_01";
+    const OUT_02: &str = "out_02";
+    const OUT_04: &str = "out_04";
+    const STORED_OUTPUTS: usize = 3;
+    const TINY_CACHE_BYTES: usize = 0;
 
     fn store(outputs_dir: &Path, text: &str) -> SpillResult {
         store_output(outputs_dir, TOOL, CALL, text, false, PREVIEW_BYTES).unwrap()
@@ -1233,6 +1418,19 @@ mod tests {
 
     fn query_text(outputs_dir: &Path, query: OutputQuery) -> String {
         query_outputs(outputs_dir, &query).unwrap()
+    }
+
+    fn take_artifact_reads(outputs_dir: &Path) -> Vec<PathBuf> {
+        let mut reads = lock_or_recover(&ARTIFACT_READS);
+        let (mine, others): (Vec<PathBuf>, Vec<PathBuf>) = std::mem::take(&mut *reads)
+            .into_iter()
+            .partition(|path| path.starts_with(outputs_dir));
+        *reads = others;
+        mine
+    }
+
+    fn artifact(outputs_dir: &Path, id: &str) -> PathBuf {
+        outputs_dir.join(format!("{id}.{ARTIFACT_EXT}"))
     }
 
     #[test_case(0, 0, TOOL, "abcdef", false ; "disabled_when_threshold_bytes_zero")]
@@ -1258,6 +1456,24 @@ mod tests {
     }
 
     #[test]
+    fn default_policy_never_spills_batch_output() {
+        let exclude_tools: Vec<String> = DEFAULT_SPILL_EXCLUDE_TOOLS
+            .iter()
+            .map(|tool| (*tool).to_owned())
+            .collect();
+        let policy = SpillPolicy {
+            threshold_bytes: DEFAULT_SPILL_THRESHOLD_BYTES,
+            threshold_lines: DEFAULT_SPILL_THRESHOLD_LINES,
+            preview_bytes: DEFAULT_SPILL_PREVIEW_BYTES,
+            exclude_tools: &exclude_tools,
+        };
+        let text = "## bash\npayload\n".repeat(DEFAULT_SPILL_THRESHOLD_LINES);
+
+        assert!(should_spill(TOOL, &text, &policy));
+        assert!(!should_spill(BATCH_TOOL, &text, &policy));
+    }
+
+    #[test]
     fn json_object_preview_lists_keys_and_array_sizes() {
         let value: Value = serde_json::from_str(JSON_OBJECT).unwrap();
         let preview = build_preview(OutputKind::Json, Some(&value), JSON_OBJECT, PREVIEW_BYTES);
@@ -1274,6 +1490,48 @@ mod tests {
     #[test]
     fn markdown_preview_outlines_headings_with_line_numbers() {
         let preview = build_preview(OutputKind::Markdown, None, MARKDOWN, PREVIEW_BYTES);
+        assert!(preview.contains("1: # Title"));
+        assert!(preview.contains("3: ## Install"));
+        assert!(preview.contains("5: ## Usage"));
+    }
+
+    fn commented_script() -> String {
+        let mut script = format!("{SCRIPT_SHEBANG}\n");
+        for step in 1..=COMMENTED_SCRIPT_STEPS {
+            script.push_str(&format!("# build step {step}\nrun_step {step}\n"));
+        }
+        script.push_str(SCRIPT_FAILURE);
+        script.push('\n');
+        script
+    }
+
+    #[test]
+    fn commented_script_log_is_plain_and_previews_head_and_tail() {
+        let script = commented_script();
+        let (kind, value) = detect_kind(&script, false);
+        assert_eq!(kind, OutputKind::Plain);
+        let preview = build_preview(kind, value.as_ref(), &script, PREVIEW_BYTES);
+        assert!(preview.contains(SCRIPT_SHEBANG));
+        assert!(preview.contains(SCRIPT_FAILURE));
+        assert!(preview.contains("lines omitted"));
+    }
+
+    #[test_case(FENCED_COMMENTS ; "fenced_comments")]
+    #[test_case("```\n# alpha\n~~~\n# beta\n```\n" ; "fence_ignores_the_other_marker")]
+    fn headings_inside_fences_do_not_count(text: &str) {
+        assert_eq!(detect_kind(text, false).0, OutputKind::Plain);
+    }
+
+    #[test]
+    fn blank_line_separated_headings_are_markdown() {
+        assert_eq!(detect_kind(PROSE_MARKDOWN, false).0, OutputKind::Markdown);
+    }
+
+    #[test]
+    fn is_markdown_always_wins_and_previews_every_heading() {
+        let (kind, value) = detect_kind(MARKDOWN, true);
+        assert_eq!(kind, OutputKind::Markdown);
+        let preview = build_preview(kind, value.as_ref(), MARKDOWN, PREVIEW_BYTES);
         assert!(preview.contains("1: # Title"));
         assert!(preview.contains("3: ## Install"));
         assert!(preview.contains("5: ## Usage"));
@@ -1589,6 +1847,125 @@ mod tests {
         assert!(result.contains("[out_02:"));
     }
 
+    fn stored_outputs(outputs_dir: &Path) -> Vec<PathBuf> {
+        (1..=STORED_OUTPUTS)
+            .map(|line| {
+                store(
+                    outputs_dir,
+                    &format!("record {line} of the recorded payload\n"),
+                );
+                artifact(outputs_dir, &format!("{ID_PREFIX}{line:02}"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn list_reads_no_artifacts_and_loads_no_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        stored_outputs(&outputs);
+
+        let listing = query_text(&outputs, OutputQuery::default());
+
+        assert!(listing.contains(&format!("{OUT_02} | {TOOL}")));
+        assert!(take_artifact_reads(&outputs).is_empty());
+        assert_eq!(load_index(&outputs).unwrap().loaded_bytes(), 0);
+    }
+
+    #[test]
+    fn windowed_read_reads_only_the_requested_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        stored_outputs(&outputs);
+
+        let window = query_text(
+            &outputs,
+            OutputQuery {
+                target: Some(OUT_02.into()),
+                ..Default::default()
+            },
+        );
+
+        assert!(window.contains("1: record 2 of the recorded payload"));
+        assert_eq!(
+            take_artifact_reads(&outputs),
+            vec![artifact(&outputs, OUT_02)]
+        );
+    }
+
+    #[test]
+    fn bm25_search_reuses_outputs_loaded_before_a_new_spill() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let stored = stored_outputs(&outputs);
+        let search = || OutputQuery {
+            query: Some("payload".into()),
+            ..Default::default()
+        };
+
+        assert!(query_text(&outputs, search()).contains("[out_01:"));
+        assert_eq!(take_artifact_reads(&outputs), stored);
+
+        store(&outputs, "appended payload\n");
+        let found = query_text(&outputs, search());
+
+        assert!(found.contains(&format!("[{OUT_04}:")));
+        assert_eq!(
+            take_artifact_reads(&outputs),
+            vec![artifact(&outputs, OUT_04)]
+        );
+    }
+
+    #[test]
+    fn loaded_bytes_account_for_text_and_token_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let body = "alpha beta gamma";
+        store(&outputs, body);
+        query_text(
+            &outputs,
+            OutputQuery {
+                target: Some(OUT_01.into()),
+                ..Default::default()
+            },
+        );
+        let text_only = load_index(&outputs).unwrap().loaded_bytes();
+        query_text(
+            &outputs,
+            OutputQuery {
+                query: Some("alpha".into()),
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(text_only, body.len());
+        assert!(load_index(&outputs).unwrap().loaded_bytes() > text_only);
+    }
+
+    #[test]
+    fn evict_drops_the_least_recently_used_session_and_keeps_the_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let older = dir.path().join("older");
+        let current = dir.path().join("current");
+        for outputs in [&older, &current] {
+            store(outputs, "payload");
+            query_text(
+                outputs,
+                OutputQuery {
+                    target: Some(OUT_01.into()),
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut cache = lock_or_recover(&OUTPUT_CACHE);
+        assert_eq!(cache.entries.len(), 2);
+        cache.evict(&current, TINY_CACHE_BYTES);
+
+        assert!(!cache.entries.contains_key(&older));
+        assert!(cache.entries.contains_key(&current));
+    }
+
     #[test]
     fn empty_store_reports_no_outputs() {
         let dir = tempfile::tempdir().unwrap();
@@ -1598,6 +1975,8 @@ mod tests {
 
     const LINKED_LOG: &str = "run.log";
     const LINKED_BODY: &str = "line1\nline2\n";
+    const NON_UTF8_BODY: &[u8] = b"alpha\nneedle \xff tail\n";
+    const NON_UTF8_NEEDLE: &str = "needle";
     const MISSING_NAME: &str = "missing.log";
     const LARGE_LOG: &str = "large.log";
     const LARGE_HEAD: &str = "HEAD_MARKER";
@@ -1663,6 +2042,25 @@ mod tests {
         assert!(result.stub.len() < PREVIEW_BYTES + STUB_FRAME_BYTES);
     }
 
+    #[test]
+    fn store_linked_output_indexes_non_utf8_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let log = dir.path().join(LINKED_LOG);
+        fs::write(&log, NON_UTF8_BODY).unwrap();
+        let stored = store_linked_output(&outputs, TOOL, CALL, &log, false, PREVIEW_BYTES).unwrap();
+
+        let found = query_text(
+            &outputs,
+            OutputQuery {
+                target: Some(stored.id),
+                ..Default::default()
+            },
+        );
+
+        assert!(found.contains(NON_UTF8_NEEDLE));
+    }
+
     #[test_case("Full output: out_01 (use output_search with ref=\"out_01\")" ; "full_output_marker")]
     #[test_case("Page stored as out_01 (40000 bytes, 900 lines)\n# Title" ; "page_stored_marker")]
     #[test_case("[Output stored as out_01 (bash, 9 B, 1 lines)]\npayload" ; "stored_stub_marker")]
@@ -1680,6 +2078,26 @@ mod tests {
         assert_eq!(
             read_manifest(&outputs.join(MANIFEST_FILE)).unwrap().len(),
             1
+        );
+    }
+
+    #[test_case("intro\nPage stored as out_01 (40000 bytes, 900 lines)\npayload\n" ; "page_stored_marker_on_second_line")]
+    #[test_case("intro\npayload line\nFull output: out_01 (use output_search with ref=\"out_01\")" ; "full_output_marker_on_last_line")]
+    fn store_output_keeps_text_that_merely_mentions_a_ref(text: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        store(&outputs, "payload");
+
+        let result = store(&outputs, text);
+
+        assert_eq!(result.id, "out_02");
+        assert_eq!(
+            fs::read_to_string(outputs.join("out_02.txt")).unwrap(),
+            text
+        );
+        assert_eq!(
+            read_manifest(&outputs.join(MANIFEST_FILE)).unwrap().len(),
+            2
         );
     }
 

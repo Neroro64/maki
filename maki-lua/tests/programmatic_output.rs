@@ -47,7 +47,8 @@ const GREP_NOTE_ONE_LEFT: &str = "[limit of 1 reached, 1 more match group from 1
 const GREP_NOTE_ONE_CUT: &str = "[1 line cut at 500 bytes, the `...` at the end is not in the file. Use read with limit=1 on a line for more of it]";
 const GREP_COUNT_TOTAL: &str = "2 matching lines in 1 file";
 const GREP_COUNT_FILE: &str = "a.rs: 2";
-const GREP_COUNT_EXCLUDED_TOTAL: &str = "1 matching line in 1 file";
+const GREP_ONE_LINE_TOTAL: &str = "1 matching line in 1 file";
+const GREP_QUOTED_LINES: &str = "needle\nneedle\"\nfoo\"\n";
 const GREP_FILES: &[&str] = &["a.rs", "b.toml", "c.md"];
 const MODEL_BYTES: usize = 1024;
 const MODEL_LINES: usize = 8;
@@ -59,6 +60,12 @@ const LOSSY_TEXT: &str = "caf\u{fffd}";
 const LOSSY_MARKDOWN: &str = "# caf\u{fffd}";
 const LEGACY_HTML_TYPE: &str = "text/html; charset=ISO-8859-1";
 const HTML_TYPE: &str = "text/html; charset=utf-8";
+const HTML_UPPER_TYPE: &str = "Text/HTML; charset=utf-8";
+const IMAGE_UPPER_TYPE: &str = "Image/PNG";
+const IMAGE_PARAM_TYPE: &str = "IMAGE/PNG; charset=binary";
+const IMAGE_ERROR: &str = "error: image content cannot be displayed as text";
+const JSON_UPPER_TYPE: &str = "APPLICATION/JSON";
+const PROSE_BODY_BYTES: usize = MODEL_BYTES * 2;
 const PAGE_BODY: &str = "body";
 const MARKDOWN_TYPE: &str = "text/markdown; charset=utf-8";
 const MARKDOWN_PAGE: &str = "# Title\n\n<b>kept as sent</b>";
@@ -317,7 +324,7 @@ fn grep_tells_the_model_what_the_limit_cut(files: usize, limit: i64, expected: &
 }
 
 #[test_case::test_case(false, "needle one" ; "lines")]
-#[test_case::test_case(true, GREP_COUNT_EXCLUDED_TOTAL ; "count")]
+#[test_case::test_case(true, GREP_ONE_LINE_TOTAL ; "count")]
 fn grep_exclude_drops_matching_lines(count: bool, expected: &str) {
     let (_registry, _host, ctx) = setup();
     let dir = tempfile::tempdir().unwrap();
@@ -341,6 +348,22 @@ fn grep_count_returns_counts_without_the_matching_lines() {
     assert_eq!(total, GREP_COUNT_TOTAL);
     assert!(files.ends_with(GREP_COUNT_FILE), "{model_output}");
     assert!(!model_output.contains("needle"), "{model_output}");
+}
+
+#[test_case::test_case(r#"needle""#, GREP_ONE_LINE_TOTAL ; "trailing_quote_is_literal")]
+#[test_case::test_case(r#"foo\""#, GREP_ONE_LINE_TOTAL ; "escaped_quote_keeps_its_backslash")]
+#[test_case::test_case(r#""needle""#, GREP_COUNT_TOTAL ; "quoted_pair_is_unwrapped")]
+fn grep_searches_the_pattern_the_model_sent(pattern: &str, total: &str) {
+    let (_registry, _host, ctx) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.rs"), GREP_QUOTED_LINES).unwrap();
+    let input = json!({ "pattern": pattern, "path": dir.path(), "count": true });
+    let model_output = run(&ctx, "grep", input).unwrap();
+    assert_eq!(
+        model_output.split_once('\n').unwrap().0,
+        total,
+        "{model_output}"
+    );
 }
 
 #[test]
@@ -726,6 +749,38 @@ fn webfetch_wraps_a_one_line_file_of_megabytes() {
     assert!(output.starts_with(SAVED_PREFIX), "{output}");
     let saved = stored_output(&ctx, saved_ref(&output));
     assert!(saved.lines().all(|line| line.len() <= READ_LINE_BYTES));
+}
+
+#[test_case::test_case(HTML_UPPER_TYPE, true ; "capitalized_prose")]
+#[test_case::test_case(HTML_TYPE, true ; "prose_with_parameter")]
+#[test_case::test_case(JSON_UPPER_TYPE, false ; "json_is_not_prose")]
+fn webfetch_reads_the_content_type_case_insensitively(content_type: &str, saved: bool) {
+    let (_registry, _host, mut ctx) = setup();
+    ctx.session_id = Some(SessionRef::generate());
+    let (url, server) = serve_once(content_type, &[b'x'; PROSE_BODY_BYTES]);
+    let output = run(&ctx, "webfetch", json!({ "url": url })).unwrap();
+    server.join().unwrap();
+    assert_eq!(output.starts_with(SAVED_PREFIX), saved, "{output}");
+}
+
+#[test_case::test_case(IMAGE_UPPER_TYPE ; "capitalized_image_type")]
+#[test_case::test_case(IMAGE_PARAM_TYPE ; "upper_case_image_type_with_parameter")]
+fn webfetch_rejects_an_upper_case_image_type(content_type: &str) {
+    let (_registry, _host, ctx) = setup();
+    let (url, server) = serve_once(content_type, &[b'x'; PROSE_BODY_BYTES]);
+    let output = run(&ctx, "webfetch", json!({ "url": url }));
+    server.join().unwrap();
+    assert_eq!(output.unwrap_err(), IMAGE_ERROR);
+}
+
+#[test_case::test_case("markdown" ; "markdown")]
+#[test_case::test_case("text" ; "text")]
+fn webfetch_converts_an_upper_case_html_type(format: &str) {
+    let (_registry, _host, ctx) = setup();
+    let (url, server) = serve_once(HTML_UPPER_TYPE, LANDMARK_PAGE);
+    let output = run(&ctx, "webfetch", json!({ "url": url, "format": format })).unwrap();
+    server.join().unwrap();
+    assert_eq!(output.trim(), PAGE_BODY);
 }
 
 #[test]

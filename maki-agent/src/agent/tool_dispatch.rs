@@ -283,8 +283,7 @@ impl OutputPipeline<'_> {
     }
 
     /// Only the final result is long enough to be worth a file, and a moved
-    /// call's receipt already tells the model where it went. The stub keeps
-    /// `state`, `loaded_tools` and images, so a batch's restore still works.
+    /// call's receipt already tells the model where it went.
     async fn maybe_spill(&self, done: &mut ToolDoneEvent, filtered: Filtered) {
         let Filtered::Final(_) = filtered else {
             return;
@@ -292,74 +291,14 @@ impl OutputPipeline<'_> {
         if self.ctx.output_mode == ToolOutputMode::Full || !self.origin.is_model() {
             return;
         }
-        let (Some(session_ref), Some(state_dir)) = (&self.ctx.session_id, &self.ctx.state_dir)
-        else {
-            return;
-        };
-        let (text_output, is_markdown) = match done.output.as_ref() {
-            ToolOutput::Plain(text_output) => (text_output, false),
-            ToolOutput::Markdown(text_output) => (text_output, true),
-            _ => return,
-        };
-        let config = &self.ctx.config;
-        let policy = SpillPolicy {
-            threshold_bytes: config.spill_threshold_bytes,
-            threshold_lines: config.spill_threshold_lines,
-            preview_bytes: config.spill_preview_bytes,
-            exclude_tools: &config.spill_exclude_tools,
-        };
-        if !should_spill(self.tool, &text_output.text, &policy) {
-            return;
-        }
-        let outputs_dir = session_outputs_dir(state_dir.path(), session_ref.id());
-        let text = text_output.text.clone();
-        let tool = self.tool.to_owned();
-        let call_id = done.id.clone();
-        let preview_bytes = policy.preview_bytes;
-        let spilled = match spawn_blocking(move || {
-            store_output(
-                &outputs_dir,
-                &tool,
-                &call_id,
-                &text,
-                is_markdown,
-                preview_bytes,
-            )
-        })
-        .await
-        {
-            Ok(Ok(spilled)) => spilled,
-            Ok(Err(error)) => {
-                warn!(tool = %self.tool, %error, "failed to spill tool output, keeping inline");
-                return;
-            }
-            Err(error) => {
-                warn!(tool = %self.tool, %error, "failed to spill tool output, keeping inline");
-                return;
-            }
-        };
-        debug!(
-            tool = %self.tool,
-            id = %spilled.id,
-            bytes = spilled.bytes,
-            lines = spilled.lines,
-            "spilled tool output"
-        );
-        let (ToolOutput::Plain(text_output) | ToolOutput::Markdown(text_output)) =
-            Arc::make_mut(&mut done.output)
-        else {
-            return;
-        };
-        text_output.text = spilled.stub;
-        done.annotation = Some(match done.annotation.take() {
-            Some(existing) if !existing.is_empty() => {
-                format!(
-                    "{existing}{SPILL_ANNOTATION_SEPARATOR}{}",
-                    spilled.annotation
-                )
-            }
-            _ => spilled.annotation,
-        });
+        spill_final_output(
+            self.ctx,
+            self.tool,
+            &done.id,
+            &mut done.output,
+            &mut done.annotation,
+        )
+        .await;
     }
 
     /// The call's own cancel belongs to its turn: a stop fires it before the
@@ -381,6 +320,88 @@ impl OutputPipeline<'_> {
             started,
         }
     }
+}
+
+/// Stores a long text output on disk and swaps in the stub that points the
+/// model at it, merging the annotation. The one home for the spill policy, so
+/// a caller that asks for it explicitly (a batch's children, whose output
+/// never reaches [`OutputPipeline`]) gets the stub a standalone call would.
+/// The stub keeps `state`, `loaded_tools` and images, so a batch's restore
+/// still works, and a store failure leaves the text inline.
+pub async fn spill_final_output(
+    ctx: &ToolContext,
+    tool: &str,
+    call_id: &str,
+    output: &mut Arc<ToolOutput>,
+    annotation: &mut Option<String>,
+) {
+    let (Some(session_ref), Some(state_dir)) = (&ctx.session_id, &ctx.state_dir) else {
+        return;
+    };
+    let (text_output, is_markdown) = match output.as_ref() {
+        ToolOutput::Plain(text_output) => (text_output, false),
+        ToolOutput::Markdown(text_output) => (text_output, true),
+        _ => return,
+    };
+    let config = &ctx.config;
+    let policy = SpillPolicy {
+        threshold_bytes: config.spill_threshold_bytes,
+        threshold_lines: config.spill_threshold_lines,
+        preview_bytes: config.spill_preview_bytes,
+        exclude_tools: &config.spill_exclude_tools,
+    };
+    if !should_spill(tool, &text_output.text, &policy) {
+        return;
+    }
+    let text = text_output.text.clone();
+    let outputs_dir = session_outputs_dir(state_dir.path(), session_ref.id());
+    let spill_tool = tool.to_owned();
+    let spill_call_id = call_id.to_owned();
+    let preview_bytes = policy.preview_bytes;
+    let spilled = match spawn_blocking(move || {
+        store_output(
+            &outputs_dir,
+            &spill_tool,
+            &spill_call_id,
+            &text,
+            is_markdown,
+            preview_bytes,
+        )
+    })
+    .await
+    {
+        Ok(Ok(spilled)) => spilled,
+        Ok(Err(error)) => {
+            warn!(tool = %tool, %error, "failed to spill tool output, keeping inline");
+            return;
+        }
+        Err(error) => {
+            warn!(tool = %tool, %error, "failed to spill tool output, keeping inline");
+            return;
+        }
+    };
+    debug!(
+        tool = %tool,
+        id = %spilled.id,
+        bytes = spilled.bytes,
+        lines = spilled.lines,
+        "spilled tool output"
+    );
+    let (ToolOutput::Plain(text_output) | ToolOutput::Markdown(text_output)) =
+        Arc::make_mut(output)
+    else {
+        return;
+    };
+    text_output.text = spilled.stub;
+    *annotation = Some(match annotation.take() {
+        Some(existing) if !existing.is_empty() => {
+            format!(
+                "{existing}{SPILL_ANNOTATION_SEPARATOR}{}",
+                spilled.annotation
+            )
+        }
+        _ => spilled.annotation,
+    });
 }
 
 /// A moved call's [`OutputPipeline`], owned, so it outlives the turn that
@@ -1606,6 +1627,7 @@ pub(super) async fn process_tool_calls(
                     provider: &*ctx.provider,
                     model: &ctx.model,
                     history,
+                    thinking: ctx.opts.thinking,
                     fast: ctx.opts.fast,
                     session_id: request_session_id,
                     event_tx,

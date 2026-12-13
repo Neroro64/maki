@@ -48,6 +48,7 @@ pub const DEFAULT_SPILL_EXCLUDE_TOOLS: &[&str] = &[
     "todo_write",
     "question",
     "output_search",
+    "batch",
 ];
 pub const DEFAULT_FLASH_DURATION_MS: u64 = 1500;
 pub const DEFAULT_TYPEWRITER_MS_PER_CHAR: u64 = 4;
@@ -1581,7 +1582,7 @@ pub struct AgentConfig {
     #[config(
         default = default_spill_exclude_tools(),
         ty = "string[]",
-        default_doc = "read, index, edit, multiedit, write, todo_write, question, output_search",
+        default_doc = "read, index, edit, multiedit, write, todo_write, question, output_search, batch",
         desc = "Tools whose output is never stored on disk"
     )]
     pub spill_exclude_tools: Vec<String>,
@@ -1709,7 +1710,8 @@ pub struct ProviderConfig {
 
     #[config(key = "low_speed_timeout_secs", ty = "u64", default = DEFAULT_LOW_SPEED_TIMEOUT_SECS,
              min = MIN_LOW_SPEED_TIMEOUT_SECS, val = "self.low_speed_timeout.as_secs()",
-             desc = "Low speed timeout (seconds with less than 1 byte received)")]
+             desc = "Low speed timeout for a buffered response body (seconds with less than 1 byte \
+                     received); a streamed body is bounded by stream_timeout_secs")]
     pub low_speed_timeout: Duration,
 
     #[config(key = "stream_timeout_secs", ty = "u64", default = DEFAULT_STREAM_TIMEOUT_SECS,

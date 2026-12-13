@@ -530,6 +530,9 @@ function Batch:run_child(c, ctx)
   self:rerender()
   local text, err, format = maki.agent.call_tool(ctx, c.tool, c.params, {
     output_mode = ctx:output_mode(),
+    -- Nested calls never reach the spill pipeline, yet a batch of children
+    -- under the threshold each still adds up past the output limits.
+    spill = true,
     -- Clicks on a still-streaming child are a no-op: its click handler
     -- lives on the child's own handle, not on this wrapper buf.
     on_live_buf = function(b)
