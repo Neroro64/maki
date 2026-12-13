@@ -145,6 +145,7 @@ The rules:
 | [`maki.model`](#maki-model) | The model behind the focused session. |
 | [`maki.net`](#maki-net) | HTTP, plain TCP, and Unix sockets for plugins. |
 | [`maki.net.Conn`](#maki-net-Conn) | A TCP or Unix socket connection, from `maki.net.connect`, `maki.net.connect_unix` or `Listener:accept`. |
+| [`maki.net.Listener`](#maki-net-Listener) | A Unix socket listener opened by `maki.net.listen_unix`. |
 | [`maki.output`](#maki-output) | Reads, searches and stores outputs that were kept on disk instead of inline. |
 | [`maki.provider`](#maki-provider) | Providers implemented in Lua. |
 | [`maki.pwsh`](#maki-pwsh) | Persistent PowerShell sessions: `maki.pwsh.exec` runs a command in a process that stays alive across tool calls, so variables and cwd persist. |
@@ -1760,6 +1761,10 @@ through optional callbacks while the tool runs.
     "compact" returns what the model would get, with output limits and
     RTK rewriting. Permissions and hooks apply in both modes, and hooks
     see the mode as `ctx.output_mode`.
+  - `spill` (`boolean?`) store output past the configured thresholds and
+    answer the stub that points the model at it, like a model call does.
+    Compact mode only: full output is a caller that reads the text itself,
+    and a failed call always comes back whole.
   - `on_live_buf` (`function?`) called with a `BufHandle` for each live buffer
     the tool publishes. Must not yield.
   - `on_annotation` (`function?`) called with an annotation string for each
@@ -4791,7 +4796,9 @@ current mode.
 2. Maki's alerts, then the focused floating window, then Maki's
    prompts and modals, then the focused split, then Maki's pickers.
    They take every key, except the plan form and the `/` command list,
-   which pass on the keys they do not use. The focused window runs its
+   which pass on the keys they do not use. A `/` command list shown as
+   the preview of the `<C-r>` history search takes none: the search
+   owns every key until it ends. The focused window runs its
    buffer's bindings, then its `win:recv`. A hidden focused window, or
    one sized to nothing, takes no keys here.
 3. Windows on screen, front first: each one's buffer bindings, then
@@ -5528,6 +5535,78 @@ maki.async.spawn(function()
 end)
 ```
 
+---
+
+### `maki.net.connect_unix()` {#maki-net-connect_unix}
+
+```lua
+maki.net.connect_unix({path}, {opts?})
+```
+
+Connect to the Unix socket at {path}.
+
+{opts} fields:
+- `timeout` (`integer`) Connect timeout in seconds, max 60 (default 10).
+  0 means the default.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{path}` (`string`) Absolute path of the socket, or one starting with `~/`.
+- `{opts?}` (`table?`) Options (see above).
+
+**Returns:** ([`maki.net.Conn?`](#maki-net-Conn), `string?`) The connection, or nil plus an error string.
+
+**Example:**
+
+```lua
+maki.async.spawn(function()
+  local conn, err = maki.net.connect_unix("/run/user/1000/app/control.sock")
+  if not conn then return maki.log.error(err) end
+  conn:write("status\n")
+  print(conn:read())
+  conn:close()
+end)
+```
+
+---
+
+### `maki.net.listen_unix()` {#maki-net-listen_unix}
+
+```lua
+maki.net.listen_unix({path})
+```
+
+Listen on the Unix socket at {path}.
+
+Fails if a file exists at {path}, so remove a stale socket first. The one
+exception is a path this plugin already listens on, which it takes over,
+so it can listen again after `/reload`. Keep the socket in a directory
+only your user can write, so no other user can swap the file.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{path}` (`string`) Absolute path of the socket, or one starting with `~/`.
+
+**Returns:** ([`maki.net.Listener?`](#maki-net-Listener), `string?`) The listener, or nil plus an error string.
+
+**Example:**
+
+```lua
+maki.async.spawn(function()
+  local listener = assert(maki.net.listen_unix("/run/user/1000/app/inbox.sock"))
+  while true do
+    local conn = listener:accept()
+    if not conn then break end
+    print(conn:read())
+    conn:close()
+  end
+end)
+```
+
 
 ## maki.net.Conn {#maki-net-Conn}
 
@@ -5598,6 +5677,48 @@ Conn:close()
 
 Close the connection. A read or write in flight ends with an error.
 Extra calls do nothing.
+
+
+## maki.net.Listener {#maki-net-Listener}
+
+A Unix socket listener opened by `maki.net.listen_unix`.
+
+It closes and removes its socket file on `:close()`, when the handle
+is garbage collected, and when the plugin unloads.
+
+---
+
+### `Listener:accept()` {#Listener-accept}
+
+```lua
+Listener:accept()
+```
+
+Wait for the next client and return its connection. Returns `nil, nil`
+once the listener is closed, also when it closes during the wait.
+Only one `accept` at a time: a second one while one waits returns an
+error.
+
+**Returns:** ([`maki.net.Conn?`](#maki-net-Conn), `string?`) The connection, nil plus an error string, or nil, nil once closed.
+
+**Example:**
+
+```lua
+local conn, err = listener:accept()
+if err then return maki.log.error(err) end
+if not conn then print("listener closed") end
+```
+
+---
+
+### `Listener:close()` {#Listener-close}
+
+```lua
+Listener:close()
+```
+
+Stop listening and remove the socket file. A pending `accept` returns
+`nil, nil`. Extra calls do nothing.
 
 
 ## maki.output {#maki-output}

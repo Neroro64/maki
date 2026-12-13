@@ -65,7 +65,7 @@ If you pass a prompt (or pipe stdin) without `--print`, the TUI still opens and 
 | `--system-prompt <TEXT>` | Replace the main agent's whole system prompt, so project instructions are dropped too. Subagents keep their own |
 | `--append-system-prompt <TEXT>` | Add text to the end of the main agent's system prompt. Subagents do not get it, so put text they need in `AGENTS.local.md` |
 | `--permission-mode <MODE>` | SDK: `default`, `acceptEdits`, `plan`, or `bypassPermissions` |
-| `--include-partial-messages` | Stream partial deltas in SDK mode |
+| `--include-partial-messages` | Stream the main agent's partial deltas as `stream_event` lines in SDK mode. Subagent deltas stay out, their messages carry `parent_tool_use_id` instead |
 
 Pass the system prompt flags again when you resume a session. Other text, or none, rebuilds the prompt and [starts the cache over](/docs/context/#one-prompt-per-session).
 
@@ -78,11 +78,13 @@ Pass the system prompt flags again when you resume a session. Other text, or non
 | Mode | Effect |
 |------|--------|
 | `default` | Normal permission prompts |
-| `acceptEdits` | Accepted for Claude Code compatibility; currently same as `default` |
-| `plan` | Agent mode plan with plan file `./plan.md` under cwd |
+| `acceptEdits` | Tools that write files run without a prompt: `write`, `edit`, `multiedit`, `edit_lines`, `insert_lines`, `design_note`, `design_viewports`. Every other tool still asks |
+| `plan` | Agent mode plan. Writes outside the plan file are refused, that file lives in the state directory under `plans/` |
 | `bypassPermissions` | Same as `--yolo` for the SDK path |
 
 If both `--yolo` and `--permission-mode` are set, the explicit mode wins. Unknown mode names warn and fall back to `default`.
+
+The mode is the only source of truth. `set_permission_mode` applies the new mode at once: `bypassPermissions` turns yolo on, the other modes turn it off. Nothing a mode auto-approves lasts past the switch back.
 
 Several other Claude Code flags are accepted and ignored so existing scripts keep parsing. Maki prints a warning when you pass one of them.
 

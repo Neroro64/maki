@@ -159,7 +159,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `spill_threshold_bytes` | usize | `12288` | - | Tool output larger than this many bytes is stored on disk and the model gets a preview plus an `output_search` reference (0 to disable spilling) |
 | `spill_threshold_lines` | usize | `250` | - | Tool output with more lines than this is stored on disk like oversized output (0 to disable the line threshold) |
 | `spill_preview_bytes` | usize | `1536` | 256 | Bytes of a spilled tool output kept inline as its preview |
-| `spill_exclude_tools` | string[] | `read, index, edit, multiedit, write, todo_write, question, output_search` | - | Tools whose output is never stored on disk |
+| `spill_exclude_tools` | string[] | `read, index, edit, multiedit, write, todo_write, question, output_search, batch` | - | Tools whose output is never stored on disk |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |
 | `thinking_display` | string | `summarized` | - | `summarized` or `updates`. With `updates`, Anthropic models that write [progress updates](https://platform.claude.com/docs/en/build-with-claude/thinking#progress-updates) (Opus and Sonnet 5.5, Fable 5, Mythos 5.1 and later) send you short notes between tool calls instead of reasoning summaries, like a reply to a message you queued. Other models stay on `summarized`. If the API refuses `updates`, maki uses `summarized` until restart |
 
@@ -171,7 +171,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `allowed_models` | string[] | `[]` | - | Glob patterns for permitted qualified model specs; empty permits all models |
 | `excluded_models` | string[] | `[]` | - | Glob patterns for excluded qualified model specs; exclusions take precedence |
 | `connect_timeout_secs` | u64 | `10` | 1 | HTTP connect timeout (seconds) |
-| `low_speed_timeout_secs` | u64 | `120` | 1 | Low speed timeout (seconds with less than 1 byte received) |
+| `low_speed_timeout_secs` | u64 | `120` | 1 | Low speed timeout for a buffered response body (seconds with less than 1 byte received); a streamed body is bounded by stream_timeout_secs |
 | `stream_timeout_secs` | u64 | `300` | 10 | Streaming response timeout (seconds) |
 | `retry_base_ms` | u64 | `2000` | 1 | Base delay between retries (milliseconds, grows per attempt) |
 | `retry_max_ms` | u64 | `60000` | 1 | Cap on the guessed retry backoff (milliseconds) |
@@ -370,6 +370,8 @@ maki.setup({
 | Field | Type | Default | Min | Description |
 |-------|------|---------|-----|-------------|
 | `max_file_size_mb` | integer | `2` | 1 | Refuse to index files larger than this many MB. |
+| `max_output_bytes` | integer | - | - | Override `agent.max_output_bytes` for this tool. |
+| `max_output_lines` | integer | - | - | Override `agent.max_output_lines` for this tool. |
 
 ### `plugins.lsp_speculate`
 

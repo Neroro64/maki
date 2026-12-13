@@ -154,6 +154,18 @@ A plugin that runs its own subagents sets these by passing its tool result to [`
 
 The exit code is 130 after SIGINT and 143 after SIGTERM, as a shell reports a process the signal killed. A second signal exits at once, without stopping the work.
 
+## Exit Codes
+
+A `--print` run exits with:
+
+| Code | When |
+|------|------|
+| `0` | The run finished and the result is not an error |
+| `1` | The result is an error: a provider or auth failure, a spent `--max-budget-usd`, a cancelled run, or a prompt a plugin dropped |
+| `130` / `143` | A signal stopped the run, see [Stopping a Run](#stopping-a-run) |
+
+The status follows the `is_error` of the result, and a run that ended before a turn finished counts as an error too. It is the same in every output format, so a CI job can check the status instead of parsing the output.
+
 ## Claude Code Compatibility
 
 Maki's `--print` is a drop-in replacement for Claude Code:
@@ -193,10 +205,11 @@ Inbound messages (`user`, `control_request`, `control_response`, `control_cancel
 
 SDK-only flags (`--permission-mode`, `--include-partial-messages`, ...) are listed in the [CLI flag matrix](/docs/cli/#flags-by-run-path).
 
-Two caveats:
+Three caveats:
 
 - One-shot `--print` always runs in **build** mode. Plan mode needs the SDK path (or the TUI).
-- The plan file for SDK `--permission-mode plan` is `./plan.md` under cwd, not the state-dir `plans/<slug>.md` files the TUI uses.
+- With `--include-partial-messages`, `stream_event` lines describe the main agent's messages only. A subagent's own messages arrive as `assistant` and `user` lines with a `parent_tool_use_id`, never as partial deltas.
+- The SDK plan file lives in the state directory under `plans/`, the same place the TUI and the ACP server keep theirs, so plan mode never writes a `plan.md` into the repository.
 
 ### Quick example
 
