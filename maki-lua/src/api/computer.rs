@@ -3,16 +3,21 @@
 //! Input uses enigo and clipboard uses arboard. Windows captures the virtual
 //! desktop through GDI. Other platforms use X11 or the Unix desktop portal.
 
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Result as LuaResult, Table};
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use image::{Rgba, RgbaImage};
+#[cfg(not(windows))]
+use image::Rgba;
+use image::{DynamicImage, RgbaImage};
+use tokio::task::spawn_blocking;
 
+use crate::api::image::LuaImage;
 use crate::api::util::convert::TableExt;
-use crate::api::util::pair::Pair;
+use crate::api::util::pair::{Pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 
 #[cfg(windows)]
@@ -25,6 +30,11 @@ const SCREENSHOTS_DIR: &str = "screenshots";
 const NO_DISPLAY: &str = "cannot reach an interactive desktop";
 const KEY_UNKNOWN: &str = "unknown key; use names like enter, escape, tab, up, ctrl+c, f1";
 const MOUSE_ACTION_REQUIRED: &str = "action must be move, click, press, release, or scroll";
+const MOUSE_BUTTON_UNKNOWN: &str = "button must be left, right, or middle";
+const MOUSE_AXIS_UNKNOWN: &str = "axis must be vertical or horizontal";
+const MOUSE_COORDINATES_PAIR: &str = "x and y must be given together";
+const MOVE_NEEDS_COORDINATES: &str = "move needs x and y";
+const DEFAULT_SCROLL_AMOUNT: i32 = 3;
 #[cfg(unix)]
 const PORTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -70,12 +80,57 @@ fn parse_key(name: &str) -> Option<Key> {
     Some(key)
 }
 
-fn parse_button(name: Option<String>) -> Button {
-    match name.as_deref() {
-        Some("right") => Button::Right,
-        Some("middle") => Button::Middle,
-        _ => Button::Left,
+fn parse_button(name: Option<&str>) -> Option<Button> {
+    match name {
+        None | Some("left") => Some(Button::Left),
+        Some("right") => Some(Button::Right),
+        Some("middle") => Some(Button::Middle),
+        Some(_) => None,
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum MouseStep {
+    Move(i32, i32),
+    Button(Button, Direction),
+    Scroll(i32, Axis),
+}
+
+fn mouse_request(
+    action: Option<&str>,
+    x: Option<i32>,
+    y: Option<i32>,
+    button: Option<&str>,
+    amount: Option<i32>,
+    axis: Option<&str>,
+) -> Result<impl Iterator<Item = MouseStep>, &'static str> {
+    let Some(action) = action else {
+        return Err(MOUSE_ACTION_REQUIRED);
+    };
+    let position = match (x, y) {
+        (Some(x), Some(y)) => Some(MouseStep::Move(x, y)),
+        (None, None) => None,
+        _ => return Err(MOUSE_COORDINATES_PAIR),
+    };
+    let button = parse_button(button).ok_or(MOUSE_BUTTON_UNKNOWN)?;
+    let axis = match axis {
+        None | Some("vertical") => Axis::Vertical,
+        Some("horizontal") => Axis::Horizontal,
+        _ => return Err(MOUSE_AXIS_UNKNOWN),
+    };
+    let step = match action {
+        "move" if position.is_none() => return Err(MOVE_NEEDS_COORDINATES),
+        "move" => None,
+        "click" => Some(MouseStep::Button(button, Direction::Click)),
+        "press" => Some(MouseStep::Button(button, Direction::Press)),
+        "release" => Some(MouseStep::Button(button, Direction::Release)),
+        "scroll" => Some(MouseStep::Scroll(
+            amount.unwrap_or(DEFAULT_SCROLL_AMOUNT),
+            axis,
+        )),
+        _ => return Err(MOUSE_ACTION_REQUIRED),
+    };
+    Ok(position.into_iter().chain(step))
 }
 
 #[cfg(not(windows))]
@@ -104,7 +159,7 @@ where
 }
 
 #[cfg(not(windows))]
-fn capture_screen() -> Result<RgbaImage, String> {
+fn capture_screen() -> Result<(RgbaImage, i32, i32), String> {
     use x11rb::connection::Connection;
 
     let (conn, idx) = x11rb::connect(None).map_err(|_| NO_DISPLAY.to_owned())?;
@@ -134,10 +189,10 @@ fn capture_screen() -> Result<RgbaImage, String> {
         let r = reply.data.get(i + 2).copied().unwrap_or(0);
         Rgba([r, g, b, 255])
     });
-    Ok(img)
+    Ok((img, 0, 0))
 }
 
-fn default_screenshot_path() -> Result<std::path::PathBuf, String> {
+fn default_screenshot_path() -> Result<PathBuf, String> {
     let dir = maki_storage::paths::state_dir()
         .map_err(|e| e.to_string())?
         .join(SCREENSHOTS_DIR);
@@ -149,7 +204,7 @@ fn default_screenshot_path() -> Result<std::path::PathBuf, String> {
     Ok(dir.join(format!("maki-{stamp}.png")))
 }
 
-fn save_png(img: &RgbaImage, path: &std::path::Path) -> Result<(), String> {
+fn save_png(img: &RgbaImage, path: &Path) -> Result<(), String> {
     let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     img.write_to(&mut file, image::ImageFormat::Png)
         .map_err(|e| e.to_string())
@@ -164,63 +219,49 @@ fn rgba_to_image(width: usize, height: usize, bytes: &[u8]) -> Option<RgbaImage>
 ///
 /// @param opts table Options. Fields:
 ///   - path (string): file to write. Default: a timestamped file under the
-///     maki state dir.
-/// @return (table, string?) Pair: `{ path, width, height, x, y }` on success, `(nil, err)`. x/y is the desktop origin of image pixel (0,0). Add it to image coordinates for mouse input.
+///     maki state dir. Set `preview = true` to include a scaled `image` in the result.
+/// @return (table, string?) Pair: `{ path, width, height, x, y, image? }` or `(nil, err)`. Scale preview coordinates to full size, then add the x/y origin for mouse input.
 #[lua_fn(guard = Run, name = "screenshot")]
 async fn computer_screenshot(lua: Lua, opts: Table) -> LuaResult<Pair<Table>> {
-    let path: Option<String> = opts.opt("path")?;
-    let target = match path {
-        Some(p) => std::path::PathBuf::from(p),
-        None => match default_screenshot_path() {
-            Ok(p) => p,
-            Err(e) => return Ok((None, Some(e))),
-        },
+    let target = match opts.opt::<String>("path")? {
+        Some(path) => PathBuf::from(path),
+        None => try_pair!(default_screenshot_path()),
     };
+    let preview = opts.opt_bool("preview").unwrap_or(false);
+    let capture = spawn_blocking(capture_screen)
+        .await
+        .map_err(mlua::Error::external)?;
     #[cfg(windows)]
-    let dims = {
-        let target = target.clone();
-        match tokio::task::spawn_blocking(move || {
-            let (image, left, top) = capture_screen()?;
-            let (width, height) = image.dimensions();
+    let (image, x, y) = try_pair!(capture);
+    #[cfg(not(windows))]
+    let (image, x, y) = match capture {
+        Ok(capture) => capture,
+        Err(_) => (try_pair!(portal_screenshot().await), 0, 0),
+    };
+    let (width, height) = image.dimensions();
+    let path = target.to_string_lossy().into_owned();
+    let thumbnail = try_pair!(
+        spawn_blocking(move || {
             save_png(&image, &target)?;
-            Ok::<_, String>((width, height, left, top))
+            preview
+                .then(|| LuaImage::screen_preview(DynamicImage::ImageRgba8(image)))
+                .transpose()
         })
         .await
-        .unwrap()
-        {
-            Ok(dimensions) => dimensions,
-            Err(error) => return Ok((None, Some(error))),
-        }
-    };
-    #[cfg(not(windows))]
-    let dims = match capture_screen() {
-        Ok(img) => {
-            let dims = img.dimensions();
-            if let Err(e) = save_png(&img, &target) {
-                return Ok((None, Some(e)));
-            }
-            dims
-        }
-        Err(_) => match portal_screenshot(&target).await {
-            Ok(dims) => dims,
-            Err(e) => return Ok((None, Some(e))),
-        },
-    };
-    #[cfg(windows)]
-    let (width, height, x, y) = dims;
-    #[cfg(not(windows))]
-    let (width, height, x, y) = (dims.0, dims.1, 0, 0);
+        .map_err(mlua::Error::external)?
+    );
     let tbl = lua.create_table()?;
-    tbl.set("path", target.to_string_lossy().into_owned())?;
+    tbl.set("path", path)?;
     tbl.set("width", width)?;
     tbl.set("height", height)?;
     tbl.set("x", x)?;
     tbl.set("y", y)?;
+    tbl.set("image", thumbnail)?;
     Ok((Some(tbl), None))
 }
 
 #[cfg(unix)]
-async fn portal_screenshot(target: &std::path::Path) -> Result<(u32, u32), String> {
+async fn portal_screenshot() -> Result<RgbaImage, String> {
     use ashpd::desktop::screenshot::Screenshot;
     let request = async {
         let shot = Screenshot::request()
@@ -245,15 +286,14 @@ async fn portal_screenshot(target: &std::path::Path) -> Result<(u32, u32), Strin
         .uri()
         .to_file_path()
         .map_err(|_| "portal screenshot is not a local file".to_owned())?;
-    let dims = image::open(&source)
-        .map(|img| image::GenericImageView::dimensions(&img))
-        .unwrap_or((0, 0));
-    std::fs::copy(&source, target).map_err(|e| e.to_string())?;
-    Ok(dims)
+    spawn_blocking(move || image::open(source).map(DynamicImage::into_rgba8))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn portal_screenshot(_target: &std::path::Path) -> Result<(u32, u32), String> {
+async fn portal_screenshot() -> Result<RgbaImage, String> {
     Err(format!(
         "no X11 capture ({NO_DISPLAY}); no portal fallback on this platform"
     ))
@@ -263,7 +303,7 @@ async fn portal_screenshot(_target: &std::path::Path) -> Result<(u32, u32), Stri
 ///
 /// @param opts table Options. Fields:
 ///   - action (string): move | click | press | release | scroll. Required.
-///   - x (integer), y (integer): absolute position for move.
+///   - x (integer), y (integer): absolute target before the action. Required for move, optional together otherwise.
 ///   - button (string): left | right | middle. Default left.
 ///   - amount (integer): scroll clicks. Default 3.
 ///   - axis (string): vertical | horizontal. Default vertical.
@@ -271,40 +311,23 @@ async fn portal_screenshot(_target: &std::path::Path) -> Result<(u32, u32), Stri
 #[lua_fn(guard = Run, name = "mouse")]
 fn computer_mouse(_lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
     let action: Option<String> = opts.opt("action")?;
-    let Some(action) = action else {
-        return Ok((None, Some(MOUSE_ACTION_REQUIRED.to_owned())));
-    };
-    let button = parse_button(opts.opt("button")?);
-    let mut enigo = match enigo() {
-        Ok(e) => e,
-        Err(e) => return Ok((None, Some(e))),
-    };
-    let result = match action.as_str() {
-        "move" => {
-            let x: Option<i32> = opts.opt("x")?;
-            let y: Option<i32> = opts.opt("y")?;
-            match (x, y) {
-                (Some(x), Some(y)) => enigo.move_mouse(x, y, Coordinate::Abs),
-                _ => return Ok((None, Some("move needs x and y".to_owned()))),
-            }
-        }
-        "click" => enigo.button(button, Direction::Click),
-        "press" => enigo.button(button, Direction::Press),
-        "release" => enigo.button(button, Direction::Release),
-        "scroll" => {
-            let amount: i32 = opts.opt::<i32>("amount")?.unwrap_or(3);
-            let axis = match opts.opt::<String>("axis")?.as_deref() {
-                Some("horizontal") => Axis::Horizontal,
-                _ => Axis::Vertical,
-            };
-            enigo.scroll(amount, axis)
-        }
-        _ => return Ok((None, Some(MOUSE_ACTION_REQUIRED.to_owned()))),
-    };
-    match result {
-        Ok(()) => Ok((Some(true), None)),
-        Err(e) => Ok((None, Some(e.to_string()))),
-    }
+    let button: Option<String> = opts.opt("button")?;
+    let axis: Option<String> = opts.opt("axis")?;
+    let mut steps = try_pair!(mouse_request(
+        action.as_deref(),
+        opts.opt("x")?,
+        opts.opt("y")?,
+        button.as_deref(),
+        opts.opt("amount")?,
+        axis.as_deref(),
+    ));
+    let mut device = try_pair!(enigo());
+    let result = steps.try_for_each(|step| match step {
+        MouseStep::Move(x, y) => device.move_mouse(x, y, Coordinate::Abs),
+        MouseStep::Button(button, direction) => device.button(button, direction),
+        MouseStep::Scroll(amount, axis) => device.scroll(amount, axis),
+    });
+    Ok(pair(result.map(|()| true)))
 }
 
 /// Type text, or press a key / key combo (e.g. "ctrl+c").
@@ -479,7 +502,7 @@ fn computer_clipboard(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
                     Some("clipboard image has a truncated buffer".to_owned()),
                 ));
             };
-            let path = std::path::PathBuf::from(path);
+            let path = PathBuf::from(path);
             if let Err(e) = save_png(&rgba, &path) {
                 return Ok((None, Some(e)));
             }
@@ -518,7 +541,13 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        DEFAULT_SCROLL_AMOUNT, MOUSE_ACTION_REQUIRED, MOUSE_AXIS_UNKNOWN, MOUSE_BUTTON_UNKNOWN,
+        MOUSE_COORDINATES_PAIR, MOVE_NEEDS_COORDINATES, MouseStep, mouse_request, parse_button,
+        parse_key, rgba_to_image,
+    };
+    use enigo::{Axis, Button, Direction, Key};
+    use image::{Rgba, RgbaImage};
     use test_case::test_case;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
@@ -533,11 +562,39 @@ mod tests {
         parse_key(name)
     }
 
-    #[test_case(Some("right".to_string()) => Button::Right; "right")]
-    #[test_case(Some("middle".to_string()) => Button::Middle; "middle")]
-    #[test_case(None => Button::Left; "default_left")]
-    fn buttons(name: Option<String>) -> Button {
+    #[test_case(Some("right") => Some(Button::Right); "right")]
+    #[test_case(Some("middle") => Some(Button::Middle); "middle")]
+    #[test_case(None => Some(Button::Left); "default_left")]
+    #[test_case(Some("bogus") => None; "unknown")]
+    fn buttons(name: Option<&str>) -> Option<Button> {
         parse_button(name)
+    }
+
+    #[test_case(None, None, None, None, None => Some(MOUSE_ACTION_REQUIRED); "missing_action")]
+    #[test_case(Some("wiggle"), None, None, None, None => Some(MOUSE_ACTION_REQUIRED); "unknown_action")]
+    #[test_case(Some("click"), Some(1), None, None, None => Some(MOUSE_COORDINATES_PAIR); "lone_x")]
+    #[test_case(Some("click"), None, Some(1), None, None => Some(MOUSE_COORDINATES_PAIR); "lone_y")]
+    #[test_case(Some("move"), None, None, None, None => Some(MOVE_NEEDS_COORDINATES); "move_without_position")]
+    #[test_case(Some("click"), None, None, Some("bogus"), None => Some(MOUSE_BUTTON_UNKNOWN); "unknown_button")]
+    #[test_case(Some("scroll"), None, None, None, Some("diagonal") => Some(MOUSE_AXIS_UNKNOWN); "unknown_axis")]
+    fn invalid_requests_are_rejected(
+        action: Option<&str>,
+        x: Option<i32>,
+        y: Option<i32>,
+        button: Option<&str>,
+        axis: Option<&str>,
+    ) -> Option<&'static str> {
+        mouse_request(action, x, y, button, None, axis).err()
+    }
+
+    #[test_case("click", Some((-5, 6)), vec![MouseStep::Move(-5, 6), MouseStep::Button(Button::Left, Direction::Click)]; "target_before_click")]
+    #[test_case("click", None, vec![MouseStep::Button(Button::Left, Direction::Click)]; "current_pointer")]
+    #[test_case("scroll", Some((4, 3)), vec![MouseStep::Move(4, 3), MouseStep::Scroll(DEFAULT_SCROLL_AMOUNT, Axis::Vertical)]; "target_before_scroll")]
+    #[test_case("move", Some((7, 8)), vec![MouseStep::Move(7, 8)]; "move_only")]
+    fn mouse_steps(action: &str, position: Option<(i32, i32)>, expected: Vec<MouseStep>) {
+        let (x, y) = position.unzip();
+        let steps = mouse_request(Some(action), x, y, None, None, None).unwrap();
+        assert_eq!(steps.collect::<Vec<_>>(), expected);
     }
 
     #[test]

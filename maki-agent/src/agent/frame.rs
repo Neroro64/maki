@@ -576,6 +576,7 @@ mod tests {
                     signature: Some(SIGNATURE.into()),
                     reasoning_id: None,
                     reasoning_opaque: None,
+                    progress_update: false,
                 },
                 ContentBlock::ToolUse {
                     id: TOOL_ID.into(),

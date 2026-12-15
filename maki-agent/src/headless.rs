@@ -276,7 +276,7 @@ impl Inputs {
 #[allow(clippy::too_many_arguments)]
 async fn next_headless_input(
     inputs: &mut Inputs,
-    interval: Duration,
+    config: &AgentConfig,
     provider: &Arc<dyn Provider>,
     model: &Model,
     track: &SessionTrack,
@@ -284,6 +284,7 @@ async fn next_headless_input(
     base_tx: &EventSender,
     stop: &CancelToken,
 ) -> Option<Next> {
+    let interval = Duration::from_secs(config.cache_keepalive_secs);
     if interval.is_zero() || inputs.keep_alive.mailbox.outstanding() == 0 {
         return inputs.next().await;
     }
@@ -293,8 +294,11 @@ async fn next_headless_input(
             provider: &**provider,
             model,
             history: track.history(),
-            thinking: track.thinking(),
-            fast: track.fast(),
+            opts: RequestOptions {
+                thinking: track.thinking(),
+                fast: track.fast(),
+                display: config.thinking_display,
+            },
             session_id: Some(session_id),
             event_tx: base_tx,
             ledger: Some(track.spend()),
@@ -648,10 +652,9 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let mut run_id: u64 = 0;
         let mut listing = Listing::Due;
 
-        let keepalive_interval = Duration::from_secs(params.config.cache_keepalive_secs);
         while let Some(next) = next_headless_input(
             &mut inputs,
-            keepalive_interval,
+            &params.config,
             &provider,
             &model,
             &track,

@@ -522,7 +522,6 @@ mod tests {
     const PERMISSION_ID: &str = "tu-perm";
     const PERMISSION_TITLE: &str = "write: src/main.rs";
     const REL_PATH: &str = "src/main.rs";
-    const ABS_PATH: &str = "/home/user/project/src/main.rs";
     const OLD_TEXT: &str = "fn main() {}\n";
     const NEW_TEXT: &str = "fn main() { run() }\n";
     const MONITOR_NOTE: &str = "[monitor] build failed";
@@ -570,6 +569,7 @@ mod tests {
             thinking: "hmm".into(),
             signature: None,
             reasoning_id: None,
+            reasoning_opaque: None,
             progress_update,
         }])];
         let json = updates_json(&messages);
@@ -746,20 +746,20 @@ mod tests {
 
     #[test_case("read", Some(json!({"path": "/a/b.rs", "offset": 42, "limit": 5})), Some(json!([{"path": "/a/b.rs", "line": 41}])) ; "read_absolute_with_offset")]
     #[test_case("read", Some(json!({"path": "/a/b.rs", "offset": 1, "limit": 5})), Some(json!([{"path": "/a/b.rs", "line": 0}])) ; "offset_one_reports_line_zero")]
-    #[test_case("read", Some(json!({"path": "src/lib.rs", "offset": 1, "limit": 0})), Some(json!([{"path": "/home/user/project/src/lib.rs", "line": 0}])) ; "read_relative_resolved_against_cwd")]
-    #[test_case("read", Some(json!({"path": "~/notes.md", "offset": 1, "limit": 0})), Some(json!([{"path": "/home/user/notes.md", "line": 0}])) ; "read_tilde_expanded")]
+    #[test_case("read", Some(json!({"path": "src/lib.rs", "offset": 1, "limit": 0})), Some(json!([{"path": Path::new(CWD).join("src/lib.rs"), "line": 0}])) ; "read_relative_resolved_against_cwd")]
+    #[test_case("read", Some(json!({"path": "~/notes.md", "offset": 1, "limit": 0})), Some(json!([{"path": Path::new(HOME).join("notes.md"), "line": 0}])) ; "read_tilde_expanded")]
     #[test_case("read", Some(json!({"path": "~", "offset": 1, "limit": 0})), Some(json!([{"path": "/home/user", "line": 0}])) ; "read_bare_tilde_expands_to_home")]
     #[test_case("read", Some(json!({"path": "~other/x", "offset": 1, "limit": 0})), None ; "read_tilde_user_prefix_unresolvable")]
     #[test_case("read", Some(json!({"file_path": "/a/b.rs", "offset": 7, "limit": 5})), Some(json!([{"path": "/a/b.rs", "line": 6}])) ; "read_file_path_alias")]
     #[test_case("read", Some(json!({"path": "/a/b.rs", "offset": "42", "limit": 5})), Some(json!([{"path": "/a/b.rs", "line": 41}])) ; "read_string_offset_coerced")]
     #[test_case("write", Some(json!({"path": "/a/b.rs", "content": "x"})), Some(json!([{"path": "/a/b.rs"}])) ; "write_no_line")]
-    #[test_case("edit", Some(json!({"path": "c.rs", "old_string": "a", "new_string": "b"})), Some(json!([{"path": "/home/user/project/c.rs"}])) ; "edit_relative_no_line")]
-    #[test_case("multiedit", Some(json!({"path": "c.rs", "edits": []})), Some(json!([{"path": "/home/user/project/c.rs"}])) ; "multiedit_relative_no_line")]
+    #[test_case("edit", Some(json!({"path": "c.rs", "old_string": "a", "new_string": "b"})), Some(json!([{"path": Path::new(CWD).join("c.rs")}])) ; "edit_relative_no_line")]
+    #[test_case("multiedit", Some(json!({"path": "c.rs", "edits": []})), Some(json!([{"path": Path::new(CWD).join("c.rs")}])) ; "multiedit_relative_no_line")]
     #[test_case("edit_lines", Some(json!({"path": "/a", "start": 3, "end": 9, "new_string": "n"})), Some(json!([{"path": "/a", "line": 2}])) ; "edit_lines_start_becomes_line")]
     #[test_case("insert_lines", Some(json!({"path": "/a", "line": 5, "new_string": "n"})), Some(json!([{"path": "/a", "line": 5}])) ; "insert_lines_reports_the_inserted_row")]
     #[test_case("insert_lines", Some(json!({"path": "/a", "line": 0, "new_string": "n"})), Some(json!([{"path": "/a", "line": 0}])) ; "insert_lines_at_top")]
     #[test_case("index", Some(json!({"path": "/a/b.rs"})), Some(json!([{"path": "/a/b.rs"}])) ; "index_file_path")]
-    #[test_case("view_image", Some(json!({"path": "img.png"})), Some(json!([{"path": "/home/user/project/img.png"}])) ; "view_image_relative")]
+    #[test_case("view_image", Some(json!({"path": "img.png"})), Some(json!([{"path": Path::new(CWD).join("img.png")}])) ; "view_image_relative")]
     #[test_case("glob", Some(json!({"pattern": "*.rs", "path": "src"})), None ; "glob_directory_path_ignored")]
     #[test_case("grep", Some(json!({"pattern": "x", "path": "src"})), None ; "grep_directory_path_ignored")]
     #[test_case("bash", Some(json!({"command": "ls", "workdir": "/tmp"})), None ; "bash_workdir_ignored")]
@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(json[0]["toolCallId"], "tu-1");
         assert_eq!(
             json[0]["locations"],
-            json!([{"path": "/home/user/project/src/lib.rs", "line": 9}])
+            json!([{"path": Path::new(CWD).join("src/lib.rs"), "line": 9}])
         );
     }
 
@@ -976,7 +976,10 @@ mod tests {
         assert_eq!(json["toolCallId"], PERMISSION_ID);
         assert_eq!(json["title"], PERMISSION_TITLE);
         assert_eq!(json["rawInput"], raw_input);
-        assert_eq!(json["locations"], json!([{"path": ABS_PATH}]));
+        assert_eq!(
+            json["locations"],
+            json!([{"path": Path::new(CWD).join(REL_PATH)}])
+        );
         assert_eq!(!json["content"].is_null(), has_diff, "{json}");
         // The registry is empty in unit tests, so every kind resolves to
         // "other" and presence is all there is to check.

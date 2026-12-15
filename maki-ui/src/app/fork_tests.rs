@@ -479,6 +479,7 @@ fn ctrl_c_inside_a_search_clears_then_quits() {
 #[test]
 fn command_history_completion_records_and_cycles_executed_commands() {
     let mut app = test_app();
+    app.input_box.set_history(Default::default());
     app.status = Status::Idle;
 
     for cmd in ["/review HEAD~2", "/review HEAD~1"] {

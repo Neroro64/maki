@@ -1635,6 +1635,7 @@ mod tests {
                         signature: None,
                         reasoning_id: None,
                         reasoning_opaque: Some("encrypted_thought_sig".into()),
+                        progress_update: false,
                     },
                     ContentBlock::tool_use("call_1", "read", json!({"path": "lib.rs"})),
                 ],

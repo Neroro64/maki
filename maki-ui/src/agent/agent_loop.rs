@@ -160,14 +160,14 @@ impl AgentLoop {
                     }
                     let slot = self.seed.model_slot.load();
                     let event_tx = EventSender::new(self.agent_tx.clone(), 0);
-                    let opts = self.seed.chat_opts();
+                    let mut opts = self.seed.chat_opts();
+                    opts.display = self.seed.config.thinking_display;
                     agent::send_keepalive_once(
                         agent::KeepaliveSpec {
                             provider: &*slot.provider,
                             model: &slot.model,
                             history: &self.history,
-                            thinking: opts.thinking,
-                            fast: opts.fast,
+                            opts,
                             session_id: Some(&self.seed.session_id),
                             event_tx: &event_tx,
                             ledger: None,

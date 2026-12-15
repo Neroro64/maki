@@ -901,19 +901,26 @@ maki.api.register_tool({
         if (reduced or (interrupted and raw ~= "")) and not log then
           unlogged = raw
         end
-        return output, reduced, unlogged
+        return output, reduced, unlogged, reduced and collected.line_count
       end
-      local text = output_limits.cut_middle(bash_log.tail_text(tail, input.tail), max_lines, max_bytes)
+      local raw, kept = bash_log.tail_text(tail, input.tail)
+      local text = output_limits.cut_middle(raw, max_lines, max_bytes)
       local dropped = bash_log.tail_dropped(tail)
+      local total = (kept < tail.last or text ~= raw) and tail.last
       if dropped == 0 then
-        return text, log ~= nil, nil
+        return text, log ~= nil, nil, total
       end
-      return earlier_note(log, dropped) .. "\n" .. text, true, nil
+      return earlier_note(log, dropped) .. "\n" .. text, true, nil, total
     end
 
     -- The view ends on the reply's last line: the UI repeats an error reply
     -- under a view that lacks it.
-    local function reply_text(llm_output, ref_line)
+    local function reply_text(llm_output, ref_line, total)
+      if ref_line and total then
+        local count = command_output.total_lines(total)
+        view:append({ { count, "dim" } })
+        llm_output = llm_output .. "\n" .. count
+      end
       if ref_line then
         view:append({ { ref_line, "dim" } })
         llm_output = llm_output .. "\n" .. ref_line
@@ -939,7 +946,7 @@ maki.api.register_tool({
         return
       end
       finished = true
-      local output, reduced, unlogged = final_output(false)
+      local output, reduced, unlogged, total = final_output(false)
       -- Full mode promises the whole output, so a cut there is an error, the
       -- way a `maki.fs` read past its limit is one.
       local over_full_limit = collected ~= nil and not max_bytes and collected:truncated()
@@ -951,7 +958,7 @@ maki.api.register_tool({
       end
 
       local ref_line = retain_line(log, unlogged, ctx)
-      local reply = reply_text(output, ref_line)
+      local reply = reply_text(output, ref_line, total)
       reply = command_output.exited(reply, exit_code, reduced or ref_line ~= nil)
       if exit_code ~= 0 then
         view:append({ { "Exit code: " .. exit_code, "dim" } })
@@ -1002,8 +1009,9 @@ maki.api.register_tool({
         return
       end
       finished = true
-      local out, _, unlogged = final_output(true)
-      ctx:finish(partial.cut(view, reply_text(out, retain_line(log, unlogged, ctx)), reason, timeout_secs, started_at))
+      local out, _, unlogged, total = final_output(true)
+      local reply = reply_text(out, retain_line(log, unlogged, ctx), total)
+      ctx:finish(partial.cut(view, reply, reason, timeout_secs, started_at))
     end)
 
     -- Fails where background work is off (a zero --background-timeout), and

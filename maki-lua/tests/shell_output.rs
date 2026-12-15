@@ -21,6 +21,8 @@ const DIAGNOSTIC: &str = "original-diagnostic";
 const PARTIAL: &str = "partial-capture";
 const EXIT_FAILURE: &str = "Exit code: 7";
 const EXIT_SUCCESS: &str = "Exit code: 0";
+const FAILURE_TOTAL: &str = "Total output lines: 26\n";
+const TAIL_TOTAL: &str = "Total output lines: 6\n";
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const BASH_FAILURE: &str = "printf 'first\\n'; i=1; while [ \"$i\" -le 24 ]; do if [ \"$i\" -eq 12 ]; then printf 'original-diagnostic\\n'; else printf 'record-%s\\n' \"$i\"; fi; i=$((i + 1)); done; printf 'last\\n'; exit 7";
@@ -92,6 +94,7 @@ fn failing_shell_keeps_original_diagnostics_readable(tool: &str, command: &str) 
     assert!(output.contains("[truncated"), "{output}");
     assert!(!output.contains(DIAGNOSTIC), "{output}");
     assert!(output.ends_with(EXIT_FAILURE), "{output}");
+    assert!(output.contains(FAILURE_TOTAL), "{output}");
     let id = output_ref(&output);
     let diagnostic = search(
         &registry,
@@ -127,6 +130,7 @@ fn shell_tail_preserves_the_earlier_output(tool: &str, command: &str) {
     )
     .unwrap();
     assert!(output.starts_with("5\n6\n"), "{output}");
+    assert!(output.contains(TAIL_TOTAL), "{output}");
     assert!(output.ends_with(EXIT_SUCCESS), "{output}");
     let capture = search(&registry, &ctx, json!({ "ref": output_ref(&output) }));
     assert_eq!(

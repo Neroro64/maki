@@ -15,9 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maki_providers::provider::Provider;
-use maki_providers::{
-    Message, Model, RequestOptions, Role, ThinkingConfig, adapt_images_for_model,
-};
+use maki_providers::{Message, Model, RequestOptions, Role, adapt_images_for_model};
 use maki_storage::id::SessionRef;
 use serde_json::Value;
 use tokio::sync::mpsc::unbounded_channel;
@@ -40,8 +38,7 @@ pub struct KeepaliveSpec<'a> {
     pub history: &'a History,
     /// What the session runs its turns with. The ping has to send it too, or
     /// the provider keys a cache entry the session never reads.
-    pub thinking: ThinkingConfig,
-    pub fast: bool,
+    pub opts: RequestOptions,
     pub session_id: Option<&'a SessionRef>,
     pub event_tx: &'a EventSender,
     pub ledger: Option<&'a RunLedger>,
@@ -54,11 +51,7 @@ impl KeepaliveSpec<'_> {
     /// same way), so anything under twice the session's budget arrives cut
     /// down: a different thinking block than the one the cached entry holds.
     fn request(&self) -> (Model, RequestOptions) {
-        let opts = RequestOptions {
-            thinking: self.thinking,
-            fast: self.fast,
-        }
-        .clamped(self.model);
+        let opts = self.opts.clamped(self.model);
         let budget = opts
             .thinking
             .reserved_thinking(self.model)
@@ -255,20 +248,7 @@ pub async fn keepalive_loop(interval: Duration, spec: KeepaliveSpec<'_>, cancel:
         if cancel.race(sleep(interval)).await.is_err() {
             return;
         }
-        send_keepalive_once(
-            KeepaliveSpec {
-                provider: spec.provider,
-                model: spec.model,
-                history: spec.history,
-                thinking: spec.thinking,
-                fast: spec.fast,
-                session_id: spec.session_id,
-                event_tx: spec.event_tx,
-                ledger: spec.ledger,
-            },
-            &cancel,
-        )
-        .await;
+        send_keepalive_once(KeepaliveSpec { ..spec }, &cancel).await;
     }
 }
 
@@ -278,8 +258,11 @@ mod tests {
     use crate::Envelope;
     use crate::agent::frame::{RunContext, fit_frame};
     use crate::tools::RequestTools;
+    use maki_config::ThinkingDisplay;
     use maki_providers::provider::BoxFuture;
-    use maki_providers::{ContentBlock, ModelInfo, ProviderEvent, StreamResponse, TokenUsage};
+    use maki_providers::{
+        ContentBlock, ModelInfo, ProviderEvent, StreamResponse, ThinkingConfig, TokenUsage,
+    };
     use maki_storage::id::MakiId;
     use maki_storage::sessions::Effort;
     use serde_json::json;
@@ -304,7 +287,7 @@ mod tests {
         max_output: Option<u32>,
         message_count: usize,
         session_id: Option<String>,
-        thinking: ThinkingConfig,
+        opts: RequestOptions,
     }
 
     struct RecordingProvider {
@@ -326,7 +309,7 @@ mod tests {
                 max_output: model.output_tokens(),
                 message_count: messages.len(),
                 session_id: session_id.map(|s| s.as_str().to_owned()),
-                thinking: opts.thinking,
+                opts,
             });
             Box::pin(async {
                 Ok(StreamResponse {
@@ -366,8 +349,11 @@ mod tests {
                 provider: &provider,
                 model,
                 history,
-                thinking,
-                fast: false,
+                opts: RequestOptions {
+                    thinking,
+                    display: ThinkingDisplay::Updates,
+                    ..Default::default()
+                },
                 session_id: Some(&session),
                 event_tx: &event_tx,
                 ledger: None,
@@ -389,6 +375,13 @@ mod tests {
         history
     }
 
+    #[tokio::test]
+    async fn a_ping_preserves_progress_updates_on_supported_models() {
+        let model = Model::from_spec("anthropic/claude-sonnet-5-5").unwrap();
+        let seen = ping(&model, ThinkingConfig::Adaptive, &framed(&model)).await;
+        assert_eq!(seen[0].opts.display, ThinkingDisplay::Updates);
+    }
+
     /// A ping that sends other thinking than the session writes a second cache
     /// entry and refreshes nothing the session reads, and one whose budget cuts
     /// that thinking down sends a third. Both have to match a live turn.
@@ -401,7 +394,7 @@ mod tests {
         let seen = ping(&model, thinking, &framed(&model)).await;
 
         assert_eq!(seen.len(), 1);
-        let sent = seen[0].thinking;
+        let sent = seen[0].opts.thinking;
         assert_eq!(
             sent,
             thinking.clamped(&model),
@@ -458,8 +451,7 @@ mod tests {
                 provider: &provider,
                 model: &model,
                 history: &history,
-                thinking: ThinkingConfig::Off,
-                fast: false,
+                opts: RequestOptions::default(),
                 session_id: Some(&session),
                 event_tx: &event_tx,
                 ledger: Some(&ledger),

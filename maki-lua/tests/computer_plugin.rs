@@ -5,7 +5,8 @@ use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::{AgentMode, ToolOutput};
 use maki_lua::PluginHost;
 use maki_lua::test_support::runtime;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use test_case::test_case;
 
 const COMPUTER_PLUGIN_SRC: &str = include_str!("../../plugins/computer/init.lua");
 
@@ -32,6 +33,53 @@ fn exec(reg: &ToolRegistry, input: Value) -> String {
         Ok(other) => panic!("unexpected output: {other:?}"),
         Err(e) => e,
     }
+}
+
+#[test_case("keyboard", true, true)]
+#[test_case("clipboard", true, true)]
+#[test_case("mouse", true, true)]
+#[test_case("screenshot", true, false)]
+#[test_case("keyboard", false, false)]
+fn confirmation_preserves_action_scopes(action: &str, confirm: bool, expected: bool) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut options = Map::new();
+    options.insert("confirm_input".into(), json!(confirm));
+    host.load_source_with_opts("computer", COMPUTER_PLUGIN_SRC, options)
+        .unwrap();
+    let entry = reg.get("computer").unwrap();
+    let invocation = entry.tool.parse(&json!({ "action": action })).unwrap();
+    let scopes = runtime().block_on(invocation.permission_scopes()).unwrap();
+    assert_eq!(scopes.scopes, [action]);
+    assert_eq!(scopes.force_prompt, expected);
+}
+
+#[test]
+fn screenshot_preview_reaches_the_model_with_desktop_coordinates() {
+    const SCREENSHOT: &str = r#"
+maki.computer.screenshot = function(opts)
+  assert(opts.preview)
+  local png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  local image = assert(maki.image.decode(maki.base64.decode(png)))
+  return { path = "screen.png", width = 2048, height = 2048, x = -1024, y = 0, image = image }
+end
+"#;
+    const CAPTION: &str = "saved screen.png (2048x2048, origin -1024,0), preview 1x1";
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("computer", &format!("{SCREENSHOT}{COMPUTER_PLUGIN_SRC}"))
+        .unwrap();
+    let entry = reg.get("computer").unwrap();
+    let inv = entry
+        .tool
+        .parse(&json!({ "action": "screenshot", "preview": true }))
+        .unwrap();
+    let ctx = stub_ctx(&AgentMode::Build);
+    let result = runtime().block_on(inv.execute(&ctx)).output.unwrap();
+    let ToolOutput::Image { text, .. } = result else {
+        panic!("missing screenshot: {result:?}");
+    };
+    assert_eq!(text, CAPTION);
 }
 
 #[test]

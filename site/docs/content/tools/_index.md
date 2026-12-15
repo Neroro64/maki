@@ -228,9 +228,10 @@ Control the desktop: mouse, keyboard, screenshots, clipboard.
 | `key` | string | no |  | keyboard: key name or combo, e.g. enter, ctrl+shift+s |
 | `mouse_action` | string | no |  | mouse: move \| click \| press \| release \| scroll |
 | `path` | string | no | maki state dir | File to write the screenshot to |
+| `preview` | boolean | no | false | screenshot: attach a scaled image to the result |
 | `text` | string | no |  | keyboard: literal text to type; clipboard: text to set |
-| `x` | integer | no |  | mouse move: absolute x; clipboard: unused |
-| `y` | integer | no |  | mouse move: absolute y |
+| `x` | integer | no |  | mouse: absolute desktop x |
+| `y` | integer | no |  | mouse: absolute desktop y |
 
 ### `pwsh` {#pwsh}
 
@@ -272,7 +273,7 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 |-----------|------|----------|-------------|
 | `background` | boolean | no | Run in the background. Use ONLY when you have independent foreground work to do right now; use a blocking batch without background=true when waiting on all subagents. Never sleep or poll, end your turn when idle. |
 | `description` | string | yes | Short (3-5 words) description of the task |
-| `ledger` | string | no | Path to this task's ledger brief, usually .maki/orchestrate/<run>/tasks/<id>.md. Read it and the run's plan.md/notes.md before work. Record a compact handoff in your task file; read-only workers return it for the manager to record. |
+| `ledger` | string | no | Path to this task's ledger brief, usually .maki/orchestrate/&lt;run&gt;/tasks/&lt;id&gt;.md. Read it and the run's plan.md/notes.md before work. Record a compact handoff in your task file; read-only workers return it for the manager to record. |
 | `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
 | `prompt` | string | yes | Detailed task prompt for the agent |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
@@ -286,18 +287,18 @@ Stop a background task by id.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Task id from its receipt |
+| `id` | string | yes | Task id, the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background |
 
 ### `task_message` {#task_message}
 
 Message a running background subagent by id, e.g. a new fact, a changed scope or "wrap up now". It reads it after its current step.
-Set interrupt only when it must act now: it cuts the current step, running tools included.
+The call needs both id and message. Set interrupt only when it must act now: it cuts the current step, running tools included.
 
 **Permission:** undeclared
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `id` | string | yes | Task id from its receipt. A batch's id reaches every subagent in it |
+| `id` | string | yes | Task id, the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
 | `interrupt` | boolean | no | Cut the current step short |
 | `message` | string | yes | What the subagent should know or do |
 
@@ -439,7 +440,7 @@ Start or reuse a local website preview using native managed processes. Auto-dete
 |-----------|------|----------|-------------|
 | `command` | string | no | Shell command to start the server. Default: detected npm script. |
 | `port` | integer | no | Port for the default URL. Does not change the command's listening port. |
-| `url` | string | no | Actual plain HTTP loopback URL to probe and open. Default: http://localhost:<preview_port>. |
+| `url` | string | no | Actual plain HTTP loopback URL to probe and open. Default: http://localhost:&lt;preview_port&gt;. |
 
 ### `design_preview_stop` {#design_preview_stop}
 

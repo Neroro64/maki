@@ -194,6 +194,7 @@ impl Fixture {
                         signature: None,
                         reasoning_id: None,
                         reasoning_opaque: None,
+                        progress_update: false,
                     },
                     ContentBlock::tool_use(
                         "bad",

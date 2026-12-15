@@ -2911,9 +2911,9 @@ Requires the `run` [plugin permission](#plugin-permissions).
 
 - `{opts}` (`table`) Options. Fields:
   - `path` (`string`) file to write. Default: a timestamped file under the
-    maki state dir.
+    maki state dir. Set `preview = true` to include a scaled `image` in the result.
 
-**Returns:** (`table`, `string?`) Pair: `{ path, width, height, x, y }` on success, `(nil, err)`. x/y is the desktop origin of image pixel (0,0). Add it to image coordinates for mouse input.
+**Returns:** (`table`, `string?`) Pair: `{ path, width, height, x, y, image? }` or `(nil, err)`. Scale preview coordinates to full size, then add the x/y origin for mouse input.
 
 ---
 
@@ -2932,7 +2932,7 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{opts}` (`table`) Options. Fields:
   - `action` (`string`) move | click | press | release | scroll. Required.
 
-  - x (integer), y (integer): absolute position for move.
+  - x (integer), y (integer): absolute target before the action. Required for move, optional together otherwise.
 
   - `button` (`string`) left | right | middle. Default left.
   - `amount` (`integer`) scroll clicks. Default 3.

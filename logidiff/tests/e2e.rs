@@ -404,24 +404,27 @@ pub struct Order {{ pub total: u32 }}
 
 #[test]
 fn csharp_c_and_cpp_review_changes_and_renames() {
-    for (path, source) in [
+    for (path, qualifier, source) in [
         (
             "src/app.cs",
+            "App::",
             "class App {\nstatic int helper(int x) { return x + 1; }\nstatic int legacy() { return 7; }\nstatic int run() { return helper(1) + legacy(); }\n// EXTRA\n}\n",
         ),
         (
             "src/app.c",
+            "",
             "int helper(int x) { return x + 1; }\nint legacy(void) { return 7; }\nint run(void) { return helper(1) + legacy(); }\n// EXTRA\n",
         ),
         (
             "src/app.cpp",
+            "app::",
             "namespace app {\ntemplate<typename T> T helper(T x) { return x + 1; }\nint legacy() { return 7; }\nint run() { return helper<int>(1) + legacy(); }\n// EXTRA\n}\n",
         ),
     ] {
         let repo = Repo::new(path.rsplit('/').next().unwrap());
         repo.write(path, source);
         repo.commit_all("base");
-        let added = if path.ends_with(".cs") {
+        let added = if qualifier == "App::" {
             "static int added() { return 9; }"
         } else {
             "int added() { return 9; }"
@@ -442,13 +445,7 @@ fn csharp_c_and_cpp_review_changes_and_renames() {
             ("renamed", '>'),
             ("added", '+'),
         ] {
-            let qual = if path.ends_with(".cs") {
-                format!("App::{name}")
-            } else if path.ends_with(".cpp") {
-                format!("app::{name}")
-            } else {
-                name.to_string()
-            };
+            let qual = format!("{qualifier}{name}");
             let line = out
                 .lines()
                 .find(|line| line.contains(&format!("{status} {qual}")))
@@ -462,13 +459,7 @@ fn csharp_c_and_cpp_review_changes_and_renames() {
                 );
             }
         }
-        let legacy = if path.ends_with(".cs") {
-            "App::legacy"
-        } else if path.ends_with(".cpp") {
-            "app::legacy"
-        } else {
-            "legacy"
-        };
+        let legacy = format!("{qualifier}legacy");
         assert!(
             !out.contains(&format!("- {legacy}")),
             "{path}: rename reported as removal:\n{out}"

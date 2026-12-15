@@ -725,7 +725,7 @@ mod tests {
 
     fn parse_stream(steps: &[(&str, &str)]) -> (StreamResponse, Vec<ProviderEvent>) {
         let (tx, mut rx) = unbounded_channel();
-        let mut parser = EventParser::new();
+        let mut parser = EventParser::new(ThinkingDisplay::Summarized);
         for (event, data) in steps {
             let _ = parser.process(event, data, &tx).unwrap();
         }
@@ -983,6 +983,7 @@ mod tests {
             }],
             &json!([]),
             thinking,
+            ThinkingDisplay::Summarized,
             None,
         );
 

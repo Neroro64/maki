@@ -142,7 +142,10 @@ fn pwsh_tail_returns_the_last_lines(command: &str, tail: usize, expected: &str, 
     ctx.session_id = Some(session.clone());
     let out = exec_result(&reg, json!({ "command": command, "tail": tail }), &ctx).unwrap();
     if let Some((visible, retained)) = out.split_once("\nFull output: ") {
-        assert_eq!(visible, expected);
+        assert_eq!(
+            visible,
+            format!("{expected}\nTotal output lines: {}", full.lines().count())
+        );
         let (reference, status) = retained.rsplit_once('\n').unwrap();
         assert_eq!(status, EXIT_SUCCESS);
         let id = reference.split(' ').next().unwrap();

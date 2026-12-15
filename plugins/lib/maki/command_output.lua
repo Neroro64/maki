@@ -8,6 +8,18 @@ function M.format_ref(id)
   return FULL_OUTPUT_REF:format(id, id)
 end
 
+function M.total_lines(count)
+  return "Total output lines: " .. count
+end
+
+local function count_lines(text)
+  local count = (text == "" or text:sub(-1) == "\n") and 0 or 1
+  for _ in text:gmatch("\n") do
+    count = count + 1
+  end
+  return count
+end
+
 local function retain(text, store_opts)
   if store_opts and store_opts.session then
     local stored, err = maki.output.store({
@@ -37,6 +49,9 @@ function M.render(text, max_lines, max_bytes, tail, interrupted, store_opts)
   if reduced or (interrupted and text ~= "") then
     local line, err = retain(text, store_opts)
     if line then
+      if reduced then
+        line = M.total_lines(count_lines(text)) .. "\n" .. line
+      end
       output = output .. (output ~= "" and "\n" or "") .. line
     else
       output = text .. (text ~= "" and "\n" or "") .. "[output retention failed: " .. tostring(err) .. "; showing full capture]"

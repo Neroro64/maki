@@ -163,7 +163,10 @@ impl Cache {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            if name.starts_with("analysis-") && name.ends_with(".json") && path != self.path {
+            if name.starts_with("analysis-")
+                && path.extension().is_some_and(|ext| ext == "json")
+                && path != self.path
+            {
                 let modified = entry
                     .metadata()
                     .and_then(|m| m.modified())

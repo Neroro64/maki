@@ -505,6 +505,7 @@ mod tests {
                         signature: Some(PRIVATE_THINKING.into()),
                         reasoning_id: None,
                         reasoning_opaque: None,
+                        progress_update: false,
                     },
                     ContentBlock::tool_use(
                         "bad-import",

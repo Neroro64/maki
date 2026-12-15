@@ -28,6 +28,7 @@ const MAX_PIXELS: u64 = 50_000_000;
 /// payload. A multiple of four, so the cut never lands inside a group, and
 /// big enough for a JPEG with a maxed-out EXIF thumbnail before its size.
 const HEADER_PREFIX: usize = 192 * 1024;
+const PREVIEW_EDGE: u32 = 960;
 
 fn format_name(format: ImageFormat) -> &'static str {
     match format {
@@ -190,6 +191,16 @@ impl ImageState {
 pub(crate) struct LuaImage(Arc<ImageState>);
 
 impl LuaImage {
+    pub(super) fn screen_preview(pixels: DynamicImage) -> Result<Self, String> {
+        let pixels = if pixels.width().max(pixels.height()) > PREVIEW_EDGE {
+            pixels.resize(PREVIEW_EDGE, PREVIEW_EDGE, FilterType::Triangle)
+        } else {
+            pixels
+        };
+        let rgb = DynamicImage::ImageRgb8(pixels.into_rgb8());
+        ImageState::from_pixels(ImageMediaType::Png, rgb).map(|state| Self(Arc::new(state)))
+    }
+
     /// O(1): the payload is shared and nothing is decoded until asked for.
     pub(crate) fn from_source(source: ImageSource) -> Self {
         Self(Arc::new(ImageState {
@@ -367,6 +378,17 @@ mod tests {
     use super::*;
 
     const GRADIENT_EDGE: u32 = 64;
+
+    #[test_case(64, 32 => (64, 32); "no_upscale")]
+    #[test_case(1920, 1080 => (PREVIEW_EDGE, 540); "landscape")]
+    #[test_case(1080, 1920 => (540, PREVIEW_EDGE); "portrait")]
+    fn screen_preview_dimensions(w: u32, h: u32) -> (u32, u32) {
+        let preview = LuaImage::screen_preview(DynamicImage::new_rgba8(w, h)).unwrap();
+        let source = preview.to_source();
+        let (format, width, height) = probe_payload(&source.data).unwrap();
+        assert_eq!(format, ImageFormat::Png);
+        (width, height)
+    }
 
     fn gradient() -> DynamicImage {
         DynamicImage::ImageRgb8(RgbImage::from_fn(GRADIENT_EDGE, GRADIENT_EDGE, |x, y| {

@@ -1105,6 +1105,7 @@ mod tests {
                         signature: Some("sig".into()),
                         reasoning_id: None,
                         reasoning_opaque: None,
+                        progress_update: false,
                     },
                     ContentBlock::tool_use("t_err", "bash", json!({"command": "cargo test"})),
                 ],

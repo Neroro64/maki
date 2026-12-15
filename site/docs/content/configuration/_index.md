@@ -333,6 +333,12 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `max_items` | integer | `10` | 1 | Rows the completion popup shows at once. |
 
+### `plugins.computer`
+
+| Field | Type | Default | Min | Description |
+|-------|------|---------|-----|-------------|
+| `confirm_input` | boolean | `false` | - | Ask again before mouse, keyboard and clipboard actions even with matching allow rules. The allow default and yolo mode still apply. |
+
 ### `plugins.design`
 
 | Field | Type | Default | Min | Description |
@@ -427,7 +433,7 @@ maki.setup({
 |-------|------|---------|-----|-------------|
 | `allow_background` | boolean | `true` | - | Expose a `background` input that pushes subagent results to the chat when they finish. |
 | `allow_model` | boolean | `false` | - | Expose a `model` input that overrides the subagent model. Only enable if you trust callers to pick an exact model themselves. |
-| `default_tier` | string | - | - | Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, it runs on the session model. |
+| `default_tier` | string | - | - | Model tier (`strong`, `medium` or `weak`) of a subagent whose task names none, capped at the session model's tier. Unset, tasks use the weak tier and cannot select a tier. |
 | `live` | boolean | `true` | - | Show what the subagent is doing on the task row while it runs. |
 | `live_lines` | integer | `4` | 1 | Lines the live card gives to calls and streamed text, under its status line. Values above 12 are cut to 12. |
 | `max_concurrent` | integer | `8` | 1 | Max concurrently running subagents. |

@@ -1892,8 +1892,11 @@ impl TurnHost for PromptHost<'_> {
                 provider: &*self.state.params.provider,
                 model: &self.state.params.model,
                 history: &self.state.history,
-                thinking: self.state.opts.thinking,
-                fast,
+                opts: RequestOptions {
+                    fast,
+                    display: self.state.params.config.thinking_display,
+                    ..self.state.opts
+                },
                 session_id,
                 event_tx: &self.state.sub_event_tx,
                 ledger: Some(&self.state.params.ledger),

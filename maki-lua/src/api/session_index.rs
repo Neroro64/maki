@@ -615,6 +615,7 @@ mod tests {
                     signature: None,
                     reasoning_id: None,
                     reasoning_opaque: None,
+                    progress_update: false,
                 },
                 ContentBlock::RedactedThinking {
                     data: PRIVATE_THOUGHT.to_owned(),

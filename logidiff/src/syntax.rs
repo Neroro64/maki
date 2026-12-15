@@ -29,51 +29,22 @@ pub enum Lang {
 }
 
 pub fn lang_for_path(path: &str) -> Option<Lang> {
-    // Uppercase .C conventionally denotes C++, unlike lowercase .c.
-    if path.ends_with(".C") {
+    let (_, ext) = path.rsplit_once('.')?;
+    if ext == "C" {
         return Some(Lang::Cpp);
     }
-    let p = path.to_ascii_lowercase();
-    if p.ends_with(".rs") {
-        Some(Lang::Rust)
-    } else if p.ends_with(".py") {
-        Some(Lang::Python)
-    } else if p.ends_with(".tsx") {
-        Some(Lang::Tsx)
-    } else if p.ends_with(".ts") || p.ends_with(".mts") || p.ends_with(".cts") {
-        Some(Lang::TypeScript)
-    } else if p.ends_with(".js")
-        || p.ends_with(".jsx")
-        || p.ends_with(".mjs")
-        || p.ends_with(".cjs")
-    {
-        Some(Lang::JavaScript)
-    } else if p.ends_with(".go") {
-        Some(Lang::Go)
-    } else if p.ends_with(".cs") {
-        Some(Lang::CSharp)
-    } else if p.ends_with(".c") {
-        Some(Lang::C)
-    } else if matches!(
-        p.rsplit('.').next(),
-        Some(
-            "h" | "cc"
-                | "cpp"
-                | "cxx"
-                | "c++"
-                | "hh"
-                | "hpp"
-                | "hxx"
-                | "h++"
-                | "ipp"
-                | "inl"
-                | "tpp"
-        )
-    ) {
-        // .h is ambiguous; the C++ grammar also handles ordinary C headers.
-        Some(Lang::Cpp)
-    } else {
-        None
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => Some(Lang::Rust),
+        "py" => Some(Lang::Python),
+        "tsx" => Some(Lang::Tsx),
+        "ts" | "mts" | "cts" => Some(Lang::TypeScript),
+        "js" | "jsx" | "mjs" | "cjs" => Some(Lang::JavaScript),
+        "go" => Some(Lang::Go),
+        "cs" => Some(Lang::CSharp),
+        "c" => Some(Lang::C),
+        "h" | "cc" | "cpp" | "cxx" | "c++" | "hh" | "hpp" | "hxx" | "h++" | "ipp" | "inl"
+        | "tpp" => Some(Lang::Cpp),
+        _ => None,
     }
 }
 
@@ -242,7 +213,7 @@ fn file_is_test_by_convention(path: &str, lang: Lang) -> bool {
         _ => false,
     };
     p.ends_with("_test.go")
-        || (base.starts_with("test_") && base.ends_with(".py"))
+        || (lang == Lang::Python && base.starts_with("test_"))
         || base.ends_with("_test.py")
         || base.contains(".test.")
         || p.contains("__tests__/")
@@ -3211,7 +3182,7 @@ mod tests {
             "src/a.spec.tsx",
             "test/a.js",
         ] {
-            let src = if path.ends_with(".py") {
+            let src = if lang_for_path(path) == Some(Lang::Python) {
                 "def run(): pass"
             } else {
                 "function run() {}"
@@ -3224,7 +3195,7 @@ mod tests {
             "src/a.special.ts",
             "contest/a.js",
         ] {
-            let src = if path.ends_with(".py") {
+            let src = if lang_for_path(path) == Some(Lang::Python) {
                 "def run(): pass"
             } else {
                 "function run() {}"

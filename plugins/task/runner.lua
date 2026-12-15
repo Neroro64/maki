@@ -165,8 +165,9 @@ function Runner.prepare(input, ctx)
   end
 
   local explicit_spec = opts.allow_model and input.model or nil
+  local tier = opts.default_tier and (input.model_tier or opts.default_tier) or TASK_MODEL_TIER
   local model, model_err = maki.agent.resolve_model(ctx, {
-    tier = not explicit_spec and (opts.default_tier and (input.model_tier or opts.default_tier) or TASK_MODEL_TIER) or nil,
+    tier = not explicit_spec and tier or nil,
     spec = explicit_spec,
   })
   if model_err then

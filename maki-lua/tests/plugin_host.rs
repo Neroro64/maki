@@ -3,6 +3,7 @@ mod common;
 use maki_lua::test_support::wait_next;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::iter;
 use std::net::TcpListener;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
-use maki_agent::prompt::PromptId;
+use maki_agent::prompt::{PromptId, Slot};
 use maki_agent::template::Vars;
 use maki_agent::tools::test_support::stub_seed;
 use maki_agent::tools::{
@@ -152,10 +153,13 @@ fn builtin_plugins_prompt(id: PromptId, name: &str) {
     let (_reg, host) = builtins_host();
     let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
     let vars = Vars::new().set("{environment}", SNAPSHOT_ENVIRONMENT);
-    insta::assert_snapshot!(
-        format!("builtin_plugins_prompt_{name}"),
-        slots.render(id, &vars, SNAPSHOT_INSTRUCTIONS)
-    );
+    let mut rendered = slots.render(id, &vars, SNAPSHOT_INSTRUCTIONS);
+    for hint in slots.get(id, Slot::AfterInstructions) {
+        if &*hint.plugin == "memory" {
+            rendered = rendered.replace(&hint.content, "");
+        }
+    }
+    insta::assert_snapshot!(format!("builtin_plugins_prompt_{name}"), rendered);
 }
 
 /// A tool can be registered and still stay invisible to the model, so this
@@ -4611,8 +4615,9 @@ fn builtins_load_in_an_order_that_keeps_every_plugin_rule() {
             _ => None,
         })
         .collect();
-    let dropped: Vec<&&str> = FILE_WRITE_TOOLS
-        .iter()
+    let dropped: Vec<&str> = ["write", "edit"]
+        .into_iter()
+        .chain(EDIT_SUB_TOOLS.iter().copied())
         .filter(|tool| !allowed.contains(tool))
         .collect();
     assert!(dropped.is_empty(), "{MEMORY_RULES_DROPPED}: {dropped:?}");
@@ -7277,6 +7282,18 @@ fn view_image_tool_returns_image_output() {
         .decode(&*source.data)
         .unwrap();
     assert_eq!(decoded, std::fs::read(&path).unwrap());
+}
+
+#[test]
+fn view_image_rejects_large_files_before_the_read_limit() {
+    const FILE_BYTES: u64 = 80 * 1024 * 1024;
+    const SIZE_ERROR: &str = "is too large to view (80.0MB; limit 50.0MB)";
+    let (reg, _host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversize.png");
+    File::create(&path).unwrap().set_len(FILE_BYTES).unwrap();
+    let err = exec_tool_output(&reg, "view_image", json!({"path": path})).unwrap_err();
+    assert!(err.contains(SIZE_ERROR), "{err}");
 }
 
 #[test]

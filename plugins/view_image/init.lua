@@ -40,16 +40,20 @@ local function fail(msg)
   return { llm_output = msg, is_error = true }
 end
 
+local function too_large(path, size)
+  return fail(
+    string.format("%s is too large to view (%s; limit %s)", path, format_size(size), format_size(MAX_INPUT_BYTES))
+  )
+end
+
 local function load_image(path)
-  local bytes, read_err = maki.fs.read_bytes(path)
+  local bytes, read_err = maki.fs.read_bytes(path, { len = MAX_INPUT_BYTES + 1 })
   if not bytes then
     return fail("cannot read " .. path .. ": " .. (read_err or "unknown error"))
   end
   local size = buffer.len(bytes)
   if size > MAX_INPUT_BYTES then
-    return fail(
-      string.format("%s is too large to view (%s; limit %s)", path, format_size(size), format_size(MAX_INPUT_BYTES))
-    )
+    return too_large(path, size)
   end
 
   local info, probe_err = maki.image.probe(bytes)
@@ -152,6 +156,12 @@ maki.api.register_tool({
     end
     if meta.is_dir then
       return fail("error: " .. path .. " is a directory")
+    end
+    if not meta.is_file then
+      return fail("error: " .. path .. " is not a regular file")
+    end
+    if meta.size > MAX_INPUT_BYTES then
+      return too_large(path, meta.size)
     end
     return load_image(path)
   end,

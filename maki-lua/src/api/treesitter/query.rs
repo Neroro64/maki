@@ -400,8 +400,8 @@ fn collect_captures(
     args: &IterArgs,
     strict: bool,
 ) -> mlua::Result<Vec<CaptureEntry>> {
-    strict_source(args, strict)?;
     let source = args.source.as_bytes();
+    strict_source(&source, strict)?;
     let source_bytes: &[u8] = &source;
     let mut cursor = new_cursor(args);
     if strict {
@@ -441,8 +441,8 @@ fn collect_captures(
 }
 
 fn collect_matches(query: &Query, args: &IterArgs, strict: bool) -> mlua::Result<Vec<MatchEntry>> {
-    strict_source(args, strict)?;
     let source = args.source.as_bytes();
+    strict_source(&source, strict)?;
     let source_bytes: &[u8] = &source;
     let mut cursor = new_cursor(args);
     if strict {
@@ -494,8 +494,8 @@ fn collect_matches(query: &Query, args: &IterArgs, strict: bool) -> mlua::Result
     Ok(results)
 }
 
-fn strict_source(args: &IterArgs, strict: bool) -> mlua::Result<()> {
-    if strict && args.source.len() > MAX_STRICT_SOURCE_BYTES {
+fn strict_source(source: &[u8], strict: bool) -> mlua::Result<()> {
+    if strict && source.len() > MAX_STRICT_SOURCE_BYTES {
         return Err(mlua::Error::runtime(
             "strict query source exceeds 2-MiB limit",
         ));

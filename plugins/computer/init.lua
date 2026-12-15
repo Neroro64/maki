@@ -1,5 +1,12 @@
 local ToolView = require("maki.tool_view")
 
+local opts = maki.api.register_options({
+  confirm_input = {
+    default = false,
+    desc = "Ask again before mouse, keyboard and clipboard actions even with matching allow rules. The allow default and yolo mode still apply.",
+  },
+})
+
 local ACTIONS = {
   screenshot = true,
   mouse = true,
@@ -11,10 +18,11 @@ local ACTIONS = {
 
 local function summarize(input)
   if input.action == "mouse" then
-    return "mouse " .. (input.mouse_action or "")
+    local target = input.x and input.y and string.format(" at %d,%d", input.x, input.y) or ""
+    return "mouse " .. (input.mouse_action or "") .. target
   elseif input.action == "keyboard" then
     if input.text then
-      return "type " .. input.text
+      return "type text"
     end
     return "key " .. (input.key or "")
   elseif input.action == "clipboard" then
@@ -43,8 +51,8 @@ end
 local description = [[Control the desktop: mouse, keyboard, screenshots, clipboard.
 
 Actions:
-- screenshot: capture the whole desktop to a PNG; view it with view_image. Add the reported origin to image coordinates for mouse input.
-- mouse: action=move|click|press|release|scroll with x,y, button (left/right/middle), amount, axis.
+- screenshot: save the desktop PNG. Set preview=true to see it in the same call. Scale preview coordinates to desktop pixels, then add the reported origin.
+- mouse: mouse_action=move|click|press|release|scroll. Supply both x,y to target an absolute position, or omit both to use the pointer (except move).
 - keyboard: text to type, or key as a name/combo (enter, escape, tab, up, ctrl+c, f1).
 - position: report the mouse pointer position.
 - display: report the screen size.
@@ -71,9 +79,10 @@ maki.api.register_tool({
         required = true,
       },
       path = { type = "string", description = "File to write the screenshot to (default: maki state dir)" },
+      preview = { type = "boolean", description = "screenshot: attach a scaled image to the result (default false)" },
       mouse_action = { type = "string", description = "mouse: move | click | press | release | scroll" },
-      x = { type = "integer", description = "mouse move: absolute x; clipboard: unused" },
-      y = { type = "integer", description = "mouse move: absolute y" },
+      x = { type = "integer", description = "mouse: absolute desktop x" },
+      y = { type = "integer", description = "mouse: absolute desktop y" },
       button = { type = "string", description = "mouse: left | right | middle (default left)" },
       amount = { type = "integer", description = "mouse scroll: clicks (default 3)" },
       axis = { type = "string", description = "mouse scroll: vertical | horizontal (default vertical)" },
@@ -88,7 +97,8 @@ maki.api.register_tool({
     if not input.action then
       return nil
     end
-    return { scopes = { input.action }, force_prompt = false }
+    local sensitive = input.action == "mouse" or input.action == "keyboard" or input.action == "clipboard"
+    return { scopes = { input.action }, force_prompt = opts.confirm_input and sensitive }
   end,
 
   header = function(input)
@@ -116,23 +126,15 @@ maki.api.register_tool({
     end
 
     if action == "screenshot" then
-      local r, err = maki.computer.screenshot({ path = input.path })
+      local r, err = maki.computer.screenshot({ path = input.path, preview = input.preview })
       if not r then
         return { llm_output = "error: " .. err, is_error = true }
       end
-      return {
-        llm_output = "saved "
-          .. r.path
-          .. " ("
-          .. r.width
-          .. "x"
-          .. r.height
-          .. ", origin "
-          .. r.x
-          .. ","
-          .. r.y
-          .. ")",
-      }
+      local caption = string.format("saved %s (%dx%d, origin %d,%d)", r.path, r.width, r.height, r.x, r.y)
+      if r.image then
+        caption = caption .. string.format(", preview %dx%d", r.image:width(), r.image:height())
+      end
+      return { llm_output = caption, image = r.image }
     elseif action == "mouse" then
       local r, err = maki.computer.mouse({
         action = input.mouse_action,

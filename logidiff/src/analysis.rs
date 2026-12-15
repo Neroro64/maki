@@ -1215,7 +1215,7 @@ pub fn analyze(inputs: &Inputs) -> Analysis {
                     continue;
                 }
                 let data = &mut extras[file];
-                let Some(name) = data.display[function].as_ref().cloned() else {
+                let Some(name) = data.display[function].clone() else {
                     continue;
                 };
                 let key = node_key(&data.path, &name);
