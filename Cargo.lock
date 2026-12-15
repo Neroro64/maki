@@ -3978,6 +3978,7 @@ dependencies = [
  "ashpd",
  "base64 0.23.1",
  "chromiumoxide",
+ "core-graphics",
  "criterion",
  "crossterm",
  "enigo",
@@ -4060,6 +4061,7 @@ dependencies = [
  "url",
  "windows-sys 0.101.0",
  "x11rb",
+ "xkeysym",
 ]
 
 [[package]]

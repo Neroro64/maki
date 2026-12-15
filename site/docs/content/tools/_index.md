@@ -226,8 +226,9 @@ Control the desktop: mouse, keyboard, screenshots, clipboard.
 | `get` | boolean | no | true | clipboard: request text |
 | `image_path` | string | no |  | clipboard: PNG file to copy onto the clipboard |
 | `key` | string | no |  | keyboard: key name or combo, e.g. enter, ctrl+shift+s |
-| `mouse_action` | string | no |  | mouse: move \| click \| press \| release \| scroll |
+| `mouse_action` | string | no |  | mouse: move \| click \| press \| release \| scroll \| drag |
 | `path` | string | no | maki state dir | File to write the screenshot to |
+| `points` | array | no |  | mouse drag: absolute desktop points, start first, 2 to 128 points |
 | `preview` | boolean | no | false | screenshot: attach a scaled image to the result |
 | `text` | string | no |  | keyboard: literal text to type; clipboard: text to set |
 | `x` | integer | no |  | mouse: absolute desktop x |

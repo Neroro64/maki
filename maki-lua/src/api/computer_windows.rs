@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SetCursorPos,
 };
 
 const PIXEL_BYTES: usize = 4;
@@ -56,18 +57,29 @@ impl Drop for Capture {
 
 fn failure(operation: &str) -> String {
     format!(
-        "Windows desktop capture {operation} failed: {}",
+        "Windows desktop {operation} failed: {}",
         io::Error::last_os_error()
     )
 }
 
-pub(super) fn capture_screen() -> Result<(RgbaImage, i32, i32), String> {
+pub(super) fn desktop_dpi() -> Result<impl Drop, String> {
     let previous_dpi =
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     if previous_dpi.is_null() {
         return Err(failure("SetThreadDpiAwarenessContext"));
     }
-    let _dpi = DpiContext(previous_dpi);
+    Ok(DpiContext(previous_dpi))
+}
+
+pub(super) fn move_pointer(x: i32, y: i32) -> Result<(), String> {
+    if unsafe { SetCursorPos(x, y) } == 0 {
+        return Err(failure("SetCursorPos"));
+    }
+    Ok(())
+}
+
+pub(super) fn capture_screen() -> Result<(RgbaImage, i32, i32), String> {
+    let _dpi = desktop_dpi()?;
     let (left, top, width, height) = unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),

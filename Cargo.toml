@@ -170,7 +170,9 @@ arboard = { version = "3", default-features = false, features = ["image-data"] }
 ashpd = { version = "0.12", default-features = false, features = ["async-std"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 chromiumoxide = "0.9"
+core-graphics = "0.25"
 enigo = "0.6"
+xkeysym = "0.2"
 x11rb = { version = "0.13", features = ["randr", "xinput", "xtest", "composite"] }
 pin-project-lite = "0.2"
 rustix = { version = "1", features = ["event", "fs", "process", "stdio"] }

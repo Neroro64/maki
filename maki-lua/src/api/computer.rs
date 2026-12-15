@@ -1,16 +1,19 @@
 //! Keyboard, mouse, screenshot, and clipboard control for the desktop.
 //!
 //! Input uses enigo and clipboard uses arboard. Windows captures the virtual
-//! desktop through GDI. Other platforms use X11 or the Unix desktop portal.
+//! desktop through GDI. macOS captures the main display. Unix uses X11 or the desktop portal.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use maki_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Result as LuaResult, Table};
 
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 #[cfg(not(windows))]
+use enigo::Coordinate;
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(not(any(windows, target_os = "macos")))]
 use image::Rgba;
 use image::{DynamicImage, RgbaImage};
 use tokio::task::spawn_blocking;
@@ -20,6 +23,12 @@ use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 
+#[cfg(target_os = "linux")]
+#[path = "computer_wayland.rs"]
+mod wayland;
+#[cfg(target_os = "linux")]
+use wayland::{Input, Screen};
+
 #[cfg(windows)]
 #[path = "computer_windows.rs"]
 mod windows;
@@ -28,18 +37,21 @@ use windows::capture_screen;
 
 const SCREENSHOTS_DIR: &str = "screenshots";
 const NO_DISPLAY: &str = "cannot reach an interactive desktop";
-const KEY_UNKNOWN: &str = "unknown key; use names like enter, escape, tab, up, ctrl+c, f1";
-const MOUSE_ACTION_REQUIRED: &str = "action must be move, click, press, release, or scroll";
+const KEY_UNKNOWN: &str = "unknown key; use names like enter, escape, tab, up, ctrl+c, cmd+v, f1";
+const MOUSE_ACTION_REQUIRED: &str = "action must be move, click, press, release, scroll, or drag";
 const MOUSE_BUTTON_UNKNOWN: &str = "button must be left, right, or middle";
 const MOUSE_AXIS_UNKNOWN: &str = "axis must be vertical or horizontal";
 const MOUSE_COORDINATES_PAIR: &str = "x and y must be given together";
 const MOVE_NEEDS_COORDINATES: &str = "move needs x and y";
+const DRAG_COUNT: &str = "mouse drag needs 2 to 128 points";
+const DRAG_COORDINATES: &str = "mouse drag points need integer x and y";
+const DRAG_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_SCROLL_AMOUNT: i32 = 3;
-#[cfg(unix)]
-const PORTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(all(unix, not(target_os = "macos")))]
+const PORTAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn enigo() -> Result<Enigo, String> {
-    Enigo::new(&Settings::default()).map_err(|_| NO_DISPLAY.to_owned())
+    Enigo::new(&Settings::default()).map_err(|e| format!("{NO_DISPLAY}: {e}"))
 }
 
 fn parse_key(name: &str) -> Option<Key> {
@@ -60,8 +72,8 @@ fn parse_key(name: &str) -> Option<Key> {
         "pagedown" | "pgdn" => Key::PageDown,
         "ctrl" | "control" => Key::Control,
         "shift" => Key::Shift,
-        "alt" => Key::Alt,
-        "meta" | "super" | "cmd" | "win" => Key::Meta,
+        "alt" | "option" => Key::Alt,
+        "meta" | "super" | "cmd" | "command" | "win" => Key::Meta,
         "capslock" => Key::CapsLock,
         "f1" => Key::F1,
         "f2" => Key::F2,
@@ -78,6 +90,70 @@ fn parse_key(name: &str) -> Option<Key> {
         _ => return None,
     };
     Some(key)
+}
+
+fn parse_combo(input: &str) -> Result<Vec<Key>, &'static str> {
+    let input = input.to_ascii_lowercase();
+    let mut parts = input.split('+').map(str::trim).peekable();
+    let mut keys = Vec::new();
+    while let Some(part) = parts.next() {
+        let key = match part.as_bytes() {
+            [c] if parts.peek().is_none() && c.is_ascii_alphanumeric() => {
+                Key::Unicode(char::from(*c))
+            }
+            _ => parse_key(part).ok_or(KEY_UNKNOWN)?,
+        };
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+#[cfg(target_os = "macos")]
+fn shortcut_key(key: Key) -> Key {
+    use core_graphics::event::KeyCode;
+    let Key::Unicode(c) = key else {
+        return key;
+    };
+    let code = match c {
+        'a' => KeyCode::ANSI_A,
+        'b' => KeyCode::ANSI_B,
+        'c' => KeyCode::ANSI_C,
+        'd' => KeyCode::ANSI_D,
+        'e' => KeyCode::ANSI_E,
+        'f' => KeyCode::ANSI_F,
+        'g' => KeyCode::ANSI_G,
+        'h' => KeyCode::ANSI_H,
+        'i' => KeyCode::ANSI_I,
+        'j' => KeyCode::ANSI_J,
+        'k' => KeyCode::ANSI_K,
+        'l' => KeyCode::ANSI_L,
+        'm' => KeyCode::ANSI_M,
+        'n' => KeyCode::ANSI_N,
+        'o' => KeyCode::ANSI_O,
+        'p' => KeyCode::ANSI_P,
+        'q' => KeyCode::ANSI_Q,
+        'r' => KeyCode::ANSI_R,
+        's' => KeyCode::ANSI_S,
+        't' => KeyCode::ANSI_T,
+        'u' => KeyCode::ANSI_U,
+        'v' => KeyCode::ANSI_V,
+        'w' => KeyCode::ANSI_W,
+        'x' => KeyCode::ANSI_X,
+        'y' => KeyCode::ANSI_Y,
+        'z' => KeyCode::ANSI_Z,
+        '0' => KeyCode::ANSI_0,
+        '1' => KeyCode::ANSI_1,
+        '2' => KeyCode::ANSI_2,
+        '3' => KeyCode::ANSI_3,
+        '4' => KeyCode::ANSI_4,
+        '5' => KeyCode::ANSI_5,
+        '6' => KeyCode::ANSI_6,
+        '7' => KeyCode::ANSI_7,
+        '8' => KeyCode::ANSI_8,
+        '9' => KeyCode::ANSI_9,
+        _ => return key,
+    };
+    Key::Other(u32::from(code))
 }
 
 fn parse_button(name: Option<&str>) -> Option<Button> {
@@ -133,7 +209,7 @@ fn mouse_request(
     Ok(position.into_iter().chain(step))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn grab<C>(
     conn: &C,
     drawable: u32,
@@ -158,7 +234,7 @@ where
     .map_err(|e| e.to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn capture_screen() -> Result<(RgbaImage, i32, i32), String> {
     use x11rb::connection::Connection;
 
@@ -192,6 +268,56 @@ fn capture_screen() -> Result<(RgbaImage, i32, i32), String> {
     Ok((img, 0, 0))
 }
 
+#[cfg(target_os = "macos")]
+fn capture_screen() -> Result<(RgbaImage, i32, i32), String> {
+    use core_graphics::display::CGDisplay;
+    use image::imageops::FilterType;
+    use std::process::Command;
+
+    const CAPTURE_ERROR: &str =
+        "macOS screenshot failed; check Screen Recording permission for the app running maki";
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = dir.path().join("screen.png");
+    let output = Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-m", "-t", "png"])
+        .arg(&path)
+        .output()
+        .map_err(|e| format!("{CAPTURE_ERROR}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{CAPTURE_ERROR}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let image = image::open(path).map_err(|e| format!("{CAPTURE_ERROR}: {e}"))?;
+    let size = CGDisplay::main().bounds().size;
+    let (width, height) = (size.width as u32, size.height as u32);
+    if width == 0 || height == 0 {
+        return Err(NO_DISPLAY.to_owned());
+    }
+    let image = if (image.width(), image.height()) == (width, height) {
+        image
+    } else {
+        image.resize_exact(width, height, FilterType::Triangle)
+    };
+    Ok((image.into_rgba8(), 0, 0))
+}
+
+async fn desktop_capture() -> Result<(RgbaImage, i32, i32), String> {
+    #[cfg(target_os = "linux")]
+    if wayland::active() {
+        return Ok((portal_screenshot().await?, 0, 0));
+    }
+    let capture = spawn_blocking(capture_screen)
+        .await
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if capture.is_err() {
+        return Ok((portal_screenshot().await?, 0, 0));
+    }
+    capture
+}
+
 fn default_screenshot_path() -> Result<PathBuf, String> {
     let dir = maki_storage::paths::state_dir()
         .map_err(|e| e.to_string())?
@@ -215,7 +341,7 @@ fn rgba_to_image(width: usize, height: usize, bytes: &[u8]) -> Option<RgbaImage>
     RgbaImage::from_raw(width as u32, height as u32, bytes.get(..len)?.to_vec())
 }
 
-/// Capture the desktop to PNG: Windows virtual desktop, X11 root, or Unix portal.
+/// Capture a PNG in mouse coordinates: Windows virtual desktop, macOS main display, X11 root, or Unix portal.
 ///
 /// @param opts table Options. Fields:
 ///   - path (string): file to write. Default: a timestamped file under the
@@ -228,16 +354,7 @@ async fn computer_screenshot(lua: Lua, opts: Table) -> LuaResult<Pair<Table>> {
         None => try_pair!(default_screenshot_path()),
     };
     let preview = opts.opt_bool("preview").unwrap_or(false);
-    let capture = spawn_blocking(capture_screen)
-        .await
-        .map_err(mlua::Error::external)?;
-    #[cfg(windows)]
-    let (image, x, y) = try_pair!(capture);
-    #[cfg(not(windows))]
-    let (image, x, y) = match capture {
-        Ok(capture) => capture,
-        Err(_) => (try_pair!(portal_screenshot().await), 0, 0),
-    };
+    let (image, x, y) = try_pair!(desktop_capture().await);
     let (width, height) = image.dimensions();
     let path = target.to_string_lossy().into_owned();
     let thumbnail = try_pair!(
@@ -250,6 +367,10 @@ async fn computer_screenshot(lua: Lua, opts: Table) -> LuaResult<Pair<Table>> {
         .await
         .map_err(mlua::Error::external)?
     );
+    #[cfg(target_os = "linux")]
+    if wayland::active() {
+        lua.set_app_data(Screen(width, height));
+    }
     let tbl = lua.create_table()?;
     tbl.set("path", path)?;
     tbl.set("width", width)?;
@@ -260,7 +381,7 @@ async fn computer_screenshot(lua: Lua, opts: Table) -> LuaResult<Pair<Table>> {
     Ok((Some(tbl), None))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 async fn portal_screenshot() -> Result<RgbaImage, String> {
     use ashpd::desktop::screenshot::Screenshot;
     let request = async {
@@ -268,7 +389,7 @@ async fn portal_screenshot() -> Result<RgbaImage, String> {
             .interactive(false)
             .send()
             .await
-            .map_err(|e| format!("no X11 capture ({NO_DISPLAY}); portal screenshot failed: {e}"))?
+            .map_err(|e| format!("desktop portal screenshot failed: {e}"))?
             .response()
             .map_err(|e| format!("portal screenshot failed: {e}"))?;
         Ok::<_, String>(shot)
@@ -277,7 +398,7 @@ async fn portal_screenshot() -> Result<RgbaImage, String> {
         Ok(res) => res?,
         Err(_) => {
             return Err(format!(
-                "no X11 capture ({NO_DISPLAY}); portal screenshot timed out after {}s",
+                "desktop portal screenshot timed out after {}s",
                 PORTAL_TIMEOUT.as_secs()
             ));
         }
@@ -299,20 +420,95 @@ async fn portal_screenshot() -> Result<RgbaImage, String> {
     ))
 }
 
-/// Move, click, press, release, or scroll the mouse.
+fn drag_points(opts: &Table) -> Result<Vec<(i32, i32)>, &'static str> {
+    if opts.contains_key("x").unwrap_or(false) || opts.contains_key("y").unwrap_or(false) {
+        return Err("mouse drag takes points, not x/y");
+    }
+    let points = opts.get::<Table>("points").map_err(|_| DRAG_COUNT)?;
+    let count = points.raw_len();
+    if !(2..=128).contains(&count) {
+        return Err(DRAG_COUNT);
+    }
+    (1..=count)
+        .map(|i| {
+            let point = points.raw_get::<Table>(i).map_err(|_| DRAG_COORDINATES)?;
+            let coord = |key: &str| {
+                let n = point.get::<f64>(key).map_err(|_| DRAG_COORDINATES)?;
+                let value = n as i32;
+                if f64::from(value) != n {
+                    return Err(DRAG_COORDINATES);
+                }
+                Ok(value)
+            };
+            Ok((coord("x")?, coord("y")?))
+        })
+        .collect()
+}
+
+fn drag(
+    points: &[(i32, i32)],
+    button: Button,
+    mut send: impl FnMut(MouseStep) -> Result<(), String>,
+) -> Result<(), String> {
+    let (&(x, y), rest) = points.split_first().ok_or(DRAG_COUNT)?;
+    send(MouseStep::Move(x, y))?;
+    send(MouseStep::Button(button, Direction::Press))?;
+    let moved = rest
+        .iter()
+        .try_for_each(|&(x, y)| send(MouseStep::Move(x, y)));
+    moved.and(send(MouseStep::Button(button, Direction::Release)))
+}
+
+fn mouse_step(device: &mut Enigo, step: MouseStep) -> Result<(), String> {
+    match step {
+        #[cfg(windows)]
+        MouseStep::Move(x, y) => return windows::move_pointer(x, y),
+        #[cfg(not(windows))]
+        MouseStep::Move(x, y) => device.move_mouse(x, y, Coordinate::Abs),
+        MouseStep::Button(button, direction) => device.button(button, direction),
+        MouseStep::Scroll(amount, axis) => device.scroll(amount, axis),
+    }
+    .map_err(|e| e.to_string())
+}
+
+/// Move, click, press, release, scroll, or drag the mouse.
 ///
 /// @param opts table Options. Fields:
-///   - action (string): move | click | press | release | scroll. Required.
+///   - action (string): move | click | press | release | scroll | drag. Required.
+///   - points (array): for drag, 2 to 128 absolute `{x,y}` points instead of x and y. Press at the first point and release at the last.
 ///   - x (integer), y (integer): absolute target before the action. Required for move, optional together otherwise.
 ///   - button (string): left | right | middle. Default left.
 ///   - amount (integer): scroll clicks. Default 3.
 ///   - axis (string): vertical | horizontal. Default vertical.
 /// @return (boolean, string?) `(true, nil)` on success, `(nil, err)`.
 #[lua_fn(guard = Run, name = "mouse")]
-fn computer_mouse(_lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
+async fn computer_mouse(_lua: Lua, opts: Table) -> LuaResult<Pair<bool>> {
     let action: Option<String> = opts.opt("action")?;
     let button: Option<String> = opts.opt("button")?;
     let axis: Option<String> = opts.opt("axis")?;
+    if action.as_deref() == Some("drag") {
+        let points = try_pair!(drag_points(&opts));
+        let button = try_pair!(parse_button(button.as_deref()).ok_or(MOUSE_BUTTON_UNKNOWN));
+        #[cfg(target_os = "linux")]
+        if wayland::active() {
+            return Ok(pair(
+                wayland::send(&_lua, Input::Drag(points, button)).await,
+            ));
+        }
+        let result = spawn_blocking(move || {
+            #[cfg(windows)]
+            let _dpi = windows::desktop_dpi()?;
+            let mut device = enigo()?;
+            drag(&points, button, |step| {
+                mouse_step(&mut device, step)?;
+                thread::sleep(DRAG_INTERVAL);
+                Ok(())
+            })
+        })
+        .await
+        .map_err(mlua::Error::external)?;
+        return Ok(pair(result.map(|()| true)));
+    }
     let mut steps = try_pair!(mouse_request(
         action.as_deref(),
         opts.opt("x")?,
@@ -321,12 +517,16 @@ fn computer_mouse(_lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
         opts.opt("amount")?,
         axis.as_deref(),
     ));
+    #[cfg(target_os = "linux")]
+    if wayland::active() {
+        return Ok(pair(
+            wayland::send(&_lua, Input::Mouse(steps.collect())).await,
+        ));
+    }
+    #[cfg(windows)]
+    let _dpi = try_pair!(windows::desktop_dpi());
     let mut device = try_pair!(enigo());
-    let result = steps.try_for_each(|step| match step {
-        MouseStep::Move(x, y) => device.move_mouse(x, y, Coordinate::Abs),
-        MouseStep::Button(button, direction) => device.button(button, direction),
-        MouseStep::Scroll(amount, axis) => device.scroll(amount, axis),
-    });
+    let result = steps.try_for_each(|step| mouse_step(&mut device, step));
     Ok(pair(result.map(|()| true)))
 }
 
@@ -337,15 +537,15 @@ fn computer_mouse(_lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
 ///   - key (string): key name, optionally a "+"-joined combo like ctrl+shift+s.
 /// @return (boolean, string?) `(true, nil)` on success, `(nil, err)`.
 #[lua_fn(guard = Run, name = "keyboard")]
-fn computer_keyboard(_lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
+async fn computer_keyboard(_lua: Lua, opts: Table) -> LuaResult<Pair<bool>> {
     let text: Option<String> = opts.opt("text")?;
     let key: Option<String> = opts.opt("key")?;
-    let mut enigo = match enigo() {
-        Ok(e) => e,
-        Err(e) => return Ok((None, Some(e))),
-    };
     if let Some(text) = text {
-        return match enigo.text(&text) {
+        #[cfg(target_os = "linux")]
+        if wayland::active() {
+            return Ok(pair(wayland::send(&_lua, Input::Text(text)).await));
+        }
+        return match try_pair!(enigo()).text(&text) {
             Ok(()) => Ok((Some(true), None)),
             Err(e) => Ok((None, Some(e.to_string()))),
         };
@@ -353,33 +553,28 @@ fn computer_keyboard(_lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
     let Some(key) = key else {
         return Ok((None, Some("text or key is required".to_owned())));
     };
-    let parts: Vec<String> = key.split('+').map(|p| p.trim().to_lowercase()).collect();
-    let Some(last) = parts.last().map(String::as_str) else {
-        return Ok((None, Some(KEY_UNKNOWN.to_owned())));
-    };
-    let Some(main) = parse_key(last) else {
-        return Ok((None, Some(KEY_UNKNOWN.to_owned())));
-    };
-    let mut mods = Vec::new();
-    for part in &parts[..parts.len() - 1] {
-        match parse_key(part) {
-            Some(k) => mods.push(k),
-            None => return Ok((None, Some(KEY_UNKNOWN.to_owned()))),
-        }
+    let mut keys = try_pair!(parse_combo(&key));
+    #[cfg(target_os = "linux")]
+    if wayland::active() {
+        return Ok(pair(wayland::send(&_lua, Input::Combo(keys)).await));
     }
-    for m in &mods {
-        if let Err(e) = enigo.key(*m, Direction::Press) {
-            return Ok((None, Some(e.to_string())));
-        }
+    let mut enigo = try_pair!(enigo());
+    let main = try_pair!(keys.pop().ok_or(KEY_UNKNOWN));
+    #[cfg(target_os = "macos")]
+    let main = shortcut_key(main);
+    let mut held = 0;
+    let mut result = keys
+        .iter()
+        .try_for_each(|&key| {
+            enigo.key(key, Direction::Press)?;
+            held += 1;
+            Ok(())
+        })
+        .and_then(|()| enigo.key(main, Direction::Click));
+    for &key in keys[..held].iter().rev() {
+        result = result.and(enigo.key(key, Direction::Release));
     }
-    let pressed = enigo.key(main, Direction::Click);
-    for m in &mods {
-        let _ = enigo.key(*m, Direction::Release);
-    }
-    match pressed {
-        Ok(()) => Ok((Some(true), None)),
-        Err(e) => Ok((None, Some(e.to_string()))),
-    }
+    Ok(pair(result.map(|()| true)))
 }
 
 /// Report the mouse pointer position.
@@ -388,6 +583,12 @@ fn computer_keyboard(_lua: &Lua, opts: Table) -> LuaResult<Pair<bool>> {
 /// @return (table, string?) Pair: `{ x, y }` on success, `(nil, err)`.
 #[lua_fn(guard = Run, name = "position")]
 fn computer_position(lua: &Lua, _opts: Table) -> LuaResult<Pair<Table>> {
+    #[cfg(target_os = "linux")]
+    if wayland::active() {
+        return Ok((None, Some("Wayland does not expose global pointer position; use absolute screenshot coordinates".into())));
+    }
+    #[cfg(windows)]
+    let _dpi = try_pair!(windows::desktop_dpi());
     let enigo = match enigo() {
         Ok(e) => e,
         Err(e) => return Ok((None, Some(e))),
@@ -408,7 +609,24 @@ fn computer_position(lua: &Lua, _opts: Table) -> LuaResult<Pair<Table>> {
 /// @param _opts table Unused.
 /// @return (table, string?) Pair: `{ width, height }` on success, `(nil, err)`.
 #[lua_fn(guard = Run, name = "display")]
-fn computer_display(lua: &Lua, _opts: Table) -> LuaResult<Pair<Table>> {
+async fn computer_display(lua: Lua, _opts: Table) -> LuaResult<Pair<Table>> {
+    #[cfg(target_os = "linux")]
+    if wayland::active() {
+        let Screen(width, height) = match Screen::current(&lua) {
+            Some(screen) => screen,
+            None => {
+                let (w, h) = try_pair!(portal_screenshot().await).dimensions();
+                lua.set_app_data(Screen(w, h));
+                Screen(w, h)
+            }
+        };
+        let tbl = lua.create_table()?;
+        tbl.set("width", width)?;
+        tbl.set("height", height)?;
+        return Ok((Some(tbl), None));
+    }
+    #[cfg(windows)]
+    let _dpi = try_pair!(windows::desktop_dpi());
     let enigo = match enigo() {
         Ok(e) => e,
         Err(e) => return Ok((None, Some(e))),
@@ -543,14 +761,52 @@ lua_table! {
 mod tests {
     use super::{
         DEFAULT_SCROLL_AMOUNT, MOUSE_ACTION_REQUIRED, MOUSE_AXIS_UNKNOWN, MOUSE_BUTTON_UNKNOWN,
-        MOUSE_COORDINATES_PAIR, MOVE_NEEDS_COORDINATES, MouseStep, mouse_request, parse_button,
-        parse_key, rgba_to_image,
+        MOUSE_COORDINATES_PAIR, MOVE_NEEDS_COORDINATES, MouseStep, drag, mouse_request,
+        parse_button, parse_combo, parse_key, rgba_to_image,
     };
     use enigo::{Axis, Button, Direction, Key};
     use image::{Rgba, RgbaImage};
     use test_case::test_case;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
+    const MOVE_ERROR: &str = "motion failed";
+
+    #[test_case("cmd+v", Key::Meta, 'v')]
+    #[test_case("Meta + V", Key::Meta, 'v')]
+    #[test_case("super+v", Key::Meta, 'v')]
+    #[test_case("ctrl+c", Key::Control, 'c')]
+    fn shortcuts(combo: &str, modifier: Key, letter: char) {
+        assert_eq!(
+            parse_combo(combo).unwrap(),
+            [modifier, Key::Unicode(letter)]
+        );
+    }
+
+    #[test_case(false; "complete_stroke")]
+    #[test_case(true; "release_on_motion_error")]
+    fn drag_holds_button_until_end(fail: bool) {
+        let mut sent = Vec::new();
+        let result = drag(&[(-5, 6), (1, 2), (3, 4)], Button::Left, |step| {
+            let failed = fail && step == MouseStep::Move(1, 2);
+            sent.push(step);
+            if failed {
+                Err(MOVE_ERROR.to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        let mut expected = vec![
+            MouseStep::Move(-5, 6),
+            MouseStep::Button(Button::Left, Direction::Press),
+            MouseStep::Move(1, 2),
+        ];
+        if !fail {
+            expected.push(MouseStep::Move(3, 4));
+        }
+        expected.push(MouseStep::Button(Button::Left, Direction::Release));
+        assert_eq!(sent, expected);
+        assert_eq!(result.err().as_deref(), fail.then_some(MOVE_ERROR));
+    }
 
     #[test_case("enter" => Some(Key::Return); "enter")]
     #[test_case("esc" => Some(Key::Escape); "esc")]

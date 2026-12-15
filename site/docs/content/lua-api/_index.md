@@ -2903,7 +2903,7 @@ interactive desktop; calls fail cleanly when its backend is unavailable.
 maki.computer.screenshot({opts})
 ```
 
-Capture the desktop to PNG: Windows virtual desktop, X11 root, or Unix portal.
+Capture a PNG in mouse coordinates: Windows virtual desktop, macOS main display, X11 root, or Unix portal.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -2923,14 +2923,15 @@ Requires the `run` [plugin permission](#plugin-permissions).
 maki.computer.mouse({opts})
 ```
 
-Move, click, press, release, or scroll the mouse.
+Move, click, press, release, scroll, or drag the mouse.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
 - `{opts}` (`table`) Options. Fields:
-  - `action` (`string`) move | click | press | release | scroll. Required.
+  - `action` (`string`) move | click | press | release | scroll | drag. Required.
+  - `points` (`array`) for drag, 2 to 128 absolute `{x,y}` points instead of x and y. Press at the first point and release at the last.
 
   - x (integer), y (integer): absolute target before the action. Required for move, optional together otherwise.
 

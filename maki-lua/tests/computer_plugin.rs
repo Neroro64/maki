@@ -6,12 +6,16 @@ use maki_agent::{AgentMode, ToolOutput};
 use maki_lua::PluginHost;
 use maki_lua::test_support::runtime;
 use serde_json::{Map, Value, json};
+use tempfile::tempdir;
 use test_case::test_case;
 
 const COMPUTER_PLUGIN_SRC: &str = include_str!("../../plugins/computer/init.lua");
 
 const BAD_ACTION: &str =
     "error: action must be one of screenshot, mouse, keyboard, position, display, clipboard";
+const DRAG_POINT_COUNT_ERROR: &str = "error: mouse drag needs 2 to 128 points";
+const DRAG_INTEGER_ERROR: &str = "error: mouse drag points need integer x and y";
+const DRAG_TOP_LEVEL_ERROR: &str = "error: mouse drag takes points, not x/y";
 const CLIPBOARD_TEXT: &str = "maki-e2e-clipboard-round-trip";
 
 fn load_computer_host() -> (Arc<ToolRegistry>, PluginHost) {
@@ -95,8 +99,42 @@ fn computer_rejects_unknown_action() {
     assert_eq!(out, BAD_ACTION);
 }
 
+fn drag_points(count: i64) -> Value {
+    Value::Array((0..count).map(|i| json!({ "x": i, "y": i })).collect())
+}
+
+#[test_case(json!(null), DRAG_POINT_COUNT_ERROR ; "missing_points")]
+#[test_case(drag_points(1), DRAG_POINT_COUNT_ERROR ; "single_point")]
+#[test_case(drag_points(129), DRAG_POINT_COUNT_ERROR ; "over_max_points")]
+#[test_case(json!([{ "x": 2147483648_i64, "y": 2 }, { "x": 3, "y": 4 }]), DRAG_INTEGER_ERROR ; "coordinate_overflow")]
+#[test_case(json!([{ "x": 1 }, { "x": 3, "y": 4 }]), DRAG_INTEGER_ERROR ; "missing_coordinate")]
+fn invalid_drag_points_fail_without_desktop(points: Value, expected: &str) {
+    let (reg, _host) = load_computer_host();
+    let out = exec(
+        &reg,
+        json!({ "action": "mouse", "mouse_action": "drag", "points": points }),
+    );
+    assert_eq!(out, expected);
+}
+
 #[test]
-#[ignore = "needs a live X11 display; moves the real cursor to its current spot"]
+fn drag_rejects_top_level_coordinates() {
+    let (reg, _host) = load_computer_host();
+    let out = exec(
+        &reg,
+        json!({
+            "action": "mouse",
+            "mouse_action": "drag",
+            "x": 1,
+            "y": 2,
+            "points": drag_points(2),
+        }),
+    );
+    assert_eq!(out, DRAG_TOP_LEVEL_ERROR);
+}
+
+#[test]
+#[ignore = "needs a live desktop; moves the real cursor to its current spot"]
 fn computer_position_display_and_mouse_move_work() {
     let (reg, _host) = load_computer_host();
 
@@ -140,17 +178,51 @@ fn computer_clipboard_text_round_trips() {
 #[ignore = "environment-dependent: passes on bare X11/Xvfb, reports a clean error under mutter"]
 fn computer_screenshot_captures_or_reports_cleanly() {
     let (reg, _host) = load_computer_host();
-    let path = std::env::temp_dir().join("maki-computer-plugin-smoke.png");
-    let _ = std::fs::remove_file(&path);
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("screen.png");
     let out = exec(
         &reg,
         json!({ "action": "screenshot", "path": path.to_string_lossy() }),
     );
     if out.starts_with("saved ") {
-        assert!(path.exists());
-        let _ = std::fs::remove_file(&path);
+        let (width, height) = image::image_dimensions(&path).unwrap();
+        assert!(width > 0 && height > 0);
+        assert!(out.contains(&format!("{width}x{height}")));
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            exec(&reg, json!({ "action": "display" })),
+            format!("{width}x{height}")
+        );
     } else {
-        assert!(out.starts_with("error: "), "{out}");
+        assert!(
+            cfg!(not(any(windows, target_os = "macos"))) && out.starts_with("error: "),
+            "{out}"
+        );
         assert!(!path.exists(), "a failed capture must not write a file");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated Wayland portal test session; sends a drag and Ctrl+C"]
+fn wayland_portal_input() {
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+    let (reg, _host) = load_computer_host();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("desktop.png");
+    let out = exec(&reg, json!({"action":"screenshot", "path":path}));
+    assert!(out.starts_with("saved "), "{out}");
+    let (w, h) = image::image_dimensions(&path).unwrap();
+    assert_eq!(exec(&reg, json!({"action":"display"})), format!("{w}x{h}"));
+    assert_eq!(
+        exec(
+            &reg,
+            json!({"action":"mouse", "mouse_action":"drag", "points":[{"x":10,"y":20},{"x":30,"y":40}]})
+        ),
+        "ok"
+    );
+    assert_eq!(
+        exec(&reg, json!({"action":"keyboard", "key":"ctrl+c"})),
+        "ok"
+    );
 }
