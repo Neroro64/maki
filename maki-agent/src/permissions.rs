@@ -3076,4 +3076,70 @@ mod tests {
         );
         assert!(err.contains(expected), "{err}");
     }
+
+    // fix-ledger-workspace (#145): a delegated run's session cwd (rvim passes
+    // the run's workspace) is not the host process's cwd. A relative path a
+    // tool hands over names a file under the session cwd, so the session's own
+    // cwd allow has to cover it and the boundary check has to read it there.
+    fn session_cwd_mgr(cwd: &Path) -> PermissionManager {
+        mgr_with(PermissionsConfig::default(), cwd.to_path_buf())
+    }
+
+    /// The session cwd and the process cwd differ; a relative path belongs to
+    /// the session, so `write f.txt` takes the session cwd's builtin allow.
+    #[test]
+    fn a_relative_path_resolves_against_the_session_cwd_not_the_process_cwd() {
+        let session = tempfile::TempDir::new().unwrap();
+        std::fs::write(session.path().join("f.txt"), "x").unwrap();
+        // The process cwd is whatever the test runner has; it is never the
+        // fresh temp dir, so the two cwds differ here by construction.
+        let mgr = session_cwd_mgr(session.path());
+        assert!(
+            matches!(
+                mgr.check(&ToolKey::native("write"), "f.txt", None),
+                PermissionCheck::Allowed
+            ),
+            "a relative write inside the session cwd must take the session's \
+             builtin cwd allow, got {:?}",
+            mgr.check(&ToolKey::native("write"), "f.txt", None)
+        );
+    }
+
+    /// No behavior change when the session cwd IS the process cwd (maki's own
+    /// CLI, TUI and maki-job): a relative path still resolves as before.
+    #[test]
+    fn a_relative_path_resolves_the_same_when_the_session_cwd_is_the_process_cwd() {
+        let cwd = std::env::current_dir().unwrap();
+        std::fs::write(cwd.join("maki_perm_probe_f.txt"), "x").unwrap();
+        let mgr = session_cwd_mgr(&cwd);
+        assert!(matches!(
+            mgr.check(&ToolKey::native("write"), "maki_perm_probe_f.txt", None),
+            PermissionCheck::Allowed
+        ));
+        let _ = std::fs::remove_file(cwd.join("maki_perm_probe_f.txt"));
+    }
+
+    /// A relative path that does NOT sit under the session cwd still takes the
+    /// normal permission route (prompt), never a boundary block: the check and
+    /// the file open simply disagree about nothing any more.
+    #[test]
+    fn a_relative_path_outside_the_session_cwd_takes_the_normal_permission_route() {
+        let session = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("g.txt"), "x").unwrap();
+        let mgr = session_cwd_mgr(session.path());
+        assert!(
+            !matches!(
+                mgr.check(&ToolKey::native("write"), "g.txt", None),
+                PermissionCheck::Allowed
+            ),
+            "a relative path outside the session cwd must not take the session's \
+             builtin cwd allow"
+        );
+        assert!(
+            mgr.boundary_block_reason(&outside.path().join("g.txt")).is_none(),
+            "an absolute path under a resolvable root outside the session cwd is \
+             never boundary-blocked"
+        );
+    }
 }
