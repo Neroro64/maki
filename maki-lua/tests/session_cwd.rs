@@ -9,18 +9,19 @@
 use std::fs;
 use std::sync::Arc;
 
-use maki_agent::AgentMode;
 use maki_agent::PermissionsConfig;
 use maki_agent::agent::tool_dispatch;
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::interpreter_bridge;
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{CallOrigin, ToolContext, ToolRegistry};
+use maki_agent::{AgentEvent, AgentMode, EventSender};
 use maki_config::{PluginFileConfig, PluginsConfig};
 use maki_lua::PluginHost;
 use maki_lua::test_support::runtime;
 use serde_json::json;
 use std::collections::HashMap;
+use tokio::sync::mpsc::unbounded_channel;
 
 const CALL_ID: &str = "session-cwd-test";
 
@@ -137,5 +138,127 @@ fn with_no_session_cwd_the_process_cwd_stays() {
     assert!(
         out.contains(process_cwd.to_str().unwrap()),
         "with no session cwd, bash must stay in the process cwd {process_cwd:?}, got: {out}"
+    );
+}
+
+/// The session cwd relative to the host process's cwd is never spelled out in
+/// a display: the summary and the diff header a tool produces name the file
+/// the way the session cwd spells it. A relative path from the model already
+/// reads that way by accident, so these use an absolute path under the
+/// session cwd - the host (rvim) hands the workspace path and the display
+/// must still read as a workspace path.
+///
+/// Requirement 2, the relative_path display: an edit under the session cwd
+/// shows the file in the session spelling, in the summary and in the diff
+/// header (fix-ledger-workspace #145).
+#[test]
+fn edit_shows_the_file_in_the_session_cwd_spelling() {
+    let session = tempfile::tempdir().unwrap();
+    fs::write(session.path().join("note.txt"), "alpha\n").unwrap();
+    let reg = Arc::new(ToolRegistry::new());
+    let _host = host_with(&reg);
+    let ctx = ctx_with_session_cwd(&reg, session.path());
+
+    let absolute = session.path().join("note.txt");
+    let done = runtime().block_on(tool_dispatch::run(
+        CALL_ID.into(),
+        "edit",
+        &json!({
+            "path": absolute.to_string_lossy(),
+            "old_string": "alpha",
+            "new_string": "beta",
+        }),
+        &ctx,
+        CallOrigin::Model,
+    ));
+    assert!(!done.is_error, "edit must succeed, got: {:?}", done.output);
+    let text = done.output.as_text();
+    assert!(
+        text.contains("note.txt"),
+        "the display must name the file, got: {text}"
+    );
+    assert!(
+        !text.contains(session.path().to_str().unwrap()),
+        "the display must spell the file relative to the session cwd, \
+         not with the absolute session path, got: {text}"
+    );
+}
+
+/// Requirement 2, tool headers: the start header names the file in the
+/// session cwd's spelling (fix-ledger-workspace #145). The header comes from
+/// the dispatch, which holds the run's context.
+#[test]
+fn tool_headers_spell_the_path_with_the_session_cwd() {
+    let session = tempfile::tempdir().unwrap();
+    let reg = Arc::new(ToolRegistry::new());
+    let _host = host_with(&reg);
+    let mut ctx = ctx_with_session_cwd(&reg, session.path());
+    let (events_tx, mut events) = unbounded_channel();
+    ctx.event_tx = EventSender::new(events_tx, 0);
+
+    let absolute = session.path().join("note.txt");
+    let done = runtime().block_on(tool_dispatch::run(
+        CALL_ID.into(),
+        "write",
+        &json!({ "path": absolute.to_string_lossy(), "content": "hi" }),
+        &ctx,
+        CallOrigin::Model,
+    ));
+    assert!(!done.is_error, "write must succeed, got: {:?}", done.output);
+
+    let start = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|envelope| match envelope.event {
+            AgentEvent::ToolStart(start) => Some(start),
+            _ => None,
+        })
+        .expect("the write call must announce a ToolStart");
+    assert!(
+        start.summary.contains("note.txt"),
+        "the header must name the file, got: {}",
+        start.summary
+    );
+    assert!(
+        !start.summary.contains(session.path().to_str().unwrap()),
+        "the header must spell the path relative to the session cwd, \
+         not with the absolute session path, got: {}",
+        start.summary
+    );
+}
+
+/// Requirement 2, snapshot discovery: the run's snapshot roots at the
+/// session cwd's repository, not at the host process's cwd's repository
+/// (fix-ledger-workspace #145). Both are git repositories here by
+/// construction: the session cwd is a fresh repo, the runner's process cwd
+/// is the checkout the test runs in.
+#[test]
+fn snapshot_discovery_roots_at_the_session_cwd() {
+    const SESSION: &str = "snapshot-session-cwd-test";
+    let session = tempfile::tempdir().unwrap();
+    let initialized = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(session.path())
+        .status()
+        .unwrap();
+    assert!(initialized.success());
+    fs::write(session.path().join("note.txt"), "alpha\n").unwrap();
+    let reg = Arc::new(ToolRegistry::new());
+    let _host = host_with(&reg);
+    let ctx = ctx_with_session_cwd(&reg, session.path());
+    ctx.file_access.begin_snapshot_turn(SESSION, 0);
+
+    let out = run(&ctx, "write", json!({ "path": "rel.txt", "content": "hi" }))
+        .expect("write inside the session cwd must succeed");
+
+    let reference = format!("refs/maki/snapshots/{SESSION}/0");
+    let captured = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", &reference])
+        .current_dir(session.path())
+        .output()
+        .unwrap();
+    assert!(
+        captured.status.success(),
+        "the snapshot capture must root at the session cwd's repository, \
+         got: {out:?} / {:?}",
+        String::from_utf8_lossy(&captured.stderr)
     );
 }

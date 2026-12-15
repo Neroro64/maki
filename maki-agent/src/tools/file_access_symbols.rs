@@ -558,6 +558,40 @@ mod tests {
         );
     }
 
+    /// fix-ledger-workspace #145: the snapshot discovers its repository under
+    /// the session cwd the dispatch hands over, never under the host
+    /// process's cwd. Both are git repositories here by construction: the
+    /// session cwd is a fresh repo, the runner's process cwd is the checkout
+    /// the test runs in.
+    #[test]
+    fn snapshot_discovery_roots_at_the_session_cwd() {
+        const SESSION: &str = "snapshot-session-cwd-test";
+        let session_dir = tempfile::TempDir::new().unwrap();
+        let initialized = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(session_dir.path())
+            .status()
+            .unwrap();
+        assert!(initialized.success());
+        fs::write(session_dir.path().join(FILE), CONTENT).unwrap();
+
+        let access = FileAccess::default();
+        access.begin_snapshot_turn(SESSION, 0);
+        access.prepare_snapshot(session_dir.path()).unwrap();
+
+        let reference = format!("refs/maki/snapshots/{SESSION}/0");
+        let captured = Command::new("git")
+            .args(["rev-parse", "--verify", &reference])
+            .current_dir(session_dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            captured.status.success(),
+            "the snapshot capture must root at the session cwd's repository, got: {:?}",
+            String::from_utf8_lossy(&captured.stderr)
+        );
+    }
+
     #[test]
     fn rewind_clears_claims_under_mutation_gate_and_retires_previous_generation() {
         let dir = tempfile::TempDir::new().unwrap();
