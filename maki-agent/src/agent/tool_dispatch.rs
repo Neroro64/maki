@@ -1108,7 +1108,8 @@ async fn run_native_tool(
 
     if snapshots && ctx.file_access.needs_snapshot() {
         let access = Arc::clone(&ctx.file_access);
-        match spawn_blocking(move || access.prepare_snapshot()).await {
+        let session_cwd = ctx.session_cwd().to_path_buf();
+        match spawn_blocking(move || access.prepare_snapshot(&session_cwd)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 return done_error(format!("snapshot failed before mutation: {error}"));

@@ -154,7 +154,7 @@ local function build_grep_view(entries, ctx)
 
   for _, entry in ipairs(entries) do
     if #entries > 1 then
-      view:append({ { shorten_path(entry.path), "path" } })
+      view:append({ { shorten_path(entry.path, ctx:cwd()), "path" } })
     end
 
     local ctx_lines = has_context(entry.groups)
@@ -303,8 +303,10 @@ maki.api.register_tool({
     local max_lines, max_bytes = output_limits.resolve(opts, ctx)
 
     if input.count then
-      local counts, count_err =
-        maki.fs.grep_count(pattern, { path = input.path, include = input.include, exclude = input.exclude })
+      local counts, count_err = maki.fs.grep_count(
+        pattern,
+        { path = input.path or ctx:cwd(), include = input.include, exclude = input.exclude }
+      )
       if not counts then
         return { llm_output = "error: " .. tostring(count_err), is_error = true }
       end
@@ -320,7 +322,7 @@ maki.api.register_tool({
     local max_line_bytes = output_limits.line_bytes(opts, ctx)
 
     local entries, err, omitted = maki.fs.grep(pattern, {
-      path = input.path,
+      path = input.path or ctx:cwd(),
       include = input.include,
       exclude = input.exclude,
       context_before = input.context_before or 0,

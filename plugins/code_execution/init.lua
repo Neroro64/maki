@@ -372,7 +372,7 @@ local function file_access(tools, schemas, ctx)
       if err then
         return nil, err
       end
-      return maki.fs.read(maki.fs.abspath(path))
+      return maki.fs.read(ctx:abspath(path))
     end
   end
   if tools.write then

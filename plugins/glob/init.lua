@@ -56,7 +56,7 @@ maki.api.register_tool({
     local max_lines, max_bytes = output_limits.resolve(opts, ctx)
 
     local files, err = maki.fs.glob(pattern, {
-      path = input.path,
+      path = input.path or ctx:cwd(),
       gitignore = true,
       sort = "mtime",
       limit = ctx:output_mode() == "compact" and opts.search_result_limit or nil,
@@ -72,7 +72,7 @@ maki.api.register_tool({
 
     local lines = {}
     for i, f in ipairs(files) do
-      lines[i] = shorten_path(f)
+      lines[i] = shorten_path(f, ctx:cwd())
     end
     local text = table.concat(lines, "\n")
     local llm_output = truncate(text, max_lines, max_bytes)

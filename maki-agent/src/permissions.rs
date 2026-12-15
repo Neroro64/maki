@@ -443,6 +443,14 @@ impl PermissionManager {
         }
     }
 
+    /// The session's working directory: what the host passed for this session
+    /// (`initial_wd`), which every relative path a tool hands over resolves
+    /// against. The one source of truth per session - the same value the
+    /// boundary check reads.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
     /// Fresh manager for a new session runtime: shares config and builtin
     /// rules plus the current yolo state, but owns empty session rules so
     /// restoring one session never clobbers another's grants.
@@ -517,6 +525,24 @@ impl PermissionManager {
 
         let gate = ApprovalGate::new(tool, plan_path);
 
+        // fix-ledger-workspace (#145): a path scope a tool hands over as a
+        // relative path names a file under the session cwd, which rvim sets to
+        // the run's workspace and maki's own CLI, TUI and maki-job leave at the
+        // process cwd (then this join is a no-op). Only file write tools carry
+        // path scopes into the cwd allow; command scopes (bash, task) stay as
+        // they arrived.
+        let owned_scopes: Vec<String>;
+        let scopes: Vec<&str> = if matches!(tool, ToolKey::Native(name) if FILE_WRITE_TOOLS.contains(&name.as_ref()))
+        {
+            owned_scopes = scopes
+                .iter()
+                .map(|scope| session_relative(self.cwd.as_path(), scope))
+                .collect();
+            owned_scopes.iter().map(String::as_str).collect()
+        } else {
+            scopes.to_vec()
+        };
+
         // Any matching deny wins, however broadly it was aimed. Only approvals
         // are ranked by how squarely they name the tool, and only plan mode
         // reads that rank.
@@ -526,7 +552,8 @@ impl PermissionManager {
             Vec::with_capacity(scopes.len())
         };
 
-        for scope in scopes {
+        for scope in &scopes {
+            let scope = *scope;
             let mut has_allow = false;
             for (origin, r) in session
                 .iter()
@@ -573,7 +600,7 @@ impl PermissionManager {
         }
 
         let pending: Vec<&str> = if force_prompt {
-            scopes.to_vec()
+            scopes.clone()
         } else {
             unclaimed_scopes
         };
@@ -689,6 +716,8 @@ impl PermissionManager {
     /// permission prompt (which uses the same canonicalization via
     /// [`scope_matches`]). Only unresolvable boundaries are hard-blocked.
     pub fn boundary_block_reason(&self, path: &Path) -> Option<String> {
+        let resolved = session_relative(&self.cwd, &path.to_string_lossy());
+        let path = Path::new(&resolved);
         match physical_boundary_check(&self.cwd, path) {
             Some(_) => None,
             None => Some(format!(
@@ -1179,6 +1208,18 @@ pub fn scope_matches(pattern: &str, value: &str) -> bool {
         return value.starts_with(prefix);
     }
     pattern == value
+}
+
+/// A scope the tool handed over as a relative path is the session's, not the
+/// host process's: join it under the session cwd. Absolute scopes, and
+/// anything that is not a path (bash commands, `task:` scopes), come back
+/// unchanged.
+fn session_relative(session_cwd: &Path, scope: &str) -> String {
+    let expanded = maki_storage::paths::expand_tilde(Path::new(scope));
+    if expanded.is_absolute() {
+        return scope.to_owned();
+    }
+    session_cwd.join(&expanded).to_string_lossy().into_owned()
 }
 
 /// Check whether `child` is physically inside `parent`, following symlinks.
@@ -3119,27 +3160,37 @@ mod tests {
         let _ = std::fs::remove_file(cwd.join("maki_perm_probe_f.txt"));
     }
 
-    /// A relative path that does NOT sit under the session cwd still takes the
-    /// normal permission route (prompt), never a boundary block: the check and
-    /// the file open simply disagree about nothing any more.
+    /// After the session-relative join, a relative path a tool hands over
+    /// names a file under the session cwd - there is no relative route to a
+    /// file outside it, so `..` escapes and `~` still take the normal
+    /// permission route (prompt), never a boundary block.
     #[test]
-    fn a_relative_path_outside_the_session_cwd_takes_the_normal_permission_route() {
+    fn a_path_outside_the_session_cwd_takes_the_normal_permission_route() {
         let session = tempfile::TempDir::new().unwrap();
         let outside = tempfile::TempDir::new().unwrap();
         std::fs::write(outside.path().join("g.txt"), "x").unwrap();
         let mgr = session_cwd_mgr(session.path());
+        let write = ToolKey::native("write");
+        for escape in [
+            "../g.txt",
+            "~/.bashrc",
+            &outside.path().join("g.txt").to_string_lossy(),
+        ] {
+            assert!(
+                !matches!(mgr.check(&write, escape, None), PermissionCheck::Allowed),
+                "{escape} must not take the session's builtin cwd allow"
+            );
+        }
         assert!(
-            !matches!(
-                mgr.check(&ToolKey::native("write"), "g.txt", None),
-                PermissionCheck::Allowed
-            ),
-            "a relative path outside the session cwd must not take the session's \
-             builtin cwd allow"
-        );
-        assert!(
-            mgr.boundary_block_reason(&outside.path().join("g.txt")).is_none(),
+            mgr.boundary_block_reason(&outside.path().join("g.txt"))
+                .is_none(),
             "an absolute path under a resolvable root outside the session cwd is \
              never boundary-blocked"
+        );
+        assert!(
+            mgr.boundary_block_reason(Path::new("f.txt")).is_none(),
+            "a relative path resolves under the session cwd, so the boundary \
+             check reads it there and finds no unresolvable escape"
         );
     }
 }

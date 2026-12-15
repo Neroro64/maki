@@ -476,6 +476,17 @@ impl BackgroundFor {
     }
 }
 
+impl ToolContext {
+    /// The session's working directory: what the host passed for this session
+    /// (`initial_wd` - the run's workspace under rvim, the process cwd under
+    /// maki's own CLI, TUI and maki-job). One source of truth per session:
+    /// the same value the permission check and the boundary check read.
+    /// fix-ledger-workspace (#145).
+    pub fn session_cwd(&self) -> &Path {
+        self.permissions.cwd()
+    }
+}
+
 pub(crate) fn resolve_path(path: &str) -> Result<String, String> {
     let expanded = if let Some(rest) = path.strip_prefix("~/") {
         let home = HOME.as_deref().ok_or("cannot expand ~: HOME not set")?;

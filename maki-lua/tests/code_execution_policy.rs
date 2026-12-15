@@ -414,7 +414,16 @@ fn run_on_file(
     shape: fn(&mut ToolContext),
     disabled: &[&str],
 ) -> (Result<String, String>, String) {
-    let dir = tempfile::tempdir_in(".").unwrap();
+    // Absolute on purpose: the session cwd the tool ctx carries (/tmp in the
+    // stub) is not the test process's cwd, so a `./`-relative spelling would
+    // resolve against the session cwd and miss the file (fix-ledger-workspace
+    // #145).
+    // Under the stub's session cwd on purpose: monty hands the tools every
+    // path under the sandbox root (the test process's cwd) back as a relative
+    // spelling, and the tools resolve that against the session cwd (/tmp in
+    // the stub). A fixture under the process cwd would miss (fix-ledger-
+    // workspace #145).
+    let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
     let path = dir.path().join(OPEN_TARGET);
     std::fs::write(&path, OPEN_ORIGINAL).unwrap();
     let quoted = serde_json::to_string(

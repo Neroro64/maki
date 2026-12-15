@@ -208,7 +208,9 @@ local function diff_restore(blocks_from)
 end
 
 local function apply_edit(ctx, path, transform)
-  path = maki.fs.abspath(path)
+  -- A relative path resolves against the session cwd (fix-ledger-workspace
+  -- #145), which also feeds the edit snapshot and the permission check.
+  path = ctx:abspath(path)
   local baseline, snapshot_err = maki.agent.edit_snapshot(ctx, path)
   if snapshot_err then
     return nil, snapshot_err

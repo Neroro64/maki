@@ -9,7 +9,7 @@ function M.handler(input, ctx)
   if not raw then
     return { llm_output = "error: path is required", is_error = true }
   end
-  local path = maki.fs.abspath(raw)
+  local path = ctx:abspath(raw)
   local meta, meta_err = maki.fs.metadata(path)
   if meta_err then
     return { llm_output = "error: cannot read " .. path .. ": " .. meta_err, is_error = true }

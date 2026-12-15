@@ -12,6 +12,14 @@ local PATH_REQUIRED_MSG = "error: path is required"
 
 local function mock_ctx(loaded)
   return {
+    -- The tool ctx methods the helpers resolve paths through: relative to the
+    -- process cwd, like the real ones when the session cwd is it.
+    abspath = function(_self, path)
+      return maki.fs.abspath(path)
+    end,
+    cwd = function(_self)
+      return maki.uv.cwd()
+    end,
     is_instruction_file = function(_self, name)
       local set = { ["AGENTS.md"] = true, ["CLAUDE.md"] = true, ["COPILOT.md"] = true }
       return set[name] or false

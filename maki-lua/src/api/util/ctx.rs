@@ -617,6 +617,29 @@ impl UserData for LuaCtx {
         // A plugin that changes the disk itself has no tool call to hang a
         // prompt on, so this says yes only where the write tool would run
         // without asking anyone.
+        // fix-ledger-workspace (#145): the session's cwd is what the host
+        // passed for this session - the run's workspace under rvim, the
+        // process cwd under maki's own CLI, TUI and maki-job. A relative path
+        // a tool resolves belongs there, so the plugins resolve through
+        // `ctx:abspath` instead of the process cwd.
+        methods.add_method("cwd", |_, this, ()| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("cwd"));
+            };
+            Ok((
+                Some(agent.permissions.cwd().to_string_lossy().into_owned()),
+                None,
+            ))
+        });
+        methods.add_method("abspath", |_, this, path: String| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("abspath"));
+            };
+            Ok((
+                Some(abs_with_session_cwd(&path, agent.permissions.cwd())),
+                None,
+            ))
+        });
         methods.add_method("can_write", |_, this, path: String| {
             let Some(agent) = this.agent() else {
                 return Ok(this.cap_err_pair("can_write"));
@@ -671,6 +694,20 @@ impl UserData for LuaCtx {
             Ok((Some(true), None))
         });
     }
+}
+
+/// fix-ledger-workspace (#145): a relative path a tool hands over resolves
+/// against the session cwd. `~` expands as always; an absolute path comes back
+/// unchanged. This is the same join the permission check reads, so the check
+/// and the file open can no longer disagree on one relative path.
+fn abs_with_session_cwd(path: &str, session_cwd: &Path) -> String {
+    let expanded = maki_storage::paths::expand_tilde(Path::new(path));
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        session_cwd.join(&expanded)
+    };
+    joined.to_string_lossy().into_owned()
 }
 
 fn resolve_abs_with_cwd(path: String, cwd: &Path) -> PathBuf {

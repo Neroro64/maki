@@ -79,7 +79,7 @@ maki.api.register_tool({
       return { llm_output = "error: content is required", is_error = true }
     end
 
-    local path = maki.fs.abspath(raw)
+    local path = ctx:abspath(raw)
     local metadata, metadata_err = maki.fs.metadata(path)
     if metadata_err then
       return { llm_output = "read error: " .. tostring(metadata_err), is_error = true }
@@ -112,7 +112,7 @@ maki.api.register_tool({
     end
 
     local byte_count = #content
-    local rel = shorten_path(path)
+    local rel = shorten_path(path, ctx:cwd())
     local llm_output = string.format("wrote %d bytes to %s", byte_count, rel)
     if input.append then
       llm_output = string.format("appended %d bytes to %s", byte_count, rel)

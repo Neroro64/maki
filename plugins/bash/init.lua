@@ -974,8 +974,13 @@ maki.api.register_tool({
 
     view:append({ { "Waiting for output...", "dim" } })
 
+    -- The job runs in the session cwd (fix-ledger-workspace #145): the run's
+    -- own cwd - the workspace a delegated rvim session points at, the process
+    -- cwd under maki's own CLI, TUI and maki-job. A relative `workdir` (or a
+    -- `cd` hint) resolves against it too. This is the spawned job's cwd only;
+    -- the maki process never chdirs.
     local job, err = maki.fn.jobstart(command, {
-      cwd = workdir,
+      cwd = workdir and ctx:abspath(workdir) or ctx:cwd(),
       env = { GIT_TERMINAL_PROMPT = "0" },
       max_line_bytes = max_bytes and math.max(max_bytes, LOG_LINE_BYTES),
       on_stdout = function(_, line, _, bytes)

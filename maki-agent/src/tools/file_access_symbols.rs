@@ -317,7 +317,10 @@ impl FileAccess {
             .is_some_and(|state| !state.session.is_empty() && !state.captured)
     }
 
-    pub fn prepare_snapshot(&self) -> Result<(), String> {
+    /// fix-ledger-workspace (#145): the snapshot discovers the repository under
+    /// the session cwd, which the caller takes from the dispatch context, not
+    /// under the host process's cwd.
+    pub fn prepare_snapshot(&self, session_cwd: &Path) -> Result<(), String> {
         let mut snapshots = self.snapshots.lock().unwrap();
         let Some(state) = snapshots.as_mut() else {
             return Ok(());
@@ -326,9 +329,8 @@ impl FileAccess {
             return Ok(());
         }
         if !state.captured {
-            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
             state.repository =
-                Snapshots::discover(&cwd, &state.session).map_err(|e| e.to_string())?;
+                Snapshots::discover(session_cwd, &state.session).map_err(|e| e.to_string())?;
             if let Some(snapshots) = &state.repository {
                 snapshots.capture(state.turn).map_err(|e| e.to_string())?;
             }
