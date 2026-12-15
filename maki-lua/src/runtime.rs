@@ -81,7 +81,7 @@ use crate::api::util::command::{
     as_plugin_load, ui_send,
 };
 use crate::api::util::convert::{TableExt, json_to_lua, lua_to_json_within};
-use crate::api::util::ctx::{DeadlineExpire, LuaCtx, RestoreCtx};
+use crate::api::util::ctx::{DeadlineExpire, LuaCtx, RestoreCtx, abs_with_session_cwd};
 use crate::api::util::pair::{Pair, err_pair};
 use crate::api::util::setup::ConfigStore;
 use crate::api::{Owner, create_maki_global};
@@ -528,6 +528,10 @@ pub enum Request {
         plugin: Arc<str>,
         tool: Arc<str>,
         input: Value,
+        /// The dispatch call's session cwd: the header's path spelling
+        /// resolves against it (fix-ledger-workspace #145). `None` keeps the
+        /// process cwd, for a header reconstructed from history.
+        session_cwd: Option<PathBuf>,
         reply: oneshot::Sender<HeaderResult>,
     },
     ComputePermissionScopes {
@@ -1121,9 +1125,16 @@ impl LiveTask {
         }
         // Named before the hook runs: nothing may yield between its receipt
         // and the commit, or its side effects could land without a move.
-        let summary = compute_header(lua, plugins, &self.plugin, &self.tool, self.input.clone())
-            .await
-            .text();
+        let summary = compute_header(
+            lua,
+            plugins,
+            &self.plugin,
+            &self.tool,
+            self.input.clone(),
+            None,
+        )
+        .await
+        .text();
         if let Err(refusal) = self.movable_to(lua, &call) {
             return refusal;
         }
@@ -4782,6 +4793,7 @@ async fn compute_header(
     plugin: &str,
     tool: &str,
     input: Value,
+    session_cwd: Option<&Path>,
 ) -> HeaderResult {
     let Some((func, input_lua)) = plugin_fn(
         lua,
@@ -4795,7 +4807,16 @@ async fn compute_header(
         return HeaderResult::plain(tool.to_string());
     };
 
-    let result = run_detached(lua, func.call_async::<LuaValue>(input_lua)).await;
+    // The header ctx is the one slice of a call ctx a header can use: the
+    // session cwd, so the spelling it produces matches what the tools
+    // resolve against (fix-ledger-workspace #145). No session (a header
+    // rebuilt from history) calls the fn with the input alone, exactly as
+    // before.
+    let call = match session_cwd.and_then(|cwd| header_ctx(lua, cwd)) {
+        Some(ctx) => func.call_async::<LuaValue>((input_lua, ctx)),
+        None => func.call_async::<LuaValue>(input_lua),
+    };
+    let result = run_detached(lua, call).await;
 
     match result {
         Ok(LuaValue::String(s)) => match s.to_str() {
@@ -4812,6 +4833,32 @@ async fn compute_header(
             HeaderResult::plain(tool.to_string())
         }
     }
+}
+
+/// The table a header fn receives as its second argument: the session cwd,
+/// under the same `cwd()`/`abspath()` names a call ctx answers with
+/// (fix-ledger-workspace #145). `None` when the table cannot be built, which
+/// leaves the header fn its one-argument call.
+fn header_ctx(lua: &Lua, session_cwd: &Path) -> Option<Table> {
+    let cwd = session_cwd.to_string_lossy().into_owned();
+    let cwd_for_abs = session_cwd.to_path_buf();
+    let table = lua.create_table().ok()?;
+    table
+        .set(
+            "cwd",
+            lua.create_function(move |_, ()| Ok(cwd.clone())).ok()?,
+        )
+        .ok()?;
+    table
+        .set(
+            "abspath",
+            lua.create_function(move |_, path: String| {
+                Ok(abs_with_session_cwd(&path, &cwd_for_abs))
+            })
+            .ok()?,
+        )
+        .ok()?;
+    Some(table)
 }
 
 async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Option<RestoreReply> {
@@ -4894,7 +4941,7 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
         let mut reply = extract_restore_reply(&ret)?;
         if reply.header.is_none() {
             reply.header = Some(
-                compute_header(lua, plugins, &plugin_name, &item.tool, input)
+                compute_header(lua, plugins, &plugin_name, &item.tool, input, None)
                     .await
                     .into_snapshot(),
             );
@@ -6224,10 +6271,18 @@ pub fn spawn(
                             plugin,
                             tool,
                             input,
+                            session_cwd,
                             reply,
                         } => {
-                            let res =
-                                compute_header(&rt.lua, &rt.plugins, &plugin, &tool, input).await;
+                            let res = compute_header(
+                                &rt.lua,
+                                &rt.plugins,
+                                &plugin,
+                                &tool,
+                                input,
+                                session_cwd.as_deref(),
+                            )
+                            .await;
                             let _ = reply.send(res);
                         }
                         Request::ComputePermissionScopes {

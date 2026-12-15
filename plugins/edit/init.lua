@@ -48,9 +48,9 @@ Prefer this over edit when making multiple changes to the same file.
 - Ensure earlier edits don't affect text that later edits need to find.
 ]]
 
-local function edit_header(input)
+local function edit_header(input, ctx)
   local buf = maki.ui.buf()
-  buf:line({ { shorten_path(input.path or ""), "path" } })
+  buf:line({ { shorten_path(input.path or "", ctx and ctx:cwd() or nil), "path" } })
   return buf
 end
 
@@ -244,11 +244,15 @@ local function apply_edit(ctx, path, transform)
   }
 end
 
-local function diff_result(edit_result, summary)
+local function diff_result(edit_result, summary, ctx)
   local shift = shift_note(edit_result.before, edit_result.after)
+  -- The diff's display path spells the file the way the session cwd does
+  -- (fix-ledger-workspace #145). `written_path` stays absolute: the host
+  -- keys its stale-read tracking and its mutation guard on it.
+  local base = ctx and ctx:cwd() or nil
   return {
     llm_output = shift and summary .. "; " .. shift or summary,
-    diff_path = edit_result.path,
+    diff_path = shorten_path(edit_result.path, base),
     diff_before = edit_result.before,
     diff_after = edit_result.after,
     written_path = edit_result.path,
@@ -328,7 +332,8 @@ maki.api.register_tool({
 
     return diff_result(
       result,
-      "edited " .. shorten_path(result.path) .. drift_suffix(approximate and { "old_string" } or {})
+      "edited " .. shorten_path(result.path, ctx:cwd()) .. drift_suffix(approximate and { "old_string" } or {}),
+      ctx
     )
   end,
 })
@@ -417,7 +422,8 @@ register_tool_if(opts.multiedit, {
     local s = n == 1 and "" or "s"
     return diff_result(
       result,
-      string.format("applied %d edit%s to %s", n, s, shorten_path(result.path)) .. drift_suffix(drifted)
+      string.format("applied %d edit%s to %s", n, s, shorten_path(result.path, ctx:cwd())) .. drift_suffix(drifted),
+      ctx
     )
   end,
 })
@@ -475,9 +481,9 @@ register_tool_if(opts.edit_lines, {
     if not result then
       return { llm_output = err, is_error = true }
     end
-    local summary = string.format("replaced lines %d-%d in %s", input.start, input["end"], shorten_path(result.path))
+    local summary = string.format("replaced lines %d-%d in %s", input.start, input["end"], shorten_path(result.path, ctx:cwd()))
     local last_line = last_line_note(result.before, input.start, input["end"])
-    return diff_result(result, last_line and summary .. "; " .. last_line or summary)
+    return diff_result(result, last_line and summary .. "; " .. last_line or summary, ctx)
   end,
 })
 
@@ -524,6 +530,6 @@ register_tool_if(opts.insert_lines, {
     if not result then
       return { llm_output = err, is_error = true }
     end
-    return diff_result(result, string.format("inserted after line %d in %s", input.line, shorten_path(result.path)))
+    return diff_result(result, string.format("inserted after line %d in %s", input.line, shorten_path(result.path, ctx:cwd())), ctx)
   end,
 })

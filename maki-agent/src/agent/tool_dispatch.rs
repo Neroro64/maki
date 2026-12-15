@@ -1034,7 +1034,7 @@ async fn run_native_tool(
         return done_error(reason);
     }
 
-    let header_result = invocation.start_header().await;
+    let header_result = invocation.start_header_with(ctx).await;
     let start = ToolStartEvent {
         id: id.clone(),
         tool: Arc::clone(&tool_id),

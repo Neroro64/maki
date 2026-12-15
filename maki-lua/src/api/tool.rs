@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -416,8 +416,12 @@ struct LuaToolInvocation {
     start_annotation: Option<StartAnnotation>,
 }
 
-impl ToolInvocation for LuaToolInvocation {
-    fn start_header(&self) -> HeaderFuture {
+impl LuaToolInvocation {
+    /// Asks the plugin's `header` fn. `session_cwd` is what the dispatch
+    /// hands over for its own calls (`start_header_with`); a header
+    /// reconstructed from history has no session and passes `None`, which
+    /// keeps the process-cwd spelling (fix-ledger-workspace #145).
+    fn compute_header(&self, session_cwd: Option<PathBuf>) -> HeaderFuture {
         if !self.has_header_fn {
             return HeaderFuture::Ready(HeaderResult::plain(self.tool.to_string()));
         }
@@ -434,6 +438,7 @@ impl ToolInvocation for LuaToolInvocation {
                     plugin: Arc::clone(&plugin),
                     tool: Arc::clone(&tool),
                     input,
+                    session_cwd,
                     reply: reply_tx,
                 });
                 if sent.is_err() {
@@ -444,6 +449,18 @@ impl ToolInvocation for LuaToolInvocation {
                     .unwrap_or_else(|_| HeaderResult::plain(fallback))
             }),
         }
+    }
+}
+
+impl ToolInvocation for LuaToolInvocation {
+    fn start_header(&self) -> HeaderFuture {
+        self.compute_header(None)
+    }
+
+    /// The dispatch's call: the header's path spelling resolves against the
+    /// session cwd (fix-ledger-workspace #145).
+    fn start_header_with(&self, ctx: &ToolContext) -> HeaderFuture {
+        self.compute_header(Some(ctx.session_cwd().to_path_buf()))
     }
 
     fn start_annotation(&self) -> Option<String> {

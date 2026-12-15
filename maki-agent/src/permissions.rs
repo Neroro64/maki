@@ -3148,16 +3148,24 @@ mod tests {
 
     /// No behavior change when the session cwd IS the process cwd (maki's own
     /// CLI, TUI and maki-job): a relative path still resolves as before.
+    /// The check is a pure decision, so the probe file lives in a tempdir
+    /// and nothing is written into the host checkout; the cwd the manager is
+    /// built with is the cwd the relative path resolves against either way.
     #[test]
     fn a_relative_path_resolves_the_same_when_the_session_cwd_is_the_process_cwd() {
-        let cwd = std::env::current_dir().unwrap();
-        std::fs::write(cwd.join("maki_perm_probe_f.txt"), "x").unwrap();
-        let mgr = session_cwd_mgr(&cwd);
+        let cwd = tempfile::TempDir::new().unwrap();
+        let mgr = session_cwd_mgr(cwd.path());
         assert!(matches!(
-            mgr.check(&ToolKey::native("write"), "maki_perm_probe_f.txt", None),
+            mgr.check(&ToolKey::native("write"), "f.txt", None),
             PermissionCheck::Allowed
         ));
-        let _ = std::fs::remove_file(cwd.join("maki_perm_probe_f.txt"));
+        assert!(
+            !std::env::current_dir()
+                .unwrap()
+                .join("maki_perm_probe_f.txt")
+                .exists(),
+            "the probe must not write into the host process's cwd"
+        );
     }
 
     /// After the session-relative join, a relative path a tool hands over

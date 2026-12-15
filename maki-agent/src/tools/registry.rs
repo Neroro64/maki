@@ -243,6 +243,17 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// call knows which file it will touch.
 pub trait ToolInvocation: Send + Sync {
     fn start_header(&self) -> HeaderFuture;
+    /// The same header, computed with the run's context in hand: a plugin
+    /// tool's path spelling resolves against the session cwd, so a file
+    /// under the workspace reads as a workspace path even when the model
+    /// passed an absolute path (fix-ledger-workspace #145). Only the
+    /// dispatch holds the run's context and may call this; a header
+    /// reconstructed from history (`live_session`, `resolve_header`) has no
+    /// session and keeps [`Self::start_header`].
+    fn start_header_with(&self, ctx: &ToolContext) -> HeaderFuture {
+        let _ = ctx;
+        self.start_header()
+    }
     fn start_annotation(&self) -> Option<String> {
         None
     }
@@ -480,6 +491,19 @@ impl ToolRegistry {
         self.get(name)
             .and_then(|e| e.try_parse(input))
             .map(|inv| inv.start_header())
+    }
+
+    /// [`Self::start_header`] with the run's context, so the header spells
+    /// paths against the session cwd (fix-ledger-workspace #145).
+    pub fn start_header_with(
+        &self,
+        name: &str,
+        input: &Value,
+        ctx: &ToolContext,
+    ) -> Option<HeaderFuture> {
+        self.get(name)
+            .and_then(|e| e.try_parse(input))
+            .map(|inv| inv.start_header_with(ctx))
     }
 
     /// Plugins that registered tools of which `filter` lets none through.

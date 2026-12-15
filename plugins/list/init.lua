@@ -31,9 +31,9 @@ maki.api.register_tool({
     },
   },
 
-  header = function(input)
+  header = function(input, ctx)
     local buf = maki.ui.buf()
-    buf:line({ { shorten_path(input.path or ""), "path" } })
+    buf:line({ { shorten_path(input.path or "", ctx and ctx:cwd() or nil), "path" } })
     return buf
   end,
 

@@ -175,9 +175,9 @@ Return a compact overview of a source file: imports, type definitions, function 
       path = { type = "string", description = "Absolute path to a supported file or a directory", required = true },
     },
   },
-  header = function(input)
+  header = function(input, ctx)
     local buf = maki.ui.buf()
-    buf:line({ { shorten_path(input.path or ""), "path" } })
+    buf:line({ { shorten_path(input.path or "", ctx and ctx:cwd() or nil), "path" } })
     return buf
   end,
   restore = function(input, output, is_error, ctx)

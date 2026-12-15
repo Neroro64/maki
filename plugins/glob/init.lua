@@ -32,12 +32,12 @@ maki.api.register_tool({
     },
   },
 
-  header = function(input)
+  header = function(input, ctx)
     local buf = maki.ui.buf()
-    local spans = { { shorten_path(input.pattern or ""), "tool" } }
+    local spans = { { shorten_path(input.pattern or "", ctx and ctx:cwd() or nil), "tool" } }
     if input.path then
       spans[#spans + 1] = { " in ", "dim" }
-      spans[#spans + 1] = { shorten_path(input.path), "path" }
+      spans[#spans + 1] = { shorten_path(input.path, ctx and ctx:cwd() or nil), "path" }
     end
     buf:line(spans)
     return buf

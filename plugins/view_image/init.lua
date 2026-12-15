@@ -30,10 +30,12 @@ local function format_size(bytes)
   return string.format("%dKB", math.ceil(bytes / 1024))
 end
 
-local function caption(path, bytes, width, height, note)
+local function caption(path, bytes, width, height, note, ctx)
   -- Shortened path, not basename: two screenshot.png in different dirs must
-  -- stay distinguishable when several images land in one turn.
-  return string.format("[image: %s %s %dx%d%s]", shorten_path(path), format_size(bytes), width, height, note or "")
+  -- stay distinguishable when several images land in one turn. The session
+  -- cwd is the base, so the spelling matches what the tools resolve against
+  -- (fix-ledger-workspace #145).
+  return string.format("[image: %s %s %dx%d%s]", shorten_path(path, ctx and ctx:cwd() or nil), format_size(bytes), width, height, note or "")
 end
 
 local function fail(msg)
@@ -46,7 +48,7 @@ local function too_large(path, size)
   )
 end
 
-local function load_image(path)
+local function load_image(path, ctx)
   local bytes, read_err = maki.fs.read_bytes(path, { len = MAX_INPUT_BYTES + 1 })
   if not bytes then
     return fail("cannot read " .. path .. ": " .. (read_err or "unknown error"))
@@ -73,7 +75,7 @@ local function load_image(path)
 
   if size <= MAX_RAW_BYTES and math.max(info.width, info.height) <= MAX_EDGE then
     return {
-      llm_output = caption(path, size, info.width, info.height),
+      llm_output = caption(path, size, info.width, info.height, nil, ctx),
       image = img,
     }
   end
@@ -112,7 +114,7 @@ local function load_image(path)
   end
 
   return {
-    llm_output = caption(path, #encoded, img:width(), img:height(), note),
+    llm_output = caption(path, #encoded, img:width(), img:height(), note, ctx),
     image = { media_type = MEDIA_TYPES[out_format], data = maki.base64.encode(encoded) },
   }
 end
@@ -138,9 +140,9 @@ maki.api.register_tool({
     },
   },
 
-  header = function(input)
+  header = function(input, ctx)
     local buf = maki.ui.buf()
-    buf:line({ { shorten_path(input.path or ""), "path" } })
+    buf:line({ { shorten_path(input.path or "", ctx and ctx:cwd() or nil), "path" } })
     return buf
   end,
 
@@ -163,6 +165,6 @@ maki.api.register_tool({
     if meta.size > MAX_INPUT_BYTES then
       return too_large(path, meta.size)
     end
-    return load_image(path)
+    return load_image(path, ctx)
   end,
 })

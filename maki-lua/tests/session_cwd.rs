@@ -25,15 +25,28 @@ use tokio::sync::mpsc::unbounded_channel;
 
 const CALL_ID: &str = "session-cwd-test";
 
-fn host_with(registry: &Arc<ToolRegistry>) -> PluginHost {
-    let mut host = PluginHost::new(Arc::clone(registry)).unwrap();
-    host.load_builtins(&PluginsConfig::from_plugins(HashMap::from([
-        ("bash".to_owned(), PluginFileConfig::default()),
-        ("write".to_owned(), PluginFileConfig::default()),
-        ("grep".to_owned(), PluginFileConfig::default()),
-    ])))
-    .unwrap();
-    host
+/// One host (and its registry) for the whole test binary. `from_plugins`
+/// always loads every default builtin, the provider plugins among them, and
+/// a provider plugin registers into a process-wide registry: a second
+/// `load_builtins` in the same process fails with "provider 'synthetic' is
+/// already registered" under plain `cargo test`, which shares one process
+/// across the file's tests (nextest isolates them). The tests share the
+/// host and differ only in the session cwd each context carries.
+fn shared_host() -> (&'static Arc<ToolRegistry>, &'static PluginHost) {
+    static HOST: std::sync::OnceLock<(&'static Arc<ToolRegistry>, &'static PluginHost)> =
+        std::sync::OnceLock::new();
+    *HOST.get_or_init(|| {
+        let registry = Box::leak(Box::new(Arc::new(ToolRegistry::new())));
+        let mut host = PluginHost::new(Arc::clone(registry)).unwrap();
+        host.load_builtins(&PluginsConfig::from_plugins(HashMap::from([
+            ("bash".to_owned(), PluginFileConfig::default()),
+            ("write".to_owned(), PluginFileConfig::default()),
+            ("grep".to_owned(), PluginFileConfig::default()),
+        ])))
+        .unwrap();
+        let host = Box::leak(Box::new(host));
+        (registry, host)
+    })
 }
 
 /// A context whose session cwd is `dir` (never the test process's cwd: the
@@ -69,9 +82,8 @@ fn run(ctx: &ToolContext, tool: &str, input: serde_json::Value) -> Result<String
 #[test]
 fn write_resolves_a_relative_path_against_the_session_cwd() {
     let session = tempfile::tempdir().unwrap();
-    let reg = Arc::new(ToolRegistry::new());
-    let _host = host_with(&reg);
-    let ctx = ctx_with_session_cwd(&reg, session.path());
+    let (reg, _host) = shared_host();
+    let ctx = ctx_with_session_cwd(reg, session.path());
 
     let out = run(&ctx, "write", json!({ "path": "rel.txt", "content": "hi" }))
         .expect("write inside the session cwd must succeed");
@@ -96,9 +108,8 @@ fn write_resolves_a_relative_path_against_the_session_cwd() {
 #[test]
 fn bash_runs_in_the_session_cwd() {
     let session = tempfile::tempdir().unwrap();
-    let reg = Arc::new(ToolRegistry::new());
-    let _host = host_with(&reg);
-    let ctx = ctx_with_session_cwd(&reg, session.path());
+    let (reg, _host) = shared_host();
+    let ctx = ctx_with_session_cwd(reg, session.path());
 
     let out = run(&ctx, "bash", json!({ "command": "pwd" })).expect("pwd must run");
     assert!(
@@ -113,9 +124,8 @@ fn bash_runs_in_the_session_cwd() {
 fn grep_defaults_to_the_session_cwd() {
     let session = tempfile::tempdir().unwrap();
     fs::write(session.path().join("needle.txt"), "unfindable-marker").unwrap();
-    let reg = Arc::new(ToolRegistry::new());
-    let _host = host_with(&reg);
-    let ctx = ctx_with_session_cwd(&reg, session.path());
+    let (reg, _host) = shared_host();
+    let ctx = ctx_with_session_cwd(reg, session.path());
 
     let out = run(&ctx, "grep", json!({ "pattern": "unfindable-marker" })).expect("grep must run");
     assert!(
@@ -129,9 +139,8 @@ fn grep_defaults_to_the_session_cwd() {
 /// and nothing moves.
 #[test]
 fn with_no_session_cwd_the_process_cwd_stays() {
-    let reg = Arc::new(ToolRegistry::new());
-    let _host = host_with(&reg);
-    let ctx = ctx_with_session_cwd(&reg, &std::env::current_dir().unwrap());
+    let (reg, _host) = shared_host();
+    let ctx = ctx_with_session_cwd(reg, &std::env::current_dir().unwrap());
 
     let out = run(&ctx, "bash", json!({ "command": "pwd" })).expect("pwd must run");
     let process_cwd = std::env::current_dir().unwrap();
@@ -155,9 +164,8 @@ fn with_no_session_cwd_the_process_cwd_stays() {
 fn edit_shows_the_file_in_the_session_cwd_spelling() {
     let session = tempfile::tempdir().unwrap();
     fs::write(session.path().join("note.txt"), "alpha\n").unwrap();
-    let reg = Arc::new(ToolRegistry::new());
-    let _host = host_with(&reg);
-    let ctx = ctx_with_session_cwd(&reg, session.path());
+    let (reg, _host) = shared_host();
+    let ctx = ctx_with_session_cwd(reg, session.path());
 
     let absolute = session.path().join("note.txt");
     let done = runtime().block_on(tool_dispatch::run(
@@ -190,9 +198,8 @@ fn edit_shows_the_file_in_the_session_cwd_spelling() {
 #[test]
 fn tool_headers_spell_the_path_with_the_session_cwd() {
     let session = tempfile::tempdir().unwrap();
-    let reg = Arc::new(ToolRegistry::new());
-    let _host = host_with(&reg);
-    let mut ctx = ctx_with_session_cwd(&reg, session.path());
+    let (reg, _host) = shared_host();
+    let mut ctx = ctx_with_session_cwd(reg, session.path());
     let (events_tx, mut events) = unbounded_channel();
     ctx.event_tx = EventSender::new(events_tx, 0);
 
@@ -241,9 +248,8 @@ fn snapshot_discovery_roots_at_the_session_cwd() {
         .unwrap();
     assert!(initialized.success());
     fs::write(session.path().join("note.txt"), "alpha\n").unwrap();
-    let reg = Arc::new(ToolRegistry::new());
-    let _host = host_with(&reg);
-    let ctx = ctx_with_session_cwd(&reg, session.path());
+    let (reg, _host) = shared_host();
+    let ctx = ctx_with_session_cwd(reg, session.path());
     ctx.file_access.begin_snapshot_turn(SESSION, 0);
 
     let out = run(&ctx, "write", json!({ "path": "rel.txt", "content": "hi" }))

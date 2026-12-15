@@ -260,9 +260,9 @@ maki.api.register_tool({
     },
   },
 
-  header = function(input)
+  header = function(input, ctx)
     local buf = maki.ui.buf()
-    local s = shorten_path(input.path or "")
+    local s = shorten_path(input.path or "", ctx and ctx:cwd() or nil)
     local start = input.offset or 1
     if start > 0 and input.limit and input.limit > 0 then
       s = s .. ":" .. start .. "-" .. (start + input.limit - 1)
