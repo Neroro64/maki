@@ -540,7 +540,9 @@ impl InteractiveHandle {
 }
 
 pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle, SessionEvents) {
-    let vars = template::env_vars();
+    // One source for the `{environment}` block and the instruction files:
+    // the session cwd (`initial_wd`), never a second read of the process cwd.
+    let vars = template::env_vars(Some(&params.initial_wd));
     let cwd = vars.apply("{cwd}").into_owned();
     let config = params.config.instructions.clone();
     let instructions = blocking(move || agent::load_instructions(&cwd, &config)).await;

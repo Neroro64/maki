@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::env;
+use std::path::Path;
 
 use jiff::ZonedDateTime;
 
@@ -9,11 +10,17 @@ const ENVIRONMENT: &str =
     "Environment:\n- Working directory: {cwd}\n- Platform: {platform}\n- Date: {date}";
 
 /// `{environment}` goes first, so the placeholders it brings in are filled by
-/// the vars after it.
-pub fn env_vars() -> Vars {
-    let cwd = env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| ".".into());
+/// the vars after it. `session_cwd` is the working directory the model is
+/// told about: the session's cwd when the session has one (`initial_wd` -
+/// fix-ledger-workspace #145, requirement 9), the process cwd otherwise, as
+/// the CLI's prompt print and every host that never moves still states.
+pub fn env_vars(session_cwd: Option<&Path>) -> Vars {
+    let cwd = match session_cwd {
+        Some(cwd) => cwd.to_string_lossy().into_owned(),
+        None => env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".into()),
+    };
     let date = ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
     Vars::new()
         .set("{environment}", ENVIRONMENT)
@@ -79,14 +86,14 @@ mod tests {
 
     #[test]
     fn env_vars_includes_date() {
-        let vars = env_vars();
+        let vars = env_vars(None);
         let result = vars.apply("{date}");
         assert_ne!(result.as_ref(), "{date}");
     }
 
     #[test]
     fn environment_is_filled_in_whole() {
-        let environment = env_vars().apply("{environment}").into_owned();
+        let environment = env_vars(None).apply("{environment}").into_owned();
         assert!(environment.starts_with("Environment:"), "{environment}");
         assert!(!environment.contains('{'), "{environment}");
     }

@@ -664,7 +664,9 @@ async fn system_prompt(
         other => return Ok(err_pair(format!("unknown prompt_id: {other}"))),
     };
 
-    let vars = maki_agent::template::env_vars();
+    // The subagent prompt states the session cwd as its working directory and
+    // loads its instruction files from there (fix-ledger-workspace #145).
+    let vars = maki_agent::template::env_vars(Some(agent.session_cwd()));
     let instructions_val: LuaValue = opts.get("instructions")?;
     let instructions = match instructions_val {
         LuaValue::Boolean(true) => {
@@ -774,7 +776,9 @@ async fn tools(
     };
     let filter = config_filter(base, &agent, model);
 
-    let vars = maki_agent::template::env_vars();
+    // The subagent prompt states the session cwd as its working directory and
+    // loads its instruction files from there (fix-ledger-workspace #145).
+    let vars = maki_agent::template::env_vars(Some(agent.session_cwd()));
     let ctx_desc = DescriptionContext {
         filter: &filter,
         audience,

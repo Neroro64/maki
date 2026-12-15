@@ -237,7 +237,9 @@ impl AgentLoop {
     /// would leave the session on screen with nothing to serve it.
     async fn initialize(&mut self) -> bool {
         let teardown = self.cancels.teardown().clone();
-        self.vars = template::env_vars();
+        // The TUI's session cwd is the process cwd (only :cd moves, which
+        // chdirs) - requirement 3, the process cwd stays the source here.
+        self.vars = template::env_vars(None);
         self.reload_instructions().await;
         if teardown.is_cancelled() {
             return false;
@@ -260,7 +262,7 @@ impl AgentLoop {
     /// keeps, not a near copy that costs it the cache.
     async fn context_builder(&mut self) -> (RunContextBuilder, Arc<ResolvedPrompts>) {
         let old_cwd = self.vars.apply("{cwd}").into_owned();
-        self.vars = template::env_vars();
+        self.vars = template::env_vars(None);
         if *self.vars.apply("{cwd}") != old_cwd {
             self.reload_instructions().await;
         }

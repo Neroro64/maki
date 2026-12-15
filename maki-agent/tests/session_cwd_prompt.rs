@@ -22,7 +22,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::FutureExt;
 use maki_agent::headless::{BackgroundMode, InteractiveParams, spawn_interactive};
 use maki_agent::session::Resumed;
 use maki_agent::types::AgentEvent;
