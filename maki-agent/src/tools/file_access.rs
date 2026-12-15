@@ -61,7 +61,7 @@ pub(super) struct ReadState {
 pub struct FileAccess {
     pub(super) reads: Mutex<ReadState>,
     pub(super) locks: Arc<FileLocks>,
-    pub(super) snapshots: Arc<Mutex<SnapshotState>>,
+    pub(super) snapshots: Arc<Mutex<Option<SnapshotState>>>,
     pub(super) mutation_gate: Arc<RwLock<()>>,
     pub(super) generation: Arc<AtomicU64>,
     pub(super) observed_generation: u64,

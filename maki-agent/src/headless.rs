@@ -590,6 +590,12 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
 
     let session_ref_clone = session_ref.clone();
     let task_permissions = Arc::clone(&permissions);
+    let checkpoint = params
+        .resumed
+        .session
+        .as_ref()
+        .and_then(|s| s.meta.checkpoint)
+        .unwrap_or(params.config.checkpoint);
     let initial_notes = params
         .resumed
         .session
@@ -643,6 +649,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         let file_access = seed
             .as_ref()
             .map_or_else(FileAccess::fresh, |seed| Arc::clone(&seed.file_access));
+        file_access.set_snapshots_enabled(checkpoint);
         let mut inputs = Inputs {
             host: input_rx,
             modes: mode_rx,

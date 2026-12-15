@@ -283,10 +283,14 @@ While the popup is up it takes these keys, so `Tab` inserts a row rather than to
 ## Rewinding chat and code
 
 Press `Esc` twice while idle to select an earlier prompt. `Enter` restores chat
-and code. `Tab` restores chat only. The selected prompt returns to the input
-for revision.
+and, with checkpoints enabled, code. `Tab` restores chat only. The selected
+prompt returns to the input for revision.
 
-Before a file-writing or shell tool runs, Maki saves the working tree under
+Checkpoints are off by default. Use `/checkpoint` to toggle them for the current
+session or set `checkpoint = true` under `[agent]` in your configuration.
+
+In Git projects with checkpoints enabled, Maki saves the working tree before
+the first file-writing or shell tool of each turn under
 `refs/maki/snapshots/<session-id>/<turn-id>` in the project repository. These
 commits do not move `HEAD` or enter branch history. A full rewind restores the
 original Git index as well as file contents, preserving staged changes and
@@ -295,7 +299,7 @@ prunes later snapshot refs. It does not run a blanket `git clean`.
 
 Restoration waits for active file mutations. Tasks from the discarded timeline
 cannot write afterward. A failed restoration leaves the chat unchanged. Outside
-a Git repository, filesystem rewind requires the existing checkpoint option.
+a Git repository, Maki saves checkpoints at turn end.
 
 
 ## When the window fills

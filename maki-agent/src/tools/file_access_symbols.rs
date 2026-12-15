@@ -280,16 +280,29 @@ impl FileAccess {
         if result.is_some() {
             self.generation.fetch_add(1, Ordering::AcqRel);
             self.symbols.clear();
-            *self.snapshots.lock().unwrap() = SnapshotState::default();
+            if let Some(state) = self.snapshots.lock().unwrap().as_mut() {
+                *state = SnapshotState::default();
+            }
         }
         Ok(result)
+    }
+
+    pub fn set_snapshots_enabled(&self, enabled: bool) {
+        let mut state = self.snapshots.lock().unwrap();
+        if enabled != state.is_some() {
+            *state = enabled.then(SnapshotState::default);
+        }
     }
 
     pub fn begin_snapshot_turn(&self, session: &str, turn: usize) {
         if self.observed_generation != self.generation.load(Ordering::Acquire) {
             return;
         }
-        *self.snapshots.lock().unwrap() = SnapshotState {
+        let mut snapshots = self.snapshots.lock().unwrap();
+        let Some(state) = snapshots.as_mut() else {
+            return;
+        };
+        *state = SnapshotState {
             session: session.to_owned(),
             turn,
             captured: false,
@@ -299,11 +312,16 @@ impl FileAccess {
 
     pub fn needs_snapshot(&self) -> bool {
         let state = self.snapshots.lock().unwrap();
-        !state.session.is_empty() && !state.captured
+        state
+            .as_ref()
+            .is_some_and(|state| !state.session.is_empty() && !state.captured)
     }
 
     pub fn prepare_snapshot(&self) -> Result<(), String> {
-        let mut state = self.snapshots.lock().unwrap();
+        let mut snapshots = self.snapshots.lock().unwrap();
+        let Some(state) = snapshots.as_mut() else {
+            return Ok(());
+        };
         if state.session.is_empty() {
             return Ok(());
         }
@@ -320,11 +338,11 @@ impl FileAccess {
     }
 
     pub fn record_snapshot_creations(&self) -> Result<(), String> {
-        let state = self.snapshots.lock().unwrap();
-        if state.session.is_empty() || !state.captured {
-            return Ok(());
-        }
-        if let Some(snapshots) = &state.repository {
+        let snapshots = self.snapshots.lock().unwrap();
+        if let Some(state) = snapshots.as_ref()
+            && state.captured
+            && let Some(snapshots) = &state.repository
+        {
             snapshots
                 .record_created(state.turn)
                 .map_err(|e| e.to_string())?;

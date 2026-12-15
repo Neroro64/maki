@@ -128,6 +128,9 @@ impl App {
     pub(super) fn toggle_checkpoint(&mut self) {
         let enabled = !self.checkpoint_enabled();
         self.state.session_mut().meta.checkpoint = Some(enabled);
+        if let Some(access) = &self.file_access {
+            access.set_snapshots_enabled(enabled);
+        }
         self.checkpoint_now();
         self.flash((if enabled { FLASH_ON } else { FLASH_OFF }).to_owned());
         if enabled {

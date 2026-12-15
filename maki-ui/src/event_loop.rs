@@ -480,6 +480,10 @@ struct SessionRuntime {
     slot: Arc<ArcSwap<ModelSlot>>,
 }
 
+fn can_replace_after_fork(app: &App) -> bool {
+    SessionStatus::of(app) == SessionStatus::Idle && app.shell.active_ids().is_empty()
+}
+
 impl SessionRuntime {
     fn id(&self) -> MakiId {
         self.app.state.session.id
@@ -2540,8 +2544,19 @@ impl<'t> EventLoop<'t> {
     /// already built.
     fn open_fork(&mut self, idx: usize, open: OpenSession) {
         let slot = self.sessions[idx].slot.load_full();
-        let fork = self.push_runtime(self.ctx.spawn_runtime(open, slot));
-        self.set_focused(fork);
+        let mut fork = self.ctx.spawn_runtime(open, slot);
+        let source = &mut self.sessions[idx];
+        if idx == self.focused && can_replace_after_fork(&source.app) {
+            source.app.hand_typeahead_to(&mut fork.app);
+            self.ctx
+                .lua_event_handle
+                .end_session(source.id(), SessionEndReason::Load);
+            source.handles.cancel_all();
+            *source = fork;
+        } else {
+            let fork = self.push_runtime(fork);
+            self.set_focused(fork);
+        }
         let id = self.sessions[self.focused].id();
         maki_otel::emit::session_started(maki_otel::emit::START_FRESH, Some(&id.to_string()));
         self.focused_app()
@@ -3065,6 +3080,17 @@ mod tests {
     const OTHER_TOOL: &str = "write";
     const USER_TEXT: &str = "hello";
     const SHELL_RESULT: &str = "command finished";
+
+    #[test]
+    fn fork_replaces_only_an_idle_source() {
+        let mut app = test_app();
+        assert!(can_replace_after_fork(&app));
+        let id = app.shell.reserve_id();
+        assert!(!can_replace_after_fork(&app));
+        app.shell.release_id(&id);
+        assert!(can_replace_after_fork(&app));
+        assert!(!can_replace_after_fork(&streaming_app()));
+    }
 
     fn done_event() -> AgentEvent {
         AgentEvent::Done {

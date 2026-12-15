@@ -1544,7 +1544,7 @@ pub struct AgentConfig {
 
     #[config(
         default = false,
-        desc = "Save turn-end filesystem checkpoints outside Git repositories; Git projects use hidden per-turn snapshot refs automatically"
+        desc = "Save filesystem checkpoints for rewind. Git projects use hidden per-turn snapshot refs"
     )]
     pub checkpoint: bool,
 

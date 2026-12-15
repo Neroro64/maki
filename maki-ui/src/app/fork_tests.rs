@@ -12,6 +12,7 @@ use crate::components::{Action, ExitRequest, Overlay, Status, key};
 use crate::repaint::Cadence;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use maki_agent::command::{CommandScope, CustomCommand};
+use maki_agent::tools::FileAccess;
 use maki_agent::{AgentEvent, McpSnapshotReader, SharedBuf, TurnCompleteEvent};
 use maki_config::PluginsConfig;
 use maki_lua::test_support::wait_next;
@@ -198,18 +199,28 @@ fn orchestrate_off_sends_messages_untouched() {
 #[test]
 fn checkpoint_command_records_the_toggle_in_meta() {
     let mut app = test_app();
+    let access = FileAccess::fresh();
+    app.file_access = Some(Arc::clone(&access));
+    let session = app.state.session.id.to_string();
+    access.begin_snapshot_turn(&session, 0);
+    assert!(!access.needs_snapshot());
     app.checkpoint();
     assert_eq!(app.state.session.meta.checkpoint, None);
 
     app.execute_command(cmd("/checkpoint"), 0);
     app.checkpoint();
     assert_eq!(app.state.session.meta.checkpoint, Some(true));
+    access.begin_snapshot_turn(&session, 1);
+    assert!(access.needs_snapshot());
     let flash = app.status_bar.flash_text().unwrap();
     assert!(flash.contains("on"), "flash={flash:?}");
 
     app.execute_command(cmd("/checkpoint"), 0);
     app.checkpoint();
     assert_eq!(app.state.session.meta.checkpoint, Some(false));
+    assert!(!access.needs_snapshot());
+    access.begin_snapshot_turn(&session, 2);
+    assert!(!access.needs_snapshot());
     let flash = app.status_bar.flash_text().unwrap();
     assert!(flash.contains("off"), "flash={flash:?}");
 }

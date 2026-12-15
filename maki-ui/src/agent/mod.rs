@@ -139,6 +139,9 @@ impl AgentHandles {
             .mailbox
             .seed()
             .map(|seed| Arc::clone(&seed.file_access));
+        if let Some(access) = &app.file_access {
+            access.set_snapshots_enabled(app.checkpoint_enabled());
+        }
         app.queue.set_shared(self.queue.clone());
         let restore_tx =
             maki_agent::EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID);

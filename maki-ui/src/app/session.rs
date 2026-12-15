@@ -656,9 +656,7 @@ impl App {
         vec![Action::RestartAgent(self.install_local_history())]
     }
 
-    /// `/fork` copies the session under a fresh id. The event loop opens the
-    /// copy as a session of its own and focuses it, so this one keeps running
-    /// in the background, untouched.
+    /// `/fork` copies the session under a fresh id.
     pub(super) fn fork_session(&mut self) -> Vec<Action> {
         self.fork_session_with(|_| {})
     }
@@ -734,6 +732,9 @@ impl App {
     /// to bring back. Every other task keeps its tab as it was, ending and
     /// all, and its receipt row in the rebuilt main chat keeps its badge.
     pub(super) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+        if !self.checkpoint_enabled() {
+            return self.rewind_chat_to(entry);
+        }
         let result = self
             .file_access
             .as_ref()
