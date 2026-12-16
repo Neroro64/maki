@@ -48,7 +48,7 @@ notify-rust = { workspace = true }
 arboard = { workspace = true, features = ["wayland-data-control"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["termios"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }

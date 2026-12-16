@@ -41,6 +41,7 @@ mod input;
 mod present;
 mod terminal;
 mod terminal_image;
+pub use terminal::run_terminal_recovery;
 
 use std::time::Instant;
 

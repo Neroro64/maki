@@ -651,7 +651,7 @@ impl InputBox {
         let mut matches = Vec::new();
         for index in (0..self.history.len()).rev() {
             if let Some(entry) = self.history.get(index)
-                && entry.to_lowercase().starts_with(&needle)
+                && starts_with_lowercase(entry, &needle)
                 && seen.insert(entry)
             {
                 matches.push(index);
@@ -965,6 +965,14 @@ fn random_placeholder_hint() -> &'static str {
     PLACEHOLDER_SUGGESTIONS[idx]
 }
 
+fn starts_with_lowercase(entry: &str, needle: &str) -> bool {
+    let head = &entry.as_bytes()[..entry.len().min(needle.len())];
+    if head.is_ascii() {
+        return head.eq_ignore_ascii_case(needle.as_bytes());
+    }
+    entry.to_lowercase().starts_with(needle)
+}
+
 const fn effective_width(content_width: usize) -> usize {
     content_width.saturating_sub(PREFIX_WIDTH as usize)
 }
@@ -1218,6 +1226,19 @@ mod tests {
         assert_eq!(input.buffer.value(), "/skill:test unit tests");
         assert!(input.history_down());
         assert_eq!(input.buffer.value(), "/skill");
+    }
+
+    #[test_case("/review HEAD", "/Review", true ; "ascii_case_insensitive")]
+    #[test_case("/review", "/rev", true ; "ascii_prefix_of_longer_entry")]
+    #[test_case("/rev", "/review x", false ; "prefix_longer_than_entry")]
+    #[test_case("keys", "\u{212A}ey", true ; "unicode_prefix_lowercases_to_ascii")]
+    #[test_case("ÉCOLE", "école", true ; "unicode_case_insensitive")]
+    #[test_case("école", "ecole", false ; "unicode_not_ascii_folded")]
+    fn starts_with_ignore_case_matches(entry: &str, prefix: &str, expected: bool) {
+        assert_eq!(
+            starts_with_lowercase(entry, &prefix.to_lowercase()),
+            expected
+        );
     }
 
     #[test]

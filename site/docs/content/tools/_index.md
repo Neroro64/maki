@@ -219,7 +219,8 @@ Control the desktop: mouse, keyboard, screenshots, clipboard.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `action` | string | yes |  | One of: screenshot, mouse, keyboard, position, display, clipboard |
+| `action` | string | yes |  | One of: screenshot, mouse, keyboard, position, display, clipboard, batch |
+| `actions` | array | no |  | batch: ordered steps using the same action fields |
 | `amount` | integer | no | 3 | mouse scroll: clicks |
 | `axis` | string | no | vertical | mouse scroll: vertical \| horizontal |
 | `button` | string | no | left | mouse: left \| right \| middle |

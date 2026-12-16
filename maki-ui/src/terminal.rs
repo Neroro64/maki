@@ -1,3 +1,8 @@
+mod native;
+mod recovery;
+
+use recovery::Recovery;
+pub use recovery::run_terminal_recovery;
 use shell_words::split;
 use std::env;
 use std::io::{Write, stdout};
@@ -59,7 +64,9 @@ static CAPS: LazyLock<TerminalCaps> = LazyLock::new(|| {
     TerminalCaps::from_env(|key| env::var_os(key).map(|value| value.to_string_lossy().into()))
 });
 
-pub(crate) struct TerminalGuard;
+pub(crate) struct TerminalGuard {
+    recovery: Option<Recovery>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TerminalMux {
@@ -531,7 +538,13 @@ impl TerminalMux {
 
 impl TerminalGuard {
     pub(crate) fn init(max_log_bytes: u64) -> Result<(Self, ratatui::DefaultTerminal)> {
+        let recovery = Recovery::start()
+            .map_err(|error| {
+                tracing::warn!(%error, "terminal crash recovery unavailable");
+            })
+            .ok();
         let terminal = ratatui::init();
+        let guard = Self { recovery };
         // Runs before the restore hook ratatui::init just chained, so its
         // errors and the panic message reach the screen.
         let restore_hook = panic::take_hook();
@@ -548,7 +561,7 @@ impl TerminalGuard {
         enable_focus_change();
         push_keyboard_enhancement();
         stderr::mute(max_log_bytes);
-        Ok((Self, terminal))
+        Ok((guard, terminal))
     }
 }
 
@@ -560,6 +573,9 @@ impl Drop for TerminalGuard {
         ratatui::restore();
         #[cfg(windows)]
         flush_console_input();
+        if let Some(recovery) = self.recovery.take() {
+            recovery.disarm();
+        }
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "terminal restored"

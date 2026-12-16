@@ -299,35 +299,15 @@ pub fn format_compaction_manifest(outputs_dir: &Path) -> Option<String> {
     if entries.is_empty() {
         return None;
     }
-    let rows: Vec<String> = entries
-        .iter()
-        .map(|entry| {
-            format!(
-                "- {} ({}, {}, {} lines, {})",
-                entry.id,
-                entry.tool,
-                human_bytes(entry.bytes),
-                entry.lines,
-                entry.kind.label()
-            )
-        })
-        .collect();
     let frame_bytes = COMPACTION_MANIFEST_HEADER.len() + COMPACTION_MANIFEST_FOOTER.len() + 2;
-    let mut kept = kept_rows(&rows, MAX_COMPACTION_MANIFEST_BYTES - frame_bytes);
-    if kept < rows.len() {
-        let note_bytes = omitted_note(rows.len()).len() + 1;
-        kept = kept_rows(
-            &rows,
-            MAX_COMPACTION_MANIFEST_BYTES - frame_bytes - note_bytes,
-        );
-    }
-    let omitted = rows.len() - kept;
+    let kept = kept_rows(&entries, MAX_COMPACTION_MANIFEST_BYTES - frame_bytes);
+    let omitted = entries.len() - kept.len();
     let mut out = COMPACTION_MANIFEST_HEADER.to_string();
     if omitted > 0 {
         out.push('\n');
         out.push_str(&omitted_note(omitted));
     }
-    for row in &rows[omitted..] {
+    for row in kept.iter().rev() {
         out.push('\n');
         out.push_str(row);
     }
@@ -336,15 +316,31 @@ pub fn format_compaction_manifest(outputs_dir: &Path) -> Option<String> {
     Some(out)
 }
 
-fn kept_rows(rows: &[String], budget: usize) -> usize {
+fn kept_rows(entries: &[ManifestEntry], budget: usize) -> Vec<String> {
     let mut used = 0;
-    rows.iter()
-        .rev()
-        .take_while(|row| {
-            used += row.len() + 1;
-            used <= budget
-        })
-        .count()
+    let mut rows = Vec::<String>::new();
+    for entry in entries.iter().rev() {
+        let row = format!(
+            "- {} ({}, {}, {} lines, {})",
+            entry.id,
+            entry.tool,
+            human_bytes(entry.bytes),
+            entry.lines,
+            entry.kind.label()
+        );
+        if used + row.len() + 1 > budget {
+            used += omitted_note(entries.len()).len() + 1;
+            while used > budget
+                && let Some(oldest) = rows.pop()
+            {
+                used -= oldest.len() + 1;
+            }
+            break;
+        }
+        used += row.len() + 1;
+        rows.push(row);
+    }
+    rows
 }
 
 fn omitted_note(omitted: usize) -> String {

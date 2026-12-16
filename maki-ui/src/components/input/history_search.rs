@@ -193,7 +193,7 @@ impl InputBox {
             if self
                 .history
                 .get(i)
-                .is_some_and(|entry| entry.to_lowercase().contains(&needle))
+                .is_some_and(|entry| needle.is_empty() || entry.to_lowercase().contains(&needle))
             {
                 search.matches.push(i);
             }

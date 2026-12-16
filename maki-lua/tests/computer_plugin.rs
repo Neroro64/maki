@@ -12,7 +12,32 @@ use test_case::test_case;
 const COMPUTER_PLUGIN_SRC: &str = include_str!("../../plugins/computer/init.lua");
 
 const BAD_ACTION: &str =
-    "error: action must be one of screenshot, mouse, keyboard, position, display, clipboard";
+    "error: action must be one of screenshot, mouse, keyboard, position, display, clipboard, batch";
+const BATCH_ERROR_PREFIX: &str = "error: batch";
+const BATCH_STEP_FAILURE: &str = "error: batch step 2: denied";
+const BATCH_SCREENSHOT_CAPTION: &str = "saved screen.png (2048x2048, origin -1024,0), preview 1x1";
+const DESKTOP_MOCKS: &str = r#"
+local computer_log = {}
+local function record(entry) computer_log[#computer_log + 1] = entry end
+maki.computer.mouse = function(o)
+  record("mouse:" .. o.action .. ":" .. tostring(o.x) .. ":" .. tostring(o.y))
+  if o.x == 999 then return nil, "denied" end
+  return {}
+end
+maki.computer.keyboard = function(o)
+  record("key:" .. (o.key or o.text))
+  return {}
+end
+maki.computer.position = function()
+  return { x = table.concat(computer_log, "|"), y = 0 }
+end
+maki.computer.screenshot = function(opts)
+  assert(opts.preview)
+  local png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+  local image = assert(maki.image.decode(maki.base64.decode(png)))
+  return { path = "screen.png", width = 2048, height = 2048, x = -1024, y = 0, image = image }
+end
+"#;
 const DRAG_POINT_COUNT_ERROR: &str = "error: mouse drag needs 2 to 128 points";
 const DRAG_INTEGER_ERROR: &str = "error: mouse drag points need integer x and y";
 const DRAG_TOP_LEVEL_ERROR: &str = "error: mouse drag takes points, not x/y";
@@ -25,14 +50,17 @@ fn load_computer_host() -> (Arc<ToolRegistry>, PluginHost) {
     (reg, host)
 }
 
-fn exec(reg: &ToolRegistry, input: Value) -> String {
+fn execute(reg: &ToolRegistry, input: Value) -> Result<ToolOutput, String> {
     let entry = reg
         .get("computer")
         .unwrap_or_else(|| panic!("tool computer not registered"));
     let inv = entry.tool.parse(&input).expect("parse failed");
     let ctx = stub_ctx(&AgentMode::Build);
-    let res = runtime().block_on(async { inv.execute(&ctx).await }).output;
-    match res {
+    runtime().block_on(async { inv.execute(&ctx).await }).output
+}
+
+fn exec(reg: &ToolRegistry, input: Value) -> String {
+    match execute(reg, input) {
         Ok(ToolOutput::Plain(s) | ToolOutput::Markdown(s)) => s.text,
         Ok(other) => panic!("unexpected output: {other:?}"),
         Err(e) => e,
@@ -97,6 +125,135 @@ fn computer_rejects_unknown_action() {
     let (reg, _host) = load_computer_host();
     let out = exec(&reg, json!({ "action": "teleport" }));
     assert_eq!(out, BAD_ACTION);
+}
+
+fn load_desktop_mocks() -> (Arc<ToolRegistry>, PluginHost) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    host.load_source("computer", &format!("{DESKTOP_MOCKS}{COMPUTER_PLUGIN_SRC}"))
+        .unwrap();
+    (reg, host)
+}
+
+fn recorded_steps(reg: &ToolRegistry) -> String {
+    exec(reg, json!({ "action": "position" }))
+        .strip_suffix(",0")
+        .expect("position mock suffix")
+        .to_string()
+}
+
+fn click(x: i64, y: i64) -> Value {
+    json!({ "action": "mouse", "mouse_action": "click", "x": x, "y": y })
+}
+
+fn key(name: &str) -> Value {
+    json!({ "action": "keyboard", "key": name })
+}
+
+fn batch(actions: Vec<Value>) -> Value {
+    json!({ "action": "batch", "actions": actions })
+}
+
+fn clicks(count: i64) -> Vec<Value> {
+    (0..count).map(|i| click(i, i)).collect()
+}
+
+#[test]
+fn batch_runs_mouse_and_keyboard_steps_in_order() {
+    let (reg, _host) = load_desktop_mocks();
+    let out = exec(
+        &reg,
+        batch(vec![click(1, 2), key("enter"), click(3, 4), click(5, 6)]),
+    );
+    assert_eq!(out, "ok (4 steps)");
+    assert_eq!(
+        recorded_steps(&reg),
+        "mouse:click:1:2|key:enter|mouse:click:3:4|mouse:click:5:6"
+    );
+}
+
+#[test]
+fn batch_keyboard_text_and_key_steps_run_in_order() {
+    let (reg, _host) = load_desktop_mocks();
+    let out = exec(
+        &reg,
+        batch(vec![
+            key("ctrl+c"),
+            json!({ "action": "keyboard", "text": "hi" }),
+        ]),
+    );
+    assert_eq!(out, "ok (2 steps)");
+    assert_eq!(recorded_steps(&reg), "key:ctrl+c|key:hi");
+}
+
+#[test]
+fn batch_final_screenshot_returns_preview_image() {
+    let (reg, _host) = load_desktop_mocks();
+    let out = execute(
+        &reg,
+        batch(vec![
+            click(1, 2),
+            json!({ "action": "screenshot", "preview": true }),
+        ]),
+    )
+    .unwrap();
+    let ToolOutput::Image { text, .. } = out else {
+        panic!("missing screenshot: {out:?}");
+    };
+    assert_eq!(text, BATCH_SCREENSHOT_CAPTION);
+    assert_eq!(recorded_steps(&reg), "mouse:click:1:2");
+}
+
+#[test]
+fn batch_stops_at_first_failing_step() {
+    let (reg, _host) = load_desktop_mocks();
+    let out = exec(&reg, batch(vec![click(1, 2), click(999, 0), key("enter")]));
+    assert_eq!(out, BATCH_STEP_FAILURE);
+    assert_eq!(recorded_steps(&reg), "mouse:click:1:2|mouse:click:999:0");
+}
+
+#[test]
+fn batch_accepts_exactly_thirty_two_steps() {
+    let (reg, _host) = load_desktop_mocks();
+    assert_eq!(exec(&reg, batch(clicks(32))), "ok (32 steps)");
+}
+
+#[test_case(json!({ "action": "batch" }) ; "missing_actions")]
+#[test_case(batch(vec![]) ; "empty_actions")]
+#[test_case(batch(clicks(33)) ; "over_max_actions")]
+#[test_case(batch(vec![batch(clicks(1))]) ; "nested_batch")]
+#[test_case(batch(vec![json!({ "action": "position" })]) ; "position_step")]
+#[test_case(batch(vec![json!({ "action": "clipboard", "text": "x" })]) ; "clipboard_step")]
+#[test_case(batch(vec![click(1, 2), json!({ "action": "teleport" })]) ; "unknown_step")]
+#[test_case(batch(vec![json!({ "action": "screenshot" }), click(1, 2)]) ; "screenshot_not_last")]
+fn invalid_batches_fail_without_executing(input: Value) {
+    let (reg, _host) = load_desktop_mocks();
+    let out = exec(&reg, input);
+    assert!(out.starts_with(BATCH_ERROR_PREFIX), "{out}");
+    assert_eq!(recorded_steps(&reg), "");
+}
+
+#[test_case(vec![click(1, 2), click(3, 4)], false, &["mouse"], false ; "mouse_without_confirm")]
+#[test_case(vec![click(1, 2), key("enter")], true, &["mouse", "keyboard"], true ; "sensitive_with_confirm")]
+#[test_case(vec![click(1, 2), json!({ "action": "screenshot" })], true, &["mouse", "screenshot"], true ; "screenshot_keeps_order")]
+#[test_case(vec![key("enter"), json!({ "action": "screenshot" })], false, &["keyboard", "screenshot"], false ; "no_confirm_no_prompt")]
+fn batch_scopes_are_unique_in_first_seen_order(
+    actions: Vec<Value>,
+    confirm: bool,
+    expected_scopes: &[&str],
+    expected_force: bool,
+) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let mut options = Map::new();
+    options.insert("confirm_input".into(), json!(confirm));
+    host.load_source_with_opts("computer", COMPUTER_PLUGIN_SRC, options)
+        .unwrap();
+    let entry = reg.get("computer").unwrap();
+    let invocation = entry.tool.parse(&batch(actions)).unwrap();
+    let scopes = runtime().block_on(invocation.permission_scopes()).unwrap();
+    assert_eq!(scopes.scopes, expected_scopes);
+    assert_eq!(scopes.force_prompt, expected_force);
 }
 
 fn drag_points(count: i64) -> Value {

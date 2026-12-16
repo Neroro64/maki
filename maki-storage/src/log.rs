@@ -41,9 +41,10 @@ fn open_append(path: &Path) -> io::Result<File> {
 /// its last words somewhere. Nothing rotates it, so it starts over once it
 /// outgrows `max_bytes`, which only costs messages from sessions long gone.
 pub fn open_stderr_log(dir: &Path, max_bytes: u64) -> io::Result<File> {
-    let file = open_append(&dir.join(STDERR_LOG_FILE_NAME))?;
+    let path = dir.join(STDERR_LOG_FILE_NAME);
+    let file = open_append(&path)?;
     if file.metadata()?.len() > max_bytes {
-        file.set_len(0)?;
+        OpenOptions::new().write(true).truncate(true).open(path)?;
     }
     Ok(file)
 }

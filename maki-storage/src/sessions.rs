@@ -402,19 +402,25 @@ fn copy_outputs(storage: &StateDir, from: MakiId, to: MakiId) -> Result<(), Stor
 /// the fork.
 fn fork_manifest(storage: &StateDir, from: MakiId, to: MakiId) -> Result<(), StorageError> {
     let manifest_path = session_outputs_dir(storage.path(), to).join(OUTPUT_MANIFEST);
-    let Ok(manifest) = fs::read_to_string(&manifest_path) else {
-        return Ok(());
+    let manifest = match fs::read_to_string(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
     };
     let parent = session_data_dir(storage.path(), from);
     let parent = parent.canonicalize().unwrap_or(parent);
     let fork = session_data_dir(storage.path(), to);
     let fork = fork.canonicalize().unwrap_or(fork);
 
-    let rewritten: String = manifest
-        .lines()
-        .map(|line| repoint_entry(line, &parent, &fork).unwrap_or_else(|| line.to_owned()))
-        .map(|line| line + "\n")
-        .collect();
+    let mut rewritten = String::with_capacity(manifest.len());
+    for segment in manifest.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\n', '\r']);
+        match repoint_entry(line, &parent, &fork) {
+            Some(repointed) => rewritten.push_str(&repointed),
+            None => rewritten.push_str(line),
+        }
+        rewritten.push_str(&segment[line.len()..]);
+    }
     if rewritten != manifest {
         atomic_write(&manifest_path, rewritten.as_bytes())?;
     }
@@ -2922,7 +2928,6 @@ mod tests {
     use super::StoredFrame;
     use super::StoredThinking;
     use super::ThinkingParseError;
-    #[cfg(unix)]
     use super::canonical_key;
     use super::{
         ARCHIVE_DIR, CWD_INDEX_FILE, DATA_DIR, DEFAULT_TITLE, LOG_BLOATED, MAX_APPENDS,
@@ -2933,8 +2938,9 @@ mod tests {
     };
     use super::{
         ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
-        OLDEST_LOG_FORMAT_VERSION, SCAN_CACHE_FILE, Session, SessionClaim, SessionError,
-        SessionLog, SessionMeta, StorageError, StoredWriters, TitleSource, check_log_format,
+        OLDEST_LOG_FORMAT_VERSION, OUTPUT_MANIFEST, SCAN_CACHE_FILE, Session, SessionClaim,
+        SessionError, SessionLog, SessionMeta, StorageError, StoredWriters, TitleSource,
+        check_log_format,
     };
     use crate::StateDir;
     use crate::frame::PromptFacts;
@@ -3495,6 +3501,36 @@ mod tests {
         assert!(forked.tool_outputs().contains_key(TOOL_ID));
         assert_eq!(forked.token_usage, Value::default());
         assert!(forked.usage_by_spec().is_empty());
+    }
+
+    #[test_case("{\"path\":\"/elsewhere/a.log\"}\r\n{\"path\":\"/elsewhere/b.log\"}" ; "crlf_without_final_newline")]
+    #[test_case("{\"path\":\"/elsewhere/a.log\"}\n" ; "lf_with_final_newline")]
+    fn fork_manifest_keeps_unchanged_rows_byte_for_byte(manifest: &str) {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let from = MakiId::generate();
+        let to = MakiId::generate();
+        let manifest_path = session_outputs_dir(storage.path(), to).join(OUTPUT_MANIFEST);
+        fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        fs::write(&manifest_path, manifest).unwrap();
+
+        super::fork_manifest(&storage, from, to).unwrap();
+
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest);
+    }
+
+    #[test]
+    fn fork_manifest_propagates_read_errors() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let from = MakiId::generate();
+        let to = MakiId::generate();
+        let manifest_path = session_outputs_dir(storage.path(), to).join(OUTPUT_MANIFEST);
+        fs::create_dir_all(&manifest_path).unwrap();
+
+        let err = super::fork_manifest(&storage, from, to).unwrap_err();
+
+        assert!(matches!(err, StorageError::Io(_)));
     }
 
     /// A fork runs beside the original, so it leaves the queue to the original
@@ -5040,7 +5076,7 @@ mod tests {
 
         assert_eq!(
             super::recorded_cwds(&state.path().join(SESSIONS_DIR), ALL_RECORDED),
-            vec![SESSION_CWD.to_owned()]
+            [canonical_key(Path::new(SESSION_CWD)).to_string_lossy()]
         );
     }
 
@@ -5069,7 +5105,8 @@ mod tests {
 
         assert_eq!(
             super::recorded_cwds(tmp.path(), LIMIT),
-            vec![NEWEST.to_owned(), NEWER.to_owned(), OLD.to_owned()]
+            [NEWEST, NEWER, OLD]
+                .map(|cwd| canonical_key(Path::new(cwd)).to_string_lossy().into_owned())
         );
     }
 

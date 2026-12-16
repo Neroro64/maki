@@ -1169,6 +1169,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn control_character_paths_are_refused() {
         let dir = tempfile::tempdir().unwrap();

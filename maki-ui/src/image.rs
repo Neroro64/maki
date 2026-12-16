@@ -77,8 +77,12 @@ fn try_parse_image_path_with(
 }
 
 fn unquote_shell_path_with(s: &str, probe: impl Fn(&Path) -> bool) -> Option<String> {
-    if cfg!(windows) {
-        return Some(s.trim_matches('\'').replace("\\ ", " "));
+    #[cfg(windows)]
+    {
+        let native = s.trim_matches(['\'', '"']);
+        if native.get(1..3) == Some(":\\") {
+            return Some(native.replace("\\ ", " "));
+        }
     }
     match shell_words::split(s).as_deref() {
         Ok([path]) => Some(path.clone()),

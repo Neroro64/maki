@@ -308,6 +308,7 @@ mod tests {
     use std::fs;
 
     use maki_config::{InstructionsFileConfig, ProjectOverrideFileConfig};
+    use maki_storage::paths::canonicalize_clean;
     use test_case::test_case;
 
     use super::*;
@@ -482,7 +483,7 @@ mod tests {
     #[test]
     fn load_instructions_project_path_override_wins() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = canonicalize_clean(dir.path());
         fs::write(root.join("AGENTS.md"), "team rules").unwrap();
         fs::write(root.join("AGENTS.local.md"), "my preferences").unwrap();
 
@@ -498,7 +499,7 @@ mod tests {
     #[test]
     fn load_instructions_project_path_matches_the_git_root() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = canonicalize_clean(dir.path());
         fs::create_dir(root.join(".git")).unwrap();
         let sub = root.join("crates").join("a");
         fs::create_dir_all(&sub).unwrap();

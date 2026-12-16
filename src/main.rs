@@ -34,8 +34,14 @@ impl Drop for ExitOnPanic {
     }
 }
 
+fn main() {
+    if !maki_ui::run_terminal_recovery() {
+        run();
+    }
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
     let result = cmd::dispatch(Cli::parse()).await;

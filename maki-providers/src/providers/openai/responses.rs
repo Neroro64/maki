@@ -435,9 +435,12 @@ pub(crate) async fn parse_sse(
 
             "response.in_progress" => {
                 if let Some(pp) = parsed.get("prompt_progress") {
-                    let processed = pp["processed"].as_u64().unwrap_or(0) as u32;
-                    let total = pp["total"].as_u64().unwrap_or(0) as u32;
-                    let cache = pp["cache"].as_u64().unwrap_or(0) as u32;
+                    let counter = |key: &str| {
+                        u32::try_from(pp[key].as_u64().unwrap_or(0)).unwrap_or(u32::MAX)
+                    };
+                    let processed = counter("processed");
+                    let total = counter("total");
+                    let cache = counter("cache");
                     event_tx.send(ProviderEvent::PromptProgress {
                         processed,
                         total,
@@ -1240,6 +1243,30 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":100,\"
             })
             .collect();
         assert_eq!(progress, vec![(100, 1000, 50), (500, 1000, 50)]);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_prompt_progress_saturates_oversized_counters() {
+        let oversized = u64::from(u32::MAX) + 1;
+        let sse = format!(
+            "event: response.in_progress\n\
+             data: {{\"prompt_progress\":{{\"processed\":{oversized},\"total\":{oversized},\"cache\":{oversized}}}}}\n\
+             \n\
+             event: response.completed\n\
+             data: {{\"response\":{{\"status\":\"completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\
+             \n"
+        );
+
+        let (_resp, events) = run_sse(&sse).await;
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            ProviderEvent::PromptProgress {
+                processed: u32::MAX,
+                total: u32::MAX,
+                cache: u32::MAX,
+            }
+        )));
     }
 
     #[tokio::test]
