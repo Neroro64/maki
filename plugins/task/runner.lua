@@ -214,9 +214,16 @@ function Runner.prepare(input, ctx)
     }
   end
   local message = input.prompt
+  local files
   if input.ledger then
-    message = "Task ledger: " .. input.ledger
-      .. "\nRead this task record and the run's plan.md and notes.md before working. Follow its ownership, dependencies and verification owner. Update only your task record with findings, changed invariants, blockers and retained command-result paths. If read-only, return that handoff for the manager to record.\n\n"
+    local run = input.ledger:gsub("\\", "/"):match("^(.+)/tasks/[^/]+%.md$")
+    if run then
+      files = { run .. "/plan.md", run .. "/notes.md", input.ledger }
+    end
+    local instruction = files and "Use the attached ledger files. Read any missing or truncated sections of this task record and the run's plan.md and notes.md before working."
+      or "Read this task record and the run's plan.md and notes.md before working."
+    message = "Task ledger: " .. input.ledger .. "\n" .. instruction
+      .. " Follow its ownership, dependencies and verification owner. Update only your task record with findings, changed invariants, blockers and retained command-result paths. If read-only, return that handoff for the manager to record.\n\n"
       .. message
   end
 
@@ -231,6 +238,7 @@ function Runner.prepare(input, ctx)
       name = input.description,
       thinking = input.thinking,
     },
+    files = files,
     message = message .. (validator and STRUCTURED_OUTPUT_PROMPT_SUFFIX or ""),
     capture = capture,
     -- The user may have made the assignment long ago and logged out of its
@@ -244,7 +252,12 @@ end
 function Runner.run(sess, prepared, card)
   local prompt_opts = Runner.live and { view = card, lines = Runner.live_lines } or nil
   local capture = prepared.capture
-  local result, err = sess:prompt(prepared.message, prompt_opts)
+  local first = prompt_opts
+  if prepared.files then
+    first = prompt_opts and table.clone(prompt_opts) or {}
+    first.files = prepared.files
+  end
+  local result, err = sess:prompt(prepared.message, first)
   local retries = 0
   while not err and retries < MAX_NUDGES do
     if capture and not capture.value then

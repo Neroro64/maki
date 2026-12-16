@@ -5,7 +5,7 @@
 mod common;
 
 use std::iter;
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -14,7 +14,7 @@ use common::{
     request_move, wait_live_buf, wait_movable,
 };
 use maki_agent::tools::test_support::stub_ctx;
-use maki_agent::tools::{ToolContext, ToolRegistry};
+use maki_agent::tools::{READ_TOOL_NAME, ToolContext, ToolRegistry};
 use maki_agent::{
     AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
     ToolDoneEvent, ToolOutput,
@@ -1111,6 +1111,7 @@ fn the_card_of_a_running_task_shows_the_header_its_tool_drew() {
 enum Turn {
     Call(ContentBlock),
     Answer(&'static str),
+    Capture(SyncSender<Vec<Message>>),
     Fault(&'static str),
 }
 
@@ -1120,7 +1121,7 @@ impl Provider for Scripted {
     fn stream_message<'a>(
         &'a self,
         _: &'a Model,
-        _: &'a [Message],
+        messages: &'a [Message],
         _: &'a str,
         _: &'a Value,
         _: &'a UnboundedSender<ProviderEvent>,
@@ -1135,6 +1136,15 @@ impl Provider for Scripted {
                     vec![ContentBlock::Text { text: text.into() }],
                     StopReason::EndTurn,
                 ),
+                Turn::Capture(tx) => {
+                    tx.send(messages.to_vec()).unwrap();
+                    (
+                        vec![ContentBlock::Text {
+                            text: LIVE_ANSWER.into(),
+                        }],
+                        StopReason::EndTurn,
+                    )
+                }
                 Turn::Fault(why) => {
                     return Err(AgentError::Tool {
                         tool: FAULT_TOOL.into(),
@@ -1157,6 +1167,53 @@ impl Provider for Scripted {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+const TASK_LEDGER: &str = ".maki/orchestrate/run/tasks/A.md";
+
+#[test_case::test_case(TASK_LEDGER, true, true ; "shared_files_before_task_brief")]
+#[test_case::test_case(TASK_LEDGER, false, false ; "disabled_read_stays_disabled")]
+#[test_case::test_case("custom.md", true, false ; "unrecognized_ledger_keeps_the_read_instruction")]
+fn ledger_in_first_request(ledger: &str, read_enabled: bool, preload: bool) {
+    const READ: &str = r#"
+        maki.api.register_tool({
+          name = "read",
+          description = "read test fixture",
+          schema = { type = "object", properties = { path = { type = "string" }, limit = { type = "integer" } } },
+          handler = function(input, ctx) return ctx:audience() .. ":" .. input.path end,
+        })
+    "#;
+    const PLAN: &str = ".maki/orchestrate/run/plan.md";
+    const NOTES: &str = ".maki/orchestrate/run/notes.md";
+    let (reg, host) = load_live_host();
+    host.load_source("ledger_read", READ).unwrap();
+    let chat = Chat::live();
+    let (_run, run) = CancelToken::new();
+    let (tx, rx) = sync_channel(1);
+    let mut input = task_input(LIVE_NAME, None);
+    input["ledger"] = json!(ledger);
+    let call = ModelCall::start_shaped(&reg, &chat, &run, LIVE_CALL_ID, input, |ctx| {
+        if !read_enabled {
+            ctx.config.disabled_tools.push(READ_TOOL_NAME.into());
+        }
+        ctx.provider = Arc::new(Scripted(Mutex::new(vec![Turn::Capture(tx)])));
+    });
+    assert_eq!(reply_text(call.finish()), LIVE_ANSWER);
+    let messages = rx.recv_timeout(WAIT).unwrap();
+    let (prompt, files) = messages.split_last().unwrap();
+    assert!(prompt.user_text().unwrap().contains(ledger));
+    if preload {
+        assert_eq!(files.len(), 3);
+        for (file, path) in files.iter().zip([PLAN, NOTES, ledger]) {
+            assert!(
+                file.user_text()
+                    .unwrap()
+                    .ends_with(&format!("research_sub:{path}"))
+            );
+        }
+    } else {
+        assert!(files.is_empty());
     }
 }
 

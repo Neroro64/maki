@@ -370,7 +370,7 @@ end)
 
 --- The card the host paints --------------------------------------------------
 
-local function prompts_of(capture, live)
+local function prompts_of(capture, live, files)
   local sess = { prompts = {} }
   function sess:prompt(_, opts)
     self.prompts[#self.prompts + 1] = opts or false
@@ -378,7 +378,7 @@ local function prompts_of(capture, live)
   end
   local was = Runner.live
   Runner.live = live
-  local ok, err = pcall(Runner.run, sess, { message = "go", capture = capture, error_context = "" }, "card")
+  local ok, err = pcall(Runner.run, sess, { message = "go", capture = capture, error_context = "", files = files }, "card")
   Runner.live = was
   assert(ok, err)
   return sess.prompts
@@ -390,6 +390,16 @@ case("every_prompt_of_a_live_task_paints_the_same_card", function()
   for _, opts in ipairs(prompts) do
     eq(opts.view, "card")
     eq(opts.lines, Runner.live_lines)
+  end
+end)
+
+case("only_the_first_prompt_requests_ledger_files", function()
+  local files = { "plan.md", "notes.md", "tasks/A.md" }
+  for _, live in ipairs({ true, false }) do
+    local prompts = prompts_of({}, live, files)
+    eq(prompts[1].files, files)
+    assert(not prompts[2] or not prompts[2].files)
+    assert(not prompts[3] or not prompts[3].files)
   end
 end)
 

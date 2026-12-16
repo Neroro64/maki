@@ -524,18 +524,30 @@ impl ToolRegistry {
         background: bool,
     ) -> Value {
         let snapshot = self.tools.load();
-        let offered = snapshot.iter().filter_map(|entry| {
-            let schema = offered_schema(entry, ctx, background)?;
-            Some(definition(
+        let siblings = ToolAudience::RESEARCH_SUB | ToolAudience::GENERAL_SUB;
+        let mut shared = Vec::new();
+        let mut specific = Vec::new();
+        for entry in snapshot.iter() {
+            let Some(schema) = offered_schema(entry, ctx, background) else {
+                continue;
+            };
+            let target =
+                if siblings.intersects(ctx.audience) && !entry.tool.audience().contains(siblings) {
+                    &mut specific
+                } else {
+                    &mut shared
+                };
+            target.push(definition(
                 entry,
                 schema,
                 None,
                 vars,
                 ctx,
                 supports_examples,
-            ))
-        });
-        Value::Array(offered.collect())
+            ));
+        }
+        shared.extend(specific);
+        Value::Array(shared)
     }
 
     /// [`Self::definitions_with_background`] once every [`Tool::describe`]
@@ -868,6 +880,11 @@ mod tests {
             lua_source("p"),
         )
         .unwrap();
+        reg.register(
+            mock_tool("edit", ToolAudience::GENERAL_SUB),
+            lua_source("p"),
+        )
+        .unwrap();
         reg.register(mock("everywhere"), lua_source("p")).unwrap();
 
         let vars = Vars::new();
@@ -892,7 +909,10 @@ mod tests {
             vec!["main_only_tool", "everywhere"]
         );
         assert_eq!(names_for(ToolAudience::RESEARCH_SUB), vec!["everywhere"]);
-        assert_eq!(names_for(ToolAudience::GENERAL_SUB), vec!["everywhere"]);
+        assert_eq!(
+            names_for(ToolAudience::GENERAL_SUB),
+            vec!["everywhere", "edit"]
+        );
     }
 
     #[test_case(Err("boom".into()), Some("/tmp/foo".into()), None          ; "clears_on_error")]

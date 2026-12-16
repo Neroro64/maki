@@ -6,6 +6,7 @@ mod agent_fork;
 
 use std::collections::{HashMap, HashSet};
 use std::future::ready;
+use std::mem;
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -1786,7 +1787,7 @@ impl RunState {
         }
         self.cancellation.close();
         let usage = self.params.ledger.totals().usage;
-        let history = std::mem::replace(&mut self.history, History::new(Vec::new()));
+        let history = mem::replace(&mut self.history, History::new(Vec::new()));
         // Every handle and tab holding the control would keep the whole
         // transcript alive, and nothing reads an ended session's. Cleared
         // first, so `into_vec` owns the messages instead of copying them.
@@ -1841,6 +1842,7 @@ fn messages_since(history: &History, start: usize) -> &[Message] {
 struct PromptHost<'a> {
     state: &'a mut RunState,
     settle: Option<PromptSettle>,
+    files: Vec<String>,
 }
 
 impl TurnHost for PromptHost<'_> {
@@ -1848,7 +1850,9 @@ impl TurnHost for PromptHost<'_> {
         if let Some(settle) = &mut self.settle {
             settle.outcome = Some(cancelled_run());
         }
-        self.state.agent()
+        self.state
+            .agent()
+            .with_prompt_files(mem::take(&mut self.files))
     }
 
     /// Before the run is judged, so a prompt Esc or an error cut short still
@@ -2069,6 +2073,10 @@ async fn prompt(
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
     let view = View::from_opts(opts.as_ref())?;
+    let files = match &opts {
+        Some(opts) => opts.opt("files")?.unwrap_or_default(),
+        None => Vec::new(),
+    };
     // The session's own token fires only when the task that opened it ends.
     // Esc on a tool handler fires that handler's token, and the handler may not
     // be the opener. So a background prompt races the caller's token, from the
@@ -2158,6 +2166,7 @@ async fn prompt(
     let mut host = PromptHost {
         state: &mut *s,
         settle,
+        files,
     };
     let turns = painter
         .race(run_turns(

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use futures::future::join_all;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -35,8 +36,8 @@ use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedPrompts;
 use crate::tools::hook::Verdict;
 use crate::tools::{
-    BackgroundFor, Deadline, FileAccess, LocalTools, ToolAudience, ToolContext, ToolFilter,
-    ToolOutputMode, ToolRegistry,
+    BackgroundFor, CallOrigin, Deadline, FileAccess, LocalTools, READ_TOOL_NAME, ToolAudience,
+    ToolContext, ToolFilter, ToolOutputMode, ToolRegistry, truncate_output,
 };
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, DoneReason, EventSender,
@@ -45,9 +46,12 @@ use crate::{
 };
 use maki_config::{ModelPolicy, ToolOutputLines};
 use maki_storage::StateDir;
-use maki_storage::id::SessionRef;
+use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::paths::session_outputs_dir;
 
+const MAX_PROMPT_FILES: usize = 3;
+const PROMPT_FILE_LINES: usize = 200;
+const MAX_PROMPT_FILE_BYTES: usize = 16 * 1024;
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
 /// One compaction is the whole remedy for an overflowing prompt, so a second
 /// overflow in a row means it did not help and retrying only burns a summary.
@@ -218,6 +222,7 @@ pub struct Agent<'h> {
     audience: ToolAudience,
     workflow: bool,
     local_tools: LocalTools,
+    prompt_files: Vec<String>,
     model_policy: Arc<ModelPolicy>,
     model_sync: Option<Arc<ArcSwap<ModelSlot>>>,
     stop_continuations: u32,
@@ -274,6 +279,7 @@ impl<'h> Agent<'h> {
             audience: params.audience,
             workflow: false,
             local_tools: LocalTools::default(),
+            prompt_files: Vec::new(),
             model_policy: params.model_policy,
             model_sync: None,
             stop_continuations: 0,
@@ -327,6 +333,11 @@ impl<'h> Agent<'h> {
         self
     }
 
+    pub fn with_prompt_files(mut self, files: Vec<String>) -> Self {
+        self.prompt_files = files;
+        self
+    }
+
     pub fn with_loaded_instructions(
         mut self,
         loaded: LoadedInstructions,
@@ -370,10 +381,10 @@ impl<'h> Agent<'h> {
         // enough for the run to go on.
         let burst = earlier
             .into_iter()
-            .map(|e| (e.message, e.images, e.preamble))
-            .chain([(message, images, preamble)]);
+            .map(|e| (e.message, e.images, e.preamble, Vec::new()))
+            .chain([(message, images, preamble, mem::take(&mut self.prompt_files))]);
         let mut prompt = None;
-        for (message, images, preamble) in burst {
+        for (message, images, mut preamble, files) in burst {
             let kept = match self
                 .filter_user_message(&message, images.len(), source)
                 .await
@@ -389,6 +400,10 @@ impl<'h> Agent<'h> {
                     Err(AgentError::Cancelled) => {}
                     refreshed => refreshed?,
                 }
+            }
+            if !files.is_empty() && kept.as_deref() == Some(&message) && !self.cancel.is_cancelled()
+            {
+                preamble.extend(self.read_prompt_files(files).await);
             }
             let kept = kept.map(|text| {
                 self.history.offer_title_source(&message, &text);
@@ -1184,6 +1199,55 @@ impl<'h> Agent<'h> {
         Ok(true)
     }
 
+    async fn read_prompt_files(&self, files: Vec<String>) -> Vec<Message> {
+        let Some(frame) = self.history.live_frame() else {
+            return Vec::new();
+        };
+        let filter = frame.tools.filter();
+        if !filter.matches(READ_TOOL_NAME)
+            || !self.registry.has(READ_TOOL_NAME)
+            || self.local_tools.contains_key(READ_TOOL_NAME)
+        {
+            return Vec::new();
+        }
+        let reads = files.into_iter().take(MAX_PROMPT_FILES).map(|path| {
+            let ctx = self.tool_context(Arc::clone(filter));
+            async move {
+                let input = json!({"path": path, "limit": PROMPT_FILE_LINES});
+                let done = tool_dispatch::run(
+                    MakiId::generate().to_string(),
+                    READ_TOOL_NAME,
+                    &input,
+                    &ctx,
+                    CallOrigin::Nested,
+                )
+                .await;
+                (ctx, done)
+            }
+        });
+        join_all(reads)
+            .await
+            .into_iter()
+            .filter_map(|(ctx, mut done)| {
+                if done.is_error {
+                    return None;
+                }
+                if let Some(text) = Arc::make_mut(&mut done.output).filterable_text_mut()
+                    && text.len() > MAX_PROMPT_FILE_BYTES
+                {
+                    *text =
+                        truncate_output(mem::take(text), PROMPT_FILE_LINES, MAX_PROMPT_FILE_BYTES);
+                }
+                tool_dispatch::attach_call_instructions(&ctx, &mut done);
+                let path = done.call.as_ref()?.input["path"].as_str()?;
+                Some(Message::observation(format!(
+                    "File: {path}\n{}",
+                    done.output.as_text()
+                )))
+            })
+            .collect()
+    }
+
     /// Fails closed: the filter is the frame's, and without one no tool may
     /// run under some other set. `true` when a call moved to the background.
     async fn process_tool_calls(&mut self, response: StreamResponse) -> Result<bool, AgentError> {
@@ -1586,7 +1650,6 @@ mod tests {
         adapt_images_for_model,
     };
     use maki_storage::frame::{FactsUpdate, PlanChange};
-    use maki_storage::id::MakiId;
     use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;

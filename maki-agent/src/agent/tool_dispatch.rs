@@ -494,7 +494,7 @@ impl Drop for Landing {
 /// A file counts as seen only once its block is on an output the model reads,
 /// and the insert is what settles which of two sibling calls that found the
 /// same file in one turn carries it.
-fn attach_call_instructions(ctx: &ToolContext, done: &mut ToolDoneEvent) {
+pub(super) fn attach_call_instructions(ctx: &ToolContext, done: &mut ToolDoneEvent) {
     let found = ctx.call_instructions.take();
     if found.is_empty() {
         return;
