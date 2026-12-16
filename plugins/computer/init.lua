@@ -75,7 +75,7 @@ Actions:
 - clipboard: get text (default), get image with path, set text, or set image from image_path.
 - batch: actions=[step,...] with 1 to 32 steps of mouse, keyboard or screenshot, run in order. Only the last step may be a screenshot. Stops at the first failing step.
 
-Needs an interactive desktop. Screenshots use native macOS capture of the main screen, Windows capture, X11/XWayland, or the Unix desktop portal. macOS needs Screen Recording and Accessibility permission for the terminal or maki. On Wayland, screenshot first and share all monitors when prompted. Input needs RemoteDesktop and ScreenCast portals. Global pointer position is unavailable. Calls fail cleanly when no backend is available. Screenshot before acting blind, and after acting to verify.
+Needs an interactive desktop. Screenshots use native macOS capture of the main screen, Windows capture, X11, Wayland wlr-screencopy, or the Unix desktop portal. macOS needs Screen Recording and Accessibility permission for the terminal or maki. On Wayland, screenshot first and share all monitors when prompted. Input needs RemoteDesktop and ScreenCast portals. Global pointer position is unavailable. Calls fail cleanly when no backend is available. Screenshot before acting blind, and after acting to verify.
 ]]
 
 maki.api.register_prompt_hint({

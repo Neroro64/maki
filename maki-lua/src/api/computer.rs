@@ -306,7 +306,7 @@ fn capture_screen() -> Result<(RgbaImage, i32, i32), String> {
 async fn desktop_capture() -> Result<(RgbaImage, i32, i32), String> {
     #[cfg(target_os = "linux")]
     if wayland::active() {
-        return Ok((portal_screenshot().await?, 0, 0));
+        return Ok((wayland::screenshot().await?, 0, 0));
     }
     let capture = spawn_blocking(capture_screen)
         .await
@@ -615,7 +615,7 @@ async fn computer_display(lua: Lua, _opts: Table) -> LuaResult<Pair<Table>> {
         let Screen(width, height) = match Screen::current(&lua) {
             Some(screen) => screen,
             None => {
-                let (w, h) = try_pair!(portal_screenshot().await).dimensions();
+                let (w, h) = try_pair!(wayland::screenshot().await).dimensions();
                 lua.set_app_data(Screen(w, h));
                 Screen(w, h)
             }

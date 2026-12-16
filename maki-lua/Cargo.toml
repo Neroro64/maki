@@ -90,6 +90,9 @@ tree-sitter-make = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }
 xkeysym = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+wayland-protocols-wlr = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { workspace = true }

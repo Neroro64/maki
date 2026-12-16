@@ -1,4 +1,7 @@
 use std::env;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::Duration;
 
 use ashpd::desktop::remote_desktop::{
@@ -7,15 +10,30 @@ use ashpd::desktop::remote_desktop::{
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use ashpd::desktop::{PersistMode, Session};
 use enigo::{Axis, Button, Direction, Key};
+use image::imageops::{self, FilterType};
+use image::{Rgba, RgbaImage};
 use mlua::Lua;
+use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
+use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
+};
 use xkeysym::Keysym;
 
 use super::{DRAG_INTERVAL, MouseStep};
 
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(90);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+const NO_WLR_SCREENCOPY: &str = "Wayland compositor does not support wlr-screencopy";
+const NO_OUTPUTS: &str = "Wayland compositor reported no active outputs";
+const FRAME_FAILED: &str = "Wayland screencopy failed";
+const FRAME_TIMEOUT: &str = "Wayland screenshot timed out";
 const SCALE_TOLERANCE: f64 = 0.01;
 const BTN_LEFT: i32 = 0x110;
 const BTN_RIGHT: i32 = 0x111;
@@ -354,10 +372,373 @@ impl Desktop {
     }
 }
 
+pub(super) async fn screenshot() -> Result<RgbaImage, String> {
+    let native = match timeout(SCREENSHOT_TIMEOUT, spawn_blocking(screencopy)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(FRAME_TIMEOUT.to_owned()),
+    };
+    match native {
+        Ok(image) => Ok(image),
+        Err(error) if error == NO_WLR_SCREENCOPY => super::portal_screenshot().await,
+        Err(error) => match super::portal_screenshot().await {
+            Ok(image) => Ok(image),
+            Err(portal) => Err(format!("{error}; {portal}")),
+        },
+    }
+}
+
+#[derive(Default)]
+struct CaptureState {
+    manager: Option<zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1>,
+    xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+    shm: Option<wl_shm::WlShm>,
+    outputs: Vec<CaptureOutput>,
+    frame: Option<FrameBuffer>,
+    frame_done: Option<bool>,
+}
+
+struct CaptureOutput {
+    proxy: wl_output::WlOutput,
+    geometry: Option<(i32, i32)>,
+    mode: Option<(i32, i32)>,
+    scale: i32,
+    logical_position: Option<(i32, i32)>,
+    logical_size: Option<(i32, i32)>,
+}
+
+impl CaptureOutput {
+    fn logical_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let (width, height) = self.logical_size.or_else(|| {
+            let (width, height) = self.mode?;
+            let scale = self.scale.max(1);
+            Some(((width + scale - 1) / scale, (height + scale - 1) / scale))
+        })?;
+        let (x, y) = self.logical_position.or(self.geometry)?;
+        (width > 0 && height > 0).then_some((x, y, width, height))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FrameBuffer {
+    format: WEnum<wl_shm::Format>,
+    width: i32,
+    height: i32,
+    stride: i32,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+            "wl_output" => {
+                let index = state.outputs.len();
+                let proxy = registry.bind(name, version.min(4), qh, index);
+                state.outputs.push(CaptureOutput {
+                    proxy,
+                    geometry: None,
+                    mode: None,
+                    scale: 1,
+                    logical_position: None,
+                    logical_size: None,
+                });
+            }
+            "zwlr_screencopy_manager_v1" => {
+                state.manager = Some(registry.bind(name, version.min(3), qh, ()));
+            }
+            "zxdg_output_manager_v1" => {
+                state.xdg_output_manager = Some(registry.bind(name, version.min(3), qh, ()));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, usize> for CaptureState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(output) = state.outputs.get_mut(*index) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => output.geometry = Some((x, y)),
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } => {
+                if let WEnum::Value(flags) = flags
+                    && flags.contains(wl_output::Mode::Current)
+                {
+                    output.mode = Some((width, height));
+                }
+            }
+            wl_output::Event::Scale { factor } => output.scale = factor,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for CaptureState {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(output) = state.outputs.get_mut(*index) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                output.logical_position = Some((x, y));
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                output.logical_size = Some((width, height));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for CaptureState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer {
+                format,
+                width,
+                height,
+                stride,
+            } => {
+                state.frame = Some(FrameBuffer {
+                    format,
+                    width: width as i32,
+                    height: height as i32,
+                    stride: stride as i32,
+                });
+            }
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => state.frame_done = Some(true),
+            zwlr_screencopy_frame_v1::Event::Failed => state.frame_done = Some(false),
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(CaptureState: ignore wl_buffer::WlBuffer);
+delegate_noop!(CaptureState: ignore wl_shm::WlShm);
+delegate_noop!(CaptureState: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(CaptureState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+delegate_noop!(CaptureState: ignore zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1);
+
+fn screencopy() -> Result<RgbaImage, String> {
+    let conn = Connection::connect_to_env()
+        .map_err(|error| format!("Wayland connection failed: {error}"))?;
+    let mut queue = conn.new_event_queue::<CaptureState>();
+    let qh = queue.handle();
+    let display = conn.display();
+    display.get_registry(&qh, ());
+    let mut state = CaptureState::default();
+    queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+    let manager = state
+        .manager
+        .clone()
+        .ok_or_else(|| NO_WLR_SCREENCOPY.to_owned())?;
+    let shm = state
+        .shm
+        .clone()
+        .ok_or_else(|| "Wayland wl_shm is unavailable".to_owned())?;
+    let xdg_manager = state.xdg_output_manager.clone();
+    let outputs: Vec<_> = state.outputs.iter().map(|o| o.proxy.clone()).collect();
+    if let Some(xdg_manager) = &xdg_manager {
+        for (index, output) in outputs.iter().enumerate() {
+            xdg_manager.get_xdg_output(output, &qh, index);
+        }
+    }
+    queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+    let active: Vec<_> = state
+        .outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, output)| output.logical_rect().map(|rect| (index, rect)))
+        .collect();
+    if active.is_empty() {
+        return Err(NO_OUTPUTS.to_owned());
+    }
+    let left = active.iter().map(|(_, rect)| rect.0).min().unwrap_or(0);
+    let top = active.iter().map(|(_, rect)| rect.1).min().unwrap_or(0);
+    let right = active
+        .iter()
+        .map(|(_, rect)| rect.0.saturating_add(rect.2))
+        .max()
+        .unwrap_or(left);
+    let bottom = active
+        .iter()
+        .map(|(_, rect)| rect.1.saturating_add(rect.3))
+        .max()
+        .unwrap_or(top);
+    let width = u32::try_from(right - left).map_err(|_| NO_OUTPUTS.to_owned())?;
+    let height = u32::try_from(bottom - top).map_err(|_| NO_OUTPUTS.to_owned())?;
+    let mut canvas = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 255]));
+    for (index, rect) in active {
+        let (logical_width, logical_height) = (
+            u32::try_from(rect.2).unwrap_or(0),
+            u32::try_from(rect.3).unwrap_or(0),
+        );
+        let image = capture_output(&manager, &shm, &outputs[index], &mut queue, &mut state)?;
+        let image = if image.dimensions() == (logical_width, logical_height) {
+            image
+        } else {
+            imageops::resize(&image, logical_width, logical_height, FilterType::Triangle)
+        };
+        imageops::overlay(
+            &mut canvas,
+            &image,
+            i64::from(rect.0 - left),
+            i64::from(rect.1 - top),
+        );
+    }
+    Ok(canvas)
+}
+
+fn capture_output(
+    manager: &zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
+    shm: &wl_shm::WlShm,
+    output: &wl_output::WlOutput,
+    queue: &mut wayland_client::EventQueue<CaptureState>,
+    state: &mut CaptureState,
+) -> Result<RgbaImage, String> {
+    state.frame = None;
+    state.frame_done = None;
+    let qh = queue.handle();
+    let frame = manager.capture_output(0, output, &qh, ());
+    queue.roundtrip(state).map_err(|e| e.to_string())?;
+    if state.frame_done == Some(false) {
+        return Err(FRAME_FAILED.to_owned());
+    }
+    let info = state
+        .frame
+        .take()
+        .ok_or_else(|| "Wayland screencopy provided no shm buffer".to_owned())?;
+    let format = match info.format {
+        WEnum::Value(format) => format,
+        WEnum::Unknown(value) => {
+            return Err(format!("unsupported Wayland shm format {value}"));
+        }
+    };
+    let width = u32::try_from(info.width).map_err(|_| FRAME_FAILED.to_owned())?;
+    let height = u32::try_from(info.height).map_err(|_| FRAME_FAILED.to_owned())?;
+    let stride = usize::try_from(info.stride).map_err(|_| FRAME_FAILED.to_owned())?;
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| FRAME_FAILED.to_owned())?;
+    if stride < row_bytes {
+        return Err(FRAME_FAILED.to_owned());
+    }
+    let len = stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| FRAME_FAILED.to_owned())?;
+    let fd = memfd_create("maki-screenshot", MemfdFlags::CLOEXEC)
+        .map_err(|error| format!("Wayland screenshot buffer failed: {error}"))?;
+    ftruncate(&fd, len as u64)
+        .map_err(|error| format!("Wayland screenshot buffer failed: {error}"))?;
+    let pool_len = i32::try_from(len).map_err(|_| FRAME_FAILED.to_owned())?;
+    let pool = shm.create_pool(fd.as_fd(), pool_len, &qh, ());
+    let buffer = pool.create_buffer(0, info.width, info.height, info.stride, format, &qh, ());
+    frame.copy(&buffer);
+    queue.roundtrip(state).map_err(|e| e.to_string())?;
+    let ready = state.frame_done.take();
+    frame.destroy();
+    buffer.destroy();
+    pool.destroy();
+    match ready {
+        Some(true) => {}
+        Some(false) => return Err(FRAME_FAILED.to_owned()),
+        None => return Err("Wayland screencopy did not finish".to_owned()),
+    }
+    let bytes = read_buffer(fd, len)?;
+    rgba_from_buffer(&bytes, width, height, stride, format)
+}
+
+fn read_buffer(fd: OwnedFd, len: usize) -> Result<Vec<u8>, String> {
+    let mut file = File::from(fd);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
+fn rgba_from_buffer(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    format: wl_shm::Format,
+) -> Result<RgbaImage, String> {
+    let row_bytes = width as usize * 4;
+    let mut data = Vec::with_capacity(row_bytes * height as usize);
+    for y in 0..height as usize {
+        let start = y * stride;
+        let row = bytes
+            .get(start..start + row_bytes)
+            .ok_or_else(|| FRAME_FAILED.to_owned())?;
+        for pixel in row.as_chunks::<4>().0 {
+            match format {
+                wl_shm::Format::Argb8888 => {
+                    data.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]])
+                }
+                wl_shm::Format::Xrgb8888 => {
+                    data.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255])
+                }
+                wl_shm::Format::Abgr8888 => data.extend_from_slice(pixel),
+                wl_shm::Format::Xbgr8888 => {
+                    data.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255])
+                }
+                other => return Err(format!("unsupported Wayland screenshot format {other:?}")),
+            }
+        }
+    }
+    RgbaImage::from_raw(width, height, data)
+        .ok_or_else(|| "Wayland screenshot buffer size mismatch".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Monitor, Screen, target};
+    use super::{Monitor, Screen, rgba_from_buffer, target};
     use test_case::test_case;
+    use wayland_client::protocol::wl_shm;
 
     #[test_case(0, 0 => Some((1, 0.0, 0.0)); "negative_origin")]
     #[test_case(199, 100 => Some((1, 99.5, 50.0)); "fractional_position")]
@@ -394,5 +775,21 @@ mod tests {
             height: 100,
         }];
         assert!(target(&monitors, Some(&Screen(400, 200)), 10, 10).is_err());
+    }
+
+    #[test]
+    fn decodes_wayland_shm_pixels() {
+        let padded = [10, 20, 30, 0, 9, 9, 9, 9, 40, 50, 60, 0, 9, 9, 9, 9];
+        let image = rgba_from_buffer(&padded, 1, 2, 8, wl_shm::Format::Xrgb8888).unwrap();
+        assert_eq!(image.get_pixel(0, 0).0, [30, 20, 10, 255]);
+        assert_eq!(image.get_pixel(0, 1).0, [60, 50, 40, 255]);
+    }
+
+    #[test]
+    #[ignore = "needs a live Wayland compositor with wlr-screencopy"]
+    fn captures_wayland_desktop() {
+        let image = super::screencopy().expect("screencopy");
+        println!("{}x{}", image.width(), image.height());
+        assert!(image.width() > 0 && image.height() > 0);
     }
 }
