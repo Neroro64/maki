@@ -361,7 +361,7 @@ fn computer_screenshot_captures_or_reports_cleanly() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires an isolated Wayland portal test session; sends a drag and Ctrl+C"]
+#[ignore = "needs a live Wayland session; sends a drag and Ctrl+C"]
 fn wayland_portal_input() {
     assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
     let (reg, _host) = load_computer_host();

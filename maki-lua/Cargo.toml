@@ -92,6 +92,7 @@ arboard = { workspace = true, features = ["wayland-data-control"] }
 xkeysym = { workspace = true }
 wayland-client = { workspace = true }
 wayland-protocols = { workspace = true }
+wayland-protocols-misc = { workspace = true }
 wayland-protocols-wlr = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -1,7 +1,8 @@
 //! Keyboard, mouse, screenshot, and clipboard control for the desktop.
 //!
-//! Input uses enigo and clipboard uses arboard. Windows captures the virtual
-//! desktop through GDI. macOS captures the main display. Unix uses X11 or the desktop portal.
+//! Input uses enigo on X11 and arboard for the clipboard. Windows captures the
+//! virtual desktop through GDI. macOS captures the main display. Wayland uses
+//! the RemoteDesktop portal or virtual pointer/keyboard protocols.
 
 use std::path::{Path, PathBuf};
 use std::thread;

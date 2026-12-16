@@ -1,8 +1,8 @@
 use std::env;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ashpd::desktop::remote_desktop::{
     Axis as PortalAxis, DeviceType, KeyState, RemoteDesktop, SelectedDevices,
@@ -17,11 +17,19 @@ use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
-use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
+use wayland_client::protocol::{
+    wl_buffer, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+};
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
+};
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
 };
 use xkeysym::Keysym;
 
@@ -40,6 +48,79 @@ const BTN_RIGHT: i32 = 0x111;
 const BTN_MIDDLE: i32 = 0x112;
 const SESSION_ENDED: &str = "Wayland remote desktop session ended; retry to request access";
 const SELECT_ALL: &str = "Wayland needs all desktop monitors shared through the ScreenCast portal";
+const VIRTUAL_INPUT_UNAVAILABLE: &str =
+    "Wayland compositor exposes neither wlr-virtual-pointer nor virtual-keyboard";
+const VIRTUAL_POINTER_UNAVAILABLE: &str = "Wayland compositor does not expose wlr-virtual-pointer";
+const VIRTUAL_KEYBOARD_UNAVAILABLE: &str = "Wayland compositor does not expose virtual-keyboard";
+const VIRTUAL_KEYBOARD_NEEDS_SEAT: &str = "Wayland virtual keyboard requires a wl_seat";
+const KEY_UNSUPPORTED: &str = "key is not supported by the Wayland virtual keyboard";
+const KEYMAP_FORMAT_XKB_V1: u32 = 1;
+const XKB_KEYCODE_OFFSET: u32 = 8;
+const ASCII_KEY_FIRST: u32 = 0x21;
+const ASCII_KEY_LAST: u32 = 0x7e;
+const ASCII_KEY_BASE: u32 = 128;
+const ASCII_CASE_OFFSET: u32 = 0x20;
+const SPARE_KEY_BASE: u32 = 223;
+const SPARE_KEY_COUNT: usize = 25;
+const MOD_SHIFT: u32 = 0x01;
+const MOD_CONTROL: u32 = 0x04;
+const MOD_ALT: u32 = 0x08;
+const MOD_META: u32 = 0x40;
+const SCROLL_STEP: f64 = 15.0;
+const KEY_ESCAPE: u32 = 1;
+const KEY_BACKSPACE: u32 = 14;
+const KEY_TAB: u32 = 15;
+const KEY_ENTER: u32 = 28;
+const KEY_LEFTCTRL: u32 = 29;
+const KEY_LEFTSHIFT: u32 = 42;
+const KEY_RIGHTSHIFT: u32 = 54;
+const KEY_LEFTALT: u32 = 56;
+const KEY_SPACE: u32 = 57;
+const KEY_CAPSLOCK: u32 = 58;
+const KEY_F11: u32 = 87;
+const KEY_F12: u32 = 88;
+const KEY_HOME: u32 = 102;
+const KEY_UP: u32 = 103;
+const KEY_PAGEUP: u32 = 104;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const KEY_END: u32 = 107;
+const KEY_DOWN: u32 = 108;
+const KEY_PAGEDOWN: u32 = 109;
+const KEY_DELETE: u32 = 111;
+const KEY_LEFTMETA: u32 = 125;
+const FUNCTION_KEYS: [u32; 12] = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, KEY_F11, KEY_F12];
+const NAMED_KEYS: &[(u32, &str)] = &[
+    (KEY_ESCAPE, "Escape"),
+    (KEY_BACKSPACE, "BackSpace"),
+    (KEY_TAB, "Tab"),
+    (KEY_ENTER, "Return"),
+    (KEY_DELETE, "Delete"),
+    (KEY_HOME, "Home"),
+    (KEY_END, "End"),
+    (KEY_PAGEUP, "Prior"),
+    (KEY_PAGEDOWN, "Next"),
+    (KEY_UP, "Up"),
+    (KEY_DOWN, "Down"),
+    (KEY_LEFT, "Left"),
+    (KEY_RIGHT, "Right"),
+    (KEY_SPACE, "space"),
+    (KEY_CAPSLOCK, "Caps_Lock"),
+];
+const MODIFIER_KEYS: &[(u32, &str)] = &[
+    (KEY_LEFTCTRL, "Control_L"),
+    (KEY_LEFTSHIFT, "Shift_L"),
+    (KEY_RIGHTSHIFT, "Shift_R"),
+    (KEY_LEFTALT, "Alt_L"),
+    (KEY_LEFTMETA, "Super_L"),
+];
+const MODIFIER_MAPS: &[(&str, &[u32])] = &[
+    ("Shift", &[KEY_LEFTSHIFT, KEY_RIGHTSHIFT]),
+    ("Lock", &[KEY_CAPSLOCK]),
+    ("Control", &[KEY_LEFTCTRL]),
+    ("Mod1", &[KEY_LEFTALT]),
+    ("Mod4", &[KEY_LEFTMETA]),
+];
 
 pub(super) fn active() -> bool {
     env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty())
@@ -93,7 +174,7 @@ async fn serve(mut receiver: mpsc::Receiver<Request>) {
     let Some(mut request) = receiver.recv().await else {
         return;
     };
-    let desktop = match Desktop::open().await {
+    let mut desktop = match Desktop::open().await {
         Ok(desktop) => desktop,
         Err(error) => {
             let _ = request.reply.send(Err(error));
@@ -118,7 +199,7 @@ async fn serve(mut receiver: mpsc::Receiver<Request>) {
         request = next;
     }
     receiver.close();
-    let _ = desktop.session.close().await;
+    desktop.close().await;
 }
 
 struct Monitor {
@@ -171,7 +252,43 @@ fn target(
     Err("pointer outside shared Wayland monitors".into())
 }
 
-struct Desktop {
+enum Desktop {
+    Portal(PortalDesktop),
+    Virtual(Box<VirtualDesktop>),
+}
+
+impl Desktop {
+    async fn open() -> Result<Self, String> {
+        match PortalDesktop::open().await {
+            Ok(desktop) => Ok(Self::Portal(desktop)),
+            Err(portal) => match VirtualDesktop::open() {
+                Ok(desktop) => {
+                    tracing::debug!(
+                        %portal,
+                        "Wayland RemoteDesktop portal unavailable; using virtual input protocols"
+                    );
+                    Ok(Self::Virtual(Box::new(desktop)))
+                }
+                Err(virtual_input) => Err(format!("{portal}; {virtual_input}")),
+            },
+        }
+    }
+
+    async fn execute(&mut self, input: Input, screen: Option<Screen>) -> Result<(), String> {
+        match self {
+            Self::Portal(desktop) => desktop.execute(input, screen).await,
+            Self::Virtual(desktop) => desktop.execute(input, screen).await,
+        }
+    }
+
+    async fn close(&mut self) {
+        if let Self::Portal(desktop) = self {
+            let _ = desktop.session.close().await;
+        }
+    }
+}
+
+struct PortalDesktop {
     portal: RemoteDesktop<'static>,
     session: Session<'static, RemoteDesktop<'static>>,
     monitors: Vec<Monitor>,
@@ -183,7 +300,7 @@ fn portal_error(e: ashpd::Error) -> String {
     )
 }
 
-impl Desktop {
+impl PortalDesktop {
     async fn open() -> Result<Self, String> {
         let portal = RemoteDesktop::new().await.map_err(portal_error)?;
         let session = portal.create_session().await.map_err(portal_error)?;
@@ -372,6 +489,585 @@ impl Desktop {
     }
 }
 
+#[derive(Default)]
+struct VirtualState {
+    seat: Option<wl_seat::WlSeat>,
+    pointer_manager: Option<zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1>,
+    keyboard_manager: Option<zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1>,
+    virtual_pointer: Option<zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1>,
+    virtual_keyboard: Option<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1>,
+    xdg_output_manager: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+    outputs: Vec<CaptureOutput>,
+    mods: u32,
+}
+
+struct VirtualDesktop {
+    conn: Connection,
+    state: VirtualState,
+    monitors: Vec<Monitor>,
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    start: Instant,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for VirtualState {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        (): &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_seat" => state.seat = Some(registry.bind(name, version.min(1), qh, ())),
+            "wl_output" => {
+                let index = state.outputs.len();
+                let proxy = registry.bind(name, version.min(4), qh, index);
+                state.outputs.push(CaptureOutput {
+                    proxy,
+                    geometry: None,
+                    mode: None,
+                    scale: 1,
+                    logical_position: None,
+                    logical_size: None,
+                });
+            }
+            "zxdg_output_manager_v1" => {
+                state.xdg_output_manager = Some(registry.bind(name, version.min(3), qh, ()));
+            }
+            "zwlr_virtual_pointer_manager_v1" => {
+                state.pointer_manager = Some(registry.bind(name, version.min(2), qh, ()));
+            }
+            "zwp_virtual_keyboard_manager_v1" => {
+                state.keyboard_manager = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, usize> for VirtualState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(output) = state.outputs.get_mut(*index) {
+            apply_output_event(output, event);
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for VirtualState {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        index: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(output) = state.outputs.get_mut(*index) {
+            apply_xdg_output_event(output, event);
+        }
+    }
+}
+
+delegate_noop!(VirtualState: ignore wl_seat::WlSeat);
+delegate_noop!(VirtualState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+delegate_noop!(VirtualState: ignore zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1);
+delegate_noop!(VirtualState: ignore zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1);
+delegate_noop!(VirtualState: ignore zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1);
+delegate_noop!(VirtualState: ignore zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1);
+
+impl VirtualDesktop {
+    fn open() -> Result<Self, String> {
+        let conn = Connection::connect_to_env()
+            .map_err(|error| format!("Wayland connection failed: {error}"))?;
+        let mut queue = conn.new_event_queue::<VirtualState>();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut state = VirtualState::default();
+        queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+        if state.pointer_manager.is_none() && state.keyboard_manager.is_none() {
+            return Err(VIRTUAL_INPUT_UNAVAILABLE.to_owned());
+        }
+        if let Some(manager) = state.pointer_manager.clone() {
+            let pointer = manager.create_virtual_pointer(state.seat.as_ref(), &qh, ());
+            state.virtual_pointer = Some(pointer);
+        }
+        if let Some(manager) = state.keyboard_manager.clone() {
+            let seat = state
+                .seat
+                .clone()
+                .ok_or_else(|| VIRTUAL_KEYBOARD_NEEDS_SEAT.to_owned())?;
+            let keyboard = manager.create_virtual_keyboard(&seat, &qh, ());
+            state.virtual_keyboard = Some(keyboard);
+        }
+        if let Some(manager) = state.xdg_output_manager.clone() {
+            let outputs: Vec<_> = state
+                .outputs
+                .iter()
+                .map(|output| output.proxy.clone())
+                .collect();
+            for (index, output) in outputs.iter().enumerate() {
+                manager.get_xdg_output(output, &qh, index);
+            }
+        }
+        queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+        let active = active_outputs(&state.outputs);
+        let left = active
+            .iter()
+            .map(|(_, rect)| rect.0)
+            .min()
+            .ok_or_else(|| NO_OUTPUTS.to_owned())?;
+        let top = active
+            .iter()
+            .map(|(_, rect)| rect.1)
+            .min()
+            .ok_or_else(|| NO_OUTPUTS.to_owned())?;
+        let right = active
+            .iter()
+            .map(|(_, rect)| rect.0.saturating_add(rect.2))
+            .max()
+            .unwrap_or(left);
+        let bottom = active
+            .iter()
+            .map(|(_, rect)| rect.1.saturating_add(rect.3))
+            .max()
+            .unwrap_or(top);
+        let width = u32::try_from(right - left).map_err(|_| NO_OUTPUTS.to_owned())?;
+        let height = u32::try_from(bottom - top).map_err(|_| NO_OUTPUTS.to_owned())?;
+        let monitors = active
+            .iter()
+            .map(|(index, rect)| {
+                Ok(Monitor {
+                    id: u32::try_from(*index).map_err(|_| NO_OUTPUTS.to_owned())?,
+                    x: rect.0,
+                    y: rect.1,
+                    width: rect.2,
+                    height: rect.3,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let desktop = Self {
+            conn,
+            state,
+            monitors,
+            left,
+            top,
+            width,
+            height,
+            start: Instant::now(),
+        };
+        if desktop.state.virtual_keyboard.is_some() {
+            desktop.send_keymap(&[])?;
+        }
+        Ok(desktop)
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        self.conn
+            .flush()
+            .map_err(|error| format!("Wayland input flush failed: {error}"))
+    }
+
+    fn timestamp(&self) -> u32 {
+        u32::try_from(self.start.elapsed().as_millis()).unwrap_or(u32::MAX)
+    }
+
+    fn send_keymap(&self, extras: &[char]) -> Result<(), String> {
+        if extras.len() > SPARE_KEY_COUNT {
+            return Err(format!(
+                "Wayland keymap supports at most {SPARE_KEY_COUNT} dynamic characters"
+            ));
+        }
+        let keyboard = self
+            .state
+            .virtual_keyboard
+            .as_ref()
+            .ok_or_else(|| VIRTUAL_KEYBOARD_UNAVAILABLE.to_owned())?;
+        let source = keymap_source(extras);
+        let fd = memfd_create("maki-keymap", MemfdFlags::CLOEXEC)
+            .map_err(|error| format!("Wayland keymap buffer failed: {error}"))?;
+        ftruncate(&fd, source.len() as u64)
+            .map_err(|error| format!("Wayland keymap buffer failed: {error}"))?;
+        let mut file = File::from(fd);
+        file.write_all(source.as_bytes())
+            .map_err(|error| format!("Wayland keymap write failed: {error}"))?;
+        let size =
+            u32::try_from(source.len()).map_err(|_| "Wayland keymap too large".to_owned())?;
+        keyboard.keymap(KEYMAP_FORMAT_XKB_V1, file.as_fd(), size);
+        self.flush()
+    }
+
+    fn send_key(&self, code: u32, pressed: bool) -> Result<(), String> {
+        let keyboard = self
+            .state
+            .virtual_keyboard
+            .as_ref()
+            .ok_or_else(|| VIRTUAL_KEYBOARD_UNAVAILABLE.to_owned())?;
+        keyboard.key(self.timestamp(), code, if pressed { 1 } else { 0 });
+        self.flush()
+    }
+
+    fn send_modifiers(&self) -> Result<(), String> {
+        let keyboard = self
+            .state
+            .virtual_keyboard
+            .as_ref()
+            .ok_or_else(|| VIRTUAL_KEYBOARD_UNAVAILABLE.to_owned())?;
+        keyboard.modifiers(self.state.mods, 0, 0, 0);
+        self.flush()
+    }
+
+    fn key_press(&mut self, key: Key, pressed: bool) -> Result<(), String> {
+        if let Some(mask) = modifier_mask(key) {
+            if pressed {
+                self.state.mods |= mask;
+            } else {
+                self.state.mods &= !mask;
+            }
+            return self.send_modifiers();
+        }
+        let code = key_code(key).ok_or_else(|| format!("{KEY_UNSUPPORTED}: {key:?}"))?;
+        self.send_key(code, pressed)
+    }
+
+    fn combo(&mut self, keys: &[Key]) -> Result<(), String> {
+        if self.state.virtual_keyboard.is_none() {
+            return Err(VIRTUAL_KEYBOARD_UNAVAILABLE.to_owned());
+        }
+        let mut result = Ok(());
+        let mut held = 0;
+        for &key in keys {
+            result = self.key_press(key, true);
+            if result.is_err() {
+                break;
+            }
+            held += 1;
+        }
+        for &key in keys[..held].iter().rev() {
+            result = result.and(self.key_press(key, false));
+        }
+        result
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), String> {
+        if self.state.virtual_keyboard.is_none() {
+            return Err(VIRTUAL_KEYBOARD_UNAVAILABLE.to_owned());
+        }
+        let chars: Vec<char> = text.chars().collect();
+        for &c in &chars {
+            if text_key(c).is_none() && c.is_control() {
+                return Err(format!(
+                    "cannot type control character U+{:04X} on Wayland",
+                    u32::from(c)
+                ));
+            }
+        }
+        let mut index = 0;
+        while index < chars.len() {
+            let mut extras: Vec<char> = Vec::new();
+            let mut scan = index;
+            while scan < chars.len() {
+                let c = chars[scan];
+                if text_key(c).is_none() && !c.is_control() && !extras.contains(&c) {
+                    if extras.len() == SPARE_KEY_COUNT {
+                        break;
+                    }
+                    extras.push(c);
+                }
+                scan += 1;
+            }
+            if !extras.is_empty() {
+                self.send_keymap(&extras)?;
+            }
+            let mut end = index;
+            while end < chars.len() {
+                let c = chars[end];
+                if text_key(c).is_some() || extras.contains(&c) {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            while index < end {
+                let c = chars[index];
+                let code = if let Some(code) = text_key(c) {
+                    code
+                } else {
+                    let slot = extras
+                        .iter()
+                        .position(|&extra| extra == c)
+                        .ok_or_else(|| format!("cannot type U+{:04X} on Wayland", u32::from(c)))?;
+                    let offset = u32::try_from(slot)
+                        .map_err(|_| "Wayland keymap slot overflow".to_owned())?;
+                    SPARE_KEY_BASE + offset
+                };
+                self.send_key(code, true)?;
+                self.send_key(code, false)?;
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn mouse(&mut self, step: MouseStep, screen: Option<&Screen>) -> Result<(), String> {
+        let pointer = self
+            .state
+            .virtual_pointer
+            .clone()
+            .ok_or_else(|| VIRTUAL_POINTER_UNAVAILABLE.to_owned())?;
+        match step {
+            MouseStep::Move(x, y) => {
+                let (id, local_x, local_y) = target(&self.monitors, screen, x, y)?;
+                let monitor = self
+                    .monitors
+                    .iter()
+                    .find(|monitor| monitor.id == id)
+                    .ok_or_else(|| "Wayland monitor vanished".to_owned())?;
+                let global_x = f64::from(monitor.x) + local_x;
+                let global_y = f64::from(monitor.y) + local_y;
+                let max_x = f64::from(self.width.saturating_sub(1));
+                let max_y = f64::from(self.height.saturating_sub(1));
+                let x = (global_x - f64::from(self.left)).round().clamp(0.0, max_x) as u32;
+                let y = (global_y - f64::from(self.top)).round().clamp(0.0, max_y) as u32;
+                pointer.motion_absolute(self.timestamp(), x, y, self.width, self.height);
+                pointer.frame();
+                self.flush()
+            }
+            MouseStep::Button(button, direction) => {
+                let code = match button {
+                    Button::Left => BTN_LEFT,
+                    Button::Right => BTN_RIGHT,
+                    Button::Middle => BTN_MIDDLE,
+                    _ => return Err(super::MOUSE_BUTTON_UNKNOWN.into()),
+                };
+                let code =
+                    u32::try_from(code).map_err(|_| super::MOUSE_BUTTON_UNKNOWN.to_owned())?;
+                if direction != Direction::Release {
+                    pointer.button(self.timestamp(), code, wl_pointer::ButtonState::Pressed);
+                    pointer.frame();
+                    self.flush()?;
+                }
+                if direction != Direction::Press {
+                    pointer.button(self.timestamp(), code, wl_pointer::ButtonState::Released);
+                    pointer.frame();
+                    self.flush()?;
+                }
+                Ok(())
+            }
+            MouseStep::Scroll(amount, axis) => {
+                let axis = match axis {
+                    Axis::Vertical => wl_pointer::Axis::VerticalScroll,
+                    Axis::Horizontal => wl_pointer::Axis::HorizontalScroll,
+                };
+                pointer.axis_source(wl_pointer::AxisSource::Wheel);
+                pointer.axis_discrete(
+                    self.timestamp(),
+                    axis,
+                    f64::from(amount) * SCROLL_STEP,
+                    amount,
+                );
+                pointer.frame();
+                self.flush()
+            }
+        }
+    }
+
+    async fn execute(&mut self, input: Input, screen: Option<Screen>) -> Result<(), String> {
+        let screen = screen.as_ref();
+        match input {
+            Input::Mouse(steps) => {
+                for step in steps {
+                    self.mouse(step, screen)?;
+                }
+            }
+            Input::Drag(points, button) => {
+                for &(x, y) in &points {
+                    target(&self.monitors, screen, x, y)?;
+                }
+                let mut points = points.into_iter();
+                let (x, y) = points.next().ok_or(super::DRAG_COUNT)?;
+                self.mouse(MouseStep::Move(x, y), screen)?;
+                self.mouse(MouseStep::Button(button, Direction::Press), screen)?;
+                let mut result = Ok(());
+                for (x, y) in points {
+                    sleep(DRAG_INTERVAL).await;
+                    result = self.mouse(MouseStep::Move(x, y), screen);
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                result.and(self.mouse(MouseStep::Button(button, Direction::Release), screen))?;
+            }
+            Input::Combo(keys) => self.combo(&keys)?,
+            Input::Text(text) => self.type_text(&text)?,
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VirtualDesktop {
+    fn drop(&mut self) {
+        if let Some(pointer) = self.state.virtual_pointer.take() {
+            pointer.destroy();
+        }
+        if let Some(keyboard) = self.state.virtual_keyboard.take() {
+            keyboard.destroy();
+        }
+        let _ = self.flush();
+    }
+}
+
+fn keymap_source(extras: &[char]) -> String {
+    let mut source =
+        String::from("xkb_keymap {\n  xkb_keycodes {\n    minimum = 8;\n    maximum = 255;\n");
+    let declare = |source: &mut String, evdev: u32| {
+        let xkb = evdev + XKB_KEYCODE_OFFSET;
+        source.push_str(&format!("    <K{xkb}> = {xkb};\n"));
+    };
+    for &(code, _) in NAMED_KEYS {
+        declare(&mut source, code);
+    }
+    for &(code, _) in MODIFIER_KEYS {
+        declare(&mut source, code);
+    }
+    for &code in &FUNCTION_KEYS {
+        declare(&mut source, code);
+    }
+    for cp in ASCII_KEY_FIRST..=ASCII_KEY_LAST {
+        declare(&mut source, ASCII_KEY_BASE + (cp - ASCII_KEY_FIRST));
+    }
+    for evdev in (SPARE_KEY_BASE..).take(extras.len()) {
+        declare(&mut source, evdev);
+    }
+    source.push_str(
+        "  };\n  xkb_types {\n    type \"ONE_LEVEL\" { modifiers = none; level_name[Level1] = \"Any\"; };\n    type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = \"Base\"; level_name[Level2] = \"Shift\"; };\n  };\n  xkb_compatibility {\n  };\n  xkb_symbols {\n",
+    );
+    for &(code, keysym) in NAMED_KEYS {
+        let xkb = code + XKB_KEYCODE_OFFSET;
+        source.push_str(&format!(
+            "    key <K{xkb}> {{ type = \"ONE_LEVEL\", [ {keysym} ] }};\n"
+        ));
+    }
+    for &(code, keysym) in MODIFIER_KEYS {
+        let xkb = code + XKB_KEYCODE_OFFSET;
+        source.push_str(&format!(
+            "    key <K{xkb}> {{ type = \"ONE_LEVEL\", [ {keysym} ] }};\n"
+        ));
+    }
+    for (index, &code) in FUNCTION_KEYS.iter().enumerate() {
+        let xkb = code + XKB_KEYCODE_OFFSET;
+        let keysym = index + 1;
+        source.push_str(&format!(
+            "    key <K{xkb}> {{ type = \"ONE_LEVEL\", [ F{keysym} ] }};\n"
+        ));
+    }
+    for cp in ASCII_KEY_FIRST..=ASCII_KEY_LAST {
+        let evdev = ASCII_KEY_BASE + (cp - ASCII_KEY_FIRST);
+        let xkb = evdev + XKB_KEYCODE_OFFSET;
+        if (u32::from(b'a')..=u32::from(b'z')).contains(&cp) {
+            let upper = cp - ASCII_CASE_OFFSET;
+            source.push_str(&format!(
+                "    key <K{xkb}> {{ type = \"TWO_LEVEL\", [ U{cp:04X}, U{upper:04X} ] }};\n"
+            ));
+        } else {
+            source.push_str(&format!(
+                "    key <K{xkb}> {{ type = \"ONE_LEVEL\", [ U{cp:04X} ] }};\n"
+            ));
+        }
+    }
+    for (evdev, &c) in (SPARE_KEY_BASE..).zip(extras) {
+        let xkb = evdev + XKB_KEYCODE_OFFSET;
+        let cp = u32::from(c);
+        source.push_str(&format!(
+            "    key <K{xkb}> {{ type = \"ONE_LEVEL\", [ U{cp:04X} ] }};\n"
+        ));
+    }
+    for &(name, codes) in MODIFIER_MAPS {
+        let keys: Vec<_> = codes
+            .iter()
+            .map(|code| format!("<K{}>", code + XKB_KEYCODE_OFFSET))
+            .collect();
+        source.push_str(&format!(
+            "    modifier_map {name} {{ {} }};\n",
+            keys.join(", ")
+        ));
+    }
+    source.push_str("  };\n};\n");
+    source
+}
+
+fn text_key(c: char) -> Option<u32> {
+    match c {
+        '\n' | '\r' => Some(KEY_ENTER),
+        '\t' => Some(KEY_TAB),
+        ' ' => Some(KEY_SPACE),
+        '!'..='~' => Some(ASCII_KEY_BASE + (u32::from(c) - ASCII_KEY_FIRST)),
+        _ => None,
+    }
+}
+
+fn key_code(key: Key) -> Option<u32> {
+    match key {
+        Key::Return => Some(KEY_ENTER),
+        Key::Escape => Some(KEY_ESCAPE),
+        Key::Tab => Some(KEY_TAB),
+        Key::Backspace => Some(KEY_BACKSPACE),
+        Key::Space => Some(KEY_SPACE),
+        Key::Delete => Some(KEY_DELETE),
+        Key::UpArrow => Some(KEY_UP),
+        Key::DownArrow => Some(KEY_DOWN),
+        Key::LeftArrow => Some(KEY_LEFT),
+        Key::RightArrow => Some(KEY_RIGHT),
+        Key::Home => Some(KEY_HOME),
+        Key::End => Some(KEY_END),
+        Key::PageUp => Some(KEY_PAGEUP),
+        Key::PageDown => Some(KEY_PAGEDOWN),
+        Key::CapsLock => Some(KEY_CAPSLOCK),
+        Key::F1 => Some(FUNCTION_KEYS[0]),
+        Key::F2 => Some(FUNCTION_KEYS[1]),
+        Key::F3 => Some(FUNCTION_KEYS[2]),
+        Key::F4 => Some(FUNCTION_KEYS[3]),
+        Key::F5 => Some(FUNCTION_KEYS[4]),
+        Key::F6 => Some(FUNCTION_KEYS[5]),
+        Key::F7 => Some(FUNCTION_KEYS[6]),
+        Key::F8 => Some(FUNCTION_KEYS[7]),
+        Key::F9 => Some(FUNCTION_KEYS[8]),
+        Key::F10 => Some(FUNCTION_KEYS[9]),
+        Key::F11 => Some(FUNCTION_KEYS[10]),
+        Key::F12 => Some(FUNCTION_KEYS[11]),
+        Key::Unicode(c) => text_key(c),
+        _ => None,
+    }
+}
+
+fn modifier_mask(key: Key) -> Option<u32> {
+    match key {
+        Key::Control => Some(MOD_CONTROL),
+        Key::Shift => Some(MOD_SHIFT),
+        Key::Alt => Some(MOD_ALT),
+        Key::Meta => Some(MOD_META),
+        _ => None,
+    }
+}
+
 pub(super) async fn screenshot() -> Result<RgbaImage, String> {
     let native = match timeout(SCREENSHOT_TIMEOUT, spawn_blocking(screencopy)).await {
         Ok(Ok(result)) => result,
@@ -478,25 +1174,8 @@ impl Dispatch<wl_output::WlOutput, usize> for CaptureState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(output) = state.outputs.get_mut(*index) else {
-            return;
-        };
-        match event {
-            wl_output::Event::Geometry { x, y, .. } => output.geometry = Some((x, y)),
-            wl_output::Event::Mode {
-                flags,
-                width,
-                height,
-                ..
-            } => {
-                if let WEnum::Value(flags) = flags
-                    && flags.contains(wl_output::Mode::Current)
-                {
-                    output.mode = Some((width, height));
-                }
-            }
-            wl_output::Event::Scale { factor } => output.scale = factor,
-            _ => {}
+        if let Some(output) = state.outputs.get_mut(*index) {
+            apply_output_event(output, event);
         }
     }
 }
@@ -510,19 +1189,50 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, usize> for CaptureState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(output) = state.outputs.get_mut(*index) else {
-            return;
-        };
-        match event {
-            zxdg_output_v1::Event::LogicalPosition { x, y } => {
-                output.logical_position = Some((x, y));
-            }
-            zxdg_output_v1::Event::LogicalSize { width, height } => {
-                output.logical_size = Some((width, height));
-            }
-            _ => {}
+        if let Some(output) = state.outputs.get_mut(*index) {
+            apply_xdg_output_event(output, event);
         }
     }
+}
+
+fn apply_output_event(output: &mut CaptureOutput, event: wl_output::Event) {
+    match event {
+        wl_output::Event::Geometry { x, y, .. } => output.geometry = Some((x, y)),
+        wl_output::Event::Mode {
+            flags,
+            width,
+            height,
+            ..
+        } => {
+            if let WEnum::Value(flags) = flags
+                && flags.contains(wl_output::Mode::Current)
+            {
+                output.mode = Some((width, height));
+            }
+        }
+        wl_output::Event::Scale { factor } => output.scale = factor,
+        _ => {}
+    }
+}
+
+fn apply_xdg_output_event(output: &mut CaptureOutput, event: zxdg_output_v1::Event) {
+    match event {
+        zxdg_output_v1::Event::LogicalPosition { x, y } => {
+            output.logical_position = Some((x, y));
+        }
+        zxdg_output_v1::Event::LogicalSize { width, height } => {
+            output.logical_size = Some((width, height));
+        }
+        _ => {}
+    }
+}
+
+fn active_outputs(outputs: &[CaptureOutput]) -> Vec<(usize, (i32, i32, i32, i32))> {
+    outputs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, output)| output.logical_rect().map(|rect| (index, rect)))
+        .collect()
 }
 
 impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for CaptureState {
@@ -586,12 +1296,7 @@ fn screencopy() -> Result<RgbaImage, String> {
         }
     }
     queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
-    let active: Vec<_> = state
-        .outputs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, output)| output.logical_rect().map(|rect| (index, rect)))
-        .collect();
+    let active = active_outputs(&state.outputs);
     if active.is_empty() {
         return Err(NO_OUTPUTS.to_owned());
     }
@@ -736,9 +1441,51 @@ fn rgba_from_buffer(
 
 #[cfg(test)]
 mod tests {
-    use super::{Monitor, Screen, rgba_from_buffer, target};
+    use super::{
+        ASCII_KEY_BASE, ASCII_KEY_LAST, KEY_ENTER, KEY_SPACE, KEY_TAB, MOD_CONTROL, MOD_META,
+        Monitor, Screen, key_code, keymap_source, modifier_mask, rgba_from_buffer, target,
+        text_key,
+    };
+    use enigo::Key;
     use test_case::test_case;
     use wayland_client::protocol::wl_shm;
+
+    #[test]
+    fn text_keys_map_ascii_and_whitespace() {
+        assert_eq!(text_key('\n'), Some(KEY_ENTER));
+        assert_eq!(text_key('\r'), Some(KEY_ENTER));
+        assert_eq!(text_key('\t'), Some(KEY_TAB));
+        assert_eq!(text_key(' '), Some(KEY_SPACE));
+        assert_eq!(text_key('!'), Some(ASCII_KEY_BASE));
+        assert_eq!(
+            text_key('~'),
+            Some(ASCII_KEY_BASE + (ASCII_KEY_LAST - u32::from('!')))
+        );
+        assert_eq!(text_key('é'), None);
+        assert_eq!(text_key('\u{0}'), None);
+    }
+
+    #[test]
+    fn keymap_contains_ascii_modifiers_and_dynamic_chars() {
+        let source = keymap_source(&['é', '😀']);
+        assert!(source.contains("modifier_map Control { <K37> };"));
+        assert!(source.contains("modifier_map Shift { <K50>, <K62> };"));
+        assert!(source.contains("key <K136> { type = \"ONE_LEVEL\", [ U0021 ] };"));
+        assert!(source.contains("key <K200> { type = \"TWO_LEVEL\", [ U0061, U0041 ] };"));
+        assert!(source.contains("key <K231> { type = \"ONE_LEVEL\", [ U00E9 ] };"));
+        assert!(source.contains("key <K232> { type = \"ONE_LEVEL\", [ U1F600 ] };"));
+    }
+
+    #[test]
+    fn key_and_modifier_lookup() {
+        assert_eq!(key_code(Key::Return), Some(KEY_ENTER));
+        assert_eq!(key_code(Key::F12), Some(super::FUNCTION_KEYS[11]));
+        assert_eq!(key_code(Key::Unicode('a')), text_key('a'));
+        assert_eq!(key_code(Key::Unicode('é')), None);
+        assert_eq!(modifier_mask(Key::Control), Some(MOD_CONTROL));
+        assert_eq!(modifier_mask(Key::Meta), Some(MOD_META));
+        assert_eq!(modifier_mask(Key::Return), None);
+    }
 
     #[test_case(0, 0 => Some((1, 0.0, 0.0)); "negative_origin")]
     #[test_case(199, 100 => Some((1, 99.5, 50.0)); "fractional_position")]
