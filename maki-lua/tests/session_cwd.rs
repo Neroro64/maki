@@ -250,6 +250,7 @@ fn snapshot_discovery_roots_at_the_session_cwd() {
     fs::write(session.path().join("note.txt"), "alpha\n").unwrap();
     let (reg, _host) = shared_host();
     let ctx = ctx_with_session_cwd(reg, session.path());
+    ctx.file_access.set_snapshots_enabled(true);
     ctx.file_access.begin_snapshot_turn(SESSION, 0);
 
     let out = run(&ctx, "write", json!({ "path": "rel.txt", "content": "hi" }))
