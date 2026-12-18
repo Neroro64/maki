@@ -602,6 +602,22 @@ fn bad_input_errors_before_any_session(extra: Value, expected_prefix: &str) {
     assert_eq!(snap["prompt_count"], json!(0));
 }
 
+#[test_case::test_case("research", "without writing files" ; "read_only")]
+#[test_case::test_case("general", "in this brief only" ; "writer")]
+fn ledger_handoff_matches_worker_and_preserves_structured_output(role: &str, handoff: &str) {
+    const BRIEF: &str = ".maki/orchestrate/run/tasks/feature.md";
+    let (reg, _host) = load_task_host();
+    let mut input = task_input(SCENARIO_HAPPY, Some(answer_schema()));
+    input["ledger"] = json!(BRIEF);
+    input["subagent_type"] = json!(role);
+    exec_tool(&reg, TASK_TOOL, input).unwrap();
+    let snap = probe(&reg);
+    let prompt = snap["prompts"][0].as_str().unwrap();
+    for part in [BRIEF, handoff, TASK_PROMPT, STRUCTURED_OUTPUT_TOOL] {
+        assert!(prompt.contains(part), "missing {part}: {prompt}");
+    }
+}
+
 fn typeless_answer_schema() -> Value {
     let mut schema = answer_schema();
     schema.as_object_mut().unwrap().remove("type");
@@ -812,7 +828,12 @@ fn a_session_that_fails_to_open_takes_no_slot() {
 #[test]
 fn background_input_is_on_by_default_and_can_be_turned_off() {
     let advertised = |reg: &ToolRegistry| {
-        reg.get(TASK_TOOL).unwrap().tool.schema()["properties"]["background"].is_object()
+        let props = &reg.get(TASK_TOOL).unwrap().tool.schema()["properties"];
+        assert_eq!(
+            props["background"].is_object(),
+            props["wake_on_finish"].is_object()
+        );
+        props["background"].is_object()
     };
     let mut off = serde_json::Map::new();
     off.insert("allow_background".into(), json!(false));
@@ -925,13 +946,10 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
         SECOND_CALL_ID,
         task_input(SCENARIO_PARKED_SECOND, None),
     );
+    wait_movable(&mut second.events, SECOND_CALL_ID);
     let waiting = wait_live_buf(&mut second.events, SECOND_CALL_ID);
     assert_eq!(buf_text(&waiting), WAITING_FOR_SLOT);
     wait(&reg, json!({ "acquires": 2 }));
-    assert_eq!(
-        request_move(&host.event_handle(), SECOND_CALL_ID),
-        MoveOutcome::NoHook
-    );
     assert!(second.result.try_recv().is_err());
     assert_eq!(probe(&reg)["acquired"], json!(1));
 
@@ -945,7 +963,6 @@ fn a_moved_task_keeps_its_slot_and_the_next_task_waits_visibly() {
 
     wait(&reg, json!({ "parked": SCENARIO_PARKED_SECOND }));
     assert_eq!(buf_text(&waiting), "");
-    wait_movable(&mut second.events, SECOND_CALL_ID);
     release(&reg, SCENARIO_PARKED_SECOND);
     let result = second.finish();
     assert!(!result.backgrounded);
@@ -1172,10 +1189,10 @@ impl Provider for Scripted {
 
 const TASK_LEDGER: &str = ".maki/orchestrate/run/tasks/A.md";
 
-#[test_case::test_case(TASK_LEDGER, true, true ; "shared_files_before_task_brief")]
-#[test_case::test_case(TASK_LEDGER, false, false ; "disabled_read_stays_disabled")]
-#[test_case::test_case("custom.md", true, false ; "unrecognized_ledger_keeps_the_read_instruction")]
-fn ledger_in_first_request(ledger: &str, read_enabled: bool, preload: bool) {
+#[test_case::test_case(TASK_LEDGER, true, 3 ; "shared_files_before_task_brief")]
+#[test_case::test_case(TASK_LEDGER, false, 0 ; "disabled_read_stays_disabled")]
+#[test_case::test_case("custom.md", true, 1 ; "custom_brief")]
+fn ledger_in_first_request(ledger: &str, read_enabled: bool, file_count: usize) {
     const READ: &str = r#"
         maki.api.register_tool({
           name = "read",
@@ -1202,18 +1219,23 @@ fn ledger_in_first_request(ledger: &str, read_enabled: bool, preload: bool) {
     assert_eq!(reply_text(call.finish()), LIVE_ANSWER);
     let messages = rx.recv_timeout(WAIT).unwrap();
     let (prompt, files) = messages.split_last().unwrap();
-    assert!(prompt.user_text().unwrap().contains(ledger));
-    if preload {
-        assert_eq!(files.len(), 3);
-        for (file, path) in files.iter().zip([PLAN, NOTES, ledger]) {
-            assert!(
-                file.user_text()
-                    .unwrap()
-                    .ends_with(&format!("research_sub:{path}"))
-            );
-        }
+    let prompt = prompt.user_text().unwrap();
+    assert!(prompt.contains(ledger));
+    assert!(prompt.contains("Read missing or truncated sections"));
+    assert_eq!(files.len(), file_count);
+    let expected = if file_count == 3 {
+        vec![PLAN, NOTES, ledger]
+    } else if file_count == 1 {
+        vec![ledger]
     } else {
-        assert!(files.is_empty());
+        Vec::new()
+    };
+    for (file, path) in files.iter().zip(expected) {
+        assert!(
+            file.user_text()
+                .unwrap()
+                .ends_with(&format!("research_sub:{path}"))
+        );
     }
 }
 

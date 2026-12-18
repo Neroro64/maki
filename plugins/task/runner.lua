@@ -76,7 +76,7 @@ local schema = {
     ledger = {
       type = "string",
       minLength = 1,
-      description = "Path to this task's ledger brief, usually .maki/orchestrate/<run>/tasks/<id>.md. Read it and the run's plan.md/notes.md before work. Record a compact handoff in your task file; read-only workers return it for the manager to record.",
+      description = "Path to a self-contained task brief, usually .maki/orchestrate/<run>/tasks/<id>.md. Include ownership, dependencies, findings and acceptance checks there.",
     },
     subagent_type = {
       type = "string",
@@ -108,9 +108,14 @@ if opts.allow_model then
 end
 
 if opts.allow_background then
+  schema.properties.wake_on_finish = {
+    type = "boolean",
+    description = "With background=true in a batch, wake the parent as soon as this task unblocks dependent work. Omit for independent results.",
+    needs_background = true,
+  }
   schema.properties.background = {
     type = "boolean",
-    description = "Run in the background. Use ONLY when you have independent foreground work to do right now; use a blocking batch without background=true when waiting on all subagents. Never sleep or poll, end your turn when idle.",
+    description = "Run while you work or to unblock tasks incrementally. End your turn when idle. An idle parent normally wakes once per batch.",
     needs_background = true,
   }
 end
@@ -217,14 +222,12 @@ function Runner.prepare(input, ctx)
   local files
   if input.ledger then
     local run = input.ledger:gsub("\\", "/"):match("^(.+)/tasks/[^/]+%.md$")
-    if run then
-      files = { run .. "/plan.md", run .. "/notes.md", input.ledger }
-    end
-    local instruction = files and "Use the attached ledger files. Read any missing or truncated sections of this task record and the run's plan.md and notes.md before working."
-      or "Read this task record and the run's plan.md and notes.md before working."
-    message = "Task ledger: " .. input.ledger .. "\n" .. instruction
-      .. " Follow its ownership, dependencies and verification owner. Update only your task record with findings, changed invariants, blockers and retained command-result paths. If read-only, return that handoff for the manager to record.\n\n"
-      .. message
+    files = run and { run .. "/plan.md", run .. "/notes.md", input.ledger } or { input.ledger }
+    local handoff = subagent_type == "research" and "Return your handoff to the manager without writing files."
+      or "Record your handoff in this brief only."
+    message = "Task brief: " .. input.ledger
+      .. "\nUse attached files if present. Read missing or truncated sections of the brief. Consult the run's plan.md or notes.md if referenced or needed. "
+      .. handoff .. "\n\n" .. message
   end
 
   return {
