@@ -29,11 +29,8 @@ Subagent types (set via `subagent_type`):
 - `general`: Full tool access. For delegating implementation work.
 
 Notes:
-1. Launch ready independent tasks together. Use `background=true` when you have independent work to do; completion arrives as a notice, so do not poll. Use a blocking batch when you need all results.
-2. The agent's result is not visible to the user. Summarize it in your response.
-3. Each invocation starts fresh. For multi-worker implementation, pass the task's `ledger` brief with known findings, owned files, dependencies and acceptance criteria instead of repeating broad discovery.
-4. One verification owner per worktree runs builds/tests/formatters after sibling edits settle. Other workers report needed checks and exact changes. Independent worktrees may verify concurrently.
-5. Return concise handoffs with file:line refs and command-result paths, not full source or diffs.
+- Batch independent tasks. Block if all results are needed together. Otherwise use background notices, never poll.
+- Each worker starts fresh. Pass a self-contained `ledger` brief for coordinated edits. Summarize results for the user.
 ]]
 
 local examples = {
@@ -78,15 +75,9 @@ local function handler(input, ctx)
   -- the garbage collector it keeps the subagent's event relay alive on an
   -- idle VM.
   local foreground_note, permit
-  local run_in_background = Runner.allow_background and input.background == true
   local ok, out = pcall(function()
-    -- A background task moves before it waits for a slot, so a full house
-    -- never holds the model's turn. Once moved it still queues for a slot
-    -- like any other task. A blocking task only gets its hook once it holds a
-    -- slot. Moving fails where background work is off (a zero
-    -- --background-timeout), and then the task simply runs blocking.
-    if run_in_background then
-      ctx:on_background(receipt)
+    ctx:on_background(receipt)
+    if Runner.allow_background and input.background == true then
       local moved, move_err = ctx:background()
       if not moved then
         foreground_note = string.format(FOREGROUND_NOTE, tostring(move_err))
@@ -100,9 +91,6 @@ local function handler(input, ctx)
     end)
     card:set_lines({})
 
-    if not run_in_background then
-      ctx:on_background(receipt)
-    end
     if Runner.live then
       ctx:live_buf(card)
     end

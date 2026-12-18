@@ -39,9 +39,10 @@ A request carries at most 100 images. Past that, Maki replaces the oldest 25 wit
 
 ## Parallel task handoffs
 
-The default coordination policy reuses the experimental `/orchestrate` ledger
-for multi-worker implementation. Small tasks and read-only research do not need
-a ledger. Each run lives under `.maki/orchestrate/<run>/`:
+`/orchestrate <objective>` assigns a fresh `.maki/orchestrate/<run>/` path.
+Follow-up messages reuse that path. A bare `/orchestrate` toggles the mode.
+Outside this mode, the manager uses a ledger for multi-worker implementation
+but can skip it for small tasks and independent research.
 
 - The manager owns `plan.md`: task IDs, dependencies, file ownership, acceptance
   criteria, status, and one verification owner per worktree.
@@ -49,11 +50,14 @@ a ledger. Each run lives under `.maki/orchestrate/<run>/`:
 - Each worker owns `tasks/<id>.md`, containing its brief and compact handoff.
   Read-only workers return their handoff for the manager to record.
 
-The `task` tool accepts a `ledger` path so a fresh worker can read established
-findings instead of rediscovering them. Independent tasks can run together.
-Background execution is available by default and requires `background = true`.
-Use it when the manager has independent work. Otherwise, a blocking batch waits
-for the ready tasks together.
+Pass the task record path as `task.ledger`. Include ownership, resolved inputs,
+prior findings and acceptance checks in the brief. Workers consult the shared
+files when referenced or needed.
+
+Batch ready tasks together. When one result unlocks more work, set
+`background = true` on the batch children and `wake_on_finish = true` on that
+prerequisite. The manager can dispatch the next task while siblings still run.
+Use a blocking batch when you need every result before continuing.
 
 Workers sharing a worktree leave builds, tests, and formatters to the assigned
 verification owner after edits settle. These are agent instructions, not a

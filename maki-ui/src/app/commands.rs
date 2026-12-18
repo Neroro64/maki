@@ -7,6 +7,7 @@ use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
 use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
 
+use super::orchestrate::Orchestrate;
 use super::{
     AGENT_BUSY_MSG, App, BTW_USAGE_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND, FAST_OFF_MSG, FAST_ON_MSG,
     FAST_PENDING_MSG, MAX_COMMAND_DEPTH, MCP_AUTH_USAGE, QueuedMessage, UNKNOWN_COMMAND_PREFIX,
@@ -144,21 +145,16 @@ impl App {
             "/orchestrate" => {
                 let objective = cmd.args.trim();
                 if objective.is_empty() {
-                    self.orchestrate = !self.orchestrate;
-                    self.orchestrate_armed = self.orchestrate;
-                    self.flash(
-                        if self.orchestrate {
-                            "Orchestrate mode ON - describe the objective; workers coordinate via the .maki/orchestrate ledger".into()
-                        } else {
-                            "Orchestrate mode OFF".into()
-                        },
-                    );
+                    if matches!(self.orchestrate, Orchestrate::Off) {
+                        self.orchestrate = Orchestrate::Armed;
+                        self.flash("Orchestrate mode ON - describe the objective; workers coordinate via the .maki/orchestrate ledger".into());
+                    } else {
+                        self.orchestrate = Orchestrate::Off;
+                        self.flash("Orchestrate mode OFF".into());
+                    }
                     vec![]
                 } else {
-                    // One-shot kickoff: enable and submit the objective as the
-                    // first manager turn.
-                    self.orchestrate = true;
-                    self.orchestrate_armed = true;
+                    self.orchestrate = Orchestrate::Armed;
                     self.submit_or_queue(QueuedMessage {
                         text: objective.to_string(),
                         images: Vec::new(),

@@ -41,7 +41,7 @@ end)
 | Tool | Can move | Notes |
 |------|----------|-------|
 | `bash` | Yes | Once the process has started. See [Bash logs](#bash-logs). |
-| `task` | Yes | Except while it waits for a free subagent slot. |
+| `task` | Yes | A queued task still waits for a free subagent slot after it moves. |
 | `batch` | When every running child can move | The receipt holds the finished children. Each of the rest reports on its own as it finishes. |
 | `code_execution` | No | A budgeted script that calls other tools. |
 | MCP tools | No | |
@@ -138,7 +138,9 @@ maki.setup({
 })
 ```
 
-Inside `batch`, a `background = true` call cannot move by itself. Once only such calls are still running, the whole batch moves.
+Inside `batch`, a `background = true` call cannot move by itself. Once only such calls are still running, the whole batch moves. Tasks waiting for a slot can move with it. The concurrency limit still applies.
+
+Intermediate background task results join the next active turn. By default only the last result wakes an idle parent. Set `wake_on_finish = true` on a task whose result lets the parent start dependent work early.
 
 The batch receipt gives each running subagent its own task id. Each subagent's result names that id, including the last one, which comes back in the batch result. The table shows what each id reaches:
 

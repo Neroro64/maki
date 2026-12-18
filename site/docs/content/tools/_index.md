@@ -270,13 +270,14 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `background` | boolean | no | Run in the background. Use ONLY when you have independent foreground work to do right now; use a blocking batch without background=true when waiting on all subagents. Never sleep or poll, end your turn when idle. |
+| `background` | boolean | no | Run while you work or to unblock tasks incrementally. End your turn when idle. An idle parent normally wakes once per batch. |
 | `description` | string | yes | Short (3-5 words) description of the task |
-| `ledger` | string | no | Path to this task's ledger brief, usually .maki/orchestrate/<run>/tasks/<id>.md. Read it and the run's plan.md/notes.md before work. Record a compact handoff in your task file; read-only workers return it for the manager to record. |
+| `ledger` | string | no | Path to a self-contained task brief, usually .maki/orchestrate/<run>/tasks/<id>.md. Include ownership, dependencies, findings and acceptance checks there. |
 | `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
 | `prompt` | string | yes | Detailed task prompt for the agent |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
 | `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
+| `wake_on_finish` | boolean | no | With background=true in a batch, wake the parent as soon as this task unblocks dependent work. Omit for independent results. |
 
 ### `task_stop` {#task_stop}
 

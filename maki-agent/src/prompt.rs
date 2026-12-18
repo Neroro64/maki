@@ -25,6 +25,11 @@ pub const COMPACTION_USER: &str = include_str!("prompts/compaction_user.md");
 pub const DEFAULT_IDENTITY: &str = include_str!("prompts/system_identity.md");
 pub const DEFAULT_TONE: &str = include_str!("prompts/system_tone.md");
 const COORDINATION: &str = include_str!("prompts/coordination.md");
+const WORKER_COORDINATION: &str = "\
+Stay within your assigned scope and ownership. Respect read-only assignments. \
+Reuse prior findings. Flag conflicts or missing inputs instead of editing outside scope. \
+Leave shared builds, tests and formatting to the verification owner after sibling edits settle. \
+Return a compact handoff: changed invariants, file:line refs, blockers and result paths.";
 
 const DEFAULT_EFFICIENT_TOOLS: &str = include_str!("prompts/efficient_tools.md");
 const INSTRUCTIONS_MARKER: &str = "instructions";
@@ -132,7 +137,11 @@ impl PromptId {
                 include_str!("prompts/general_conventions.md")
             }
             (PromptId::General, Slot::Completion) => include_str!("prompts/general_completion.md"),
+            (PromptId::Research | PromptId::General, Slot::EfficientTools) => {
+                "Most efficient tools: batch, code_execution."
+            }
             (_, Slot::EfficientTools) => DEFAULT_EFFICIENT_TOOLS,
+            (PromptId::Research | PromptId::General, Slot::Coordination) => WORKER_COORDINATION,
             (_, Slot::Coordination) => COORDINATION,
             _ => "",
         }
@@ -472,6 +481,36 @@ mod tests {
         assert!(!assemble(PromptId::General, &s, "").contains("AFTER"));
     }
 
+    #[test_case(PromptId::General ; "general")]
+    #[test_case(PromptId::Research ; "research")]
+    fn workers_do_not_get_manager_duties_or_recursive_delegation(prompt: PromptId) {
+        let out = assemble(prompt, &ResolvedPrompts::default(), "");
+        assert!(out.contains(WORKER_COORDINATION));
+        assert!(!out.contains(COORDINATION.trim_end()));
+        assert!(!out.contains(NATIVE_EFFICIENT_LINE));
+    }
+
+    #[test_case(PromptId::General ; "general")]
+    #[test_case(PromptId::Research ; "research")]
+    fn worker_coordination_respects_custom_templates_and_sections(prompt: PromptId) {
+        const TEMPLATE: &str = "{{coordination}}";
+        const REPLACEMENT: &str = "Custom coordination";
+        const HINT: &str = "Additional coordination";
+        let mut prompts = slots(prompt, &[(Slot::Coordination, HINT)]);
+        prompts.set_template(prompt, TEMPLATE.into());
+        assert_eq!(
+            assemble(prompt, &prompts, ""),
+            format!("{WORKER_COORDINATION}\n{HINT}")
+        );
+        prompts.set_section(prompt, Slot::Coordination, REPLACEMENT.into());
+        assert_eq!(
+            assemble(prompt, &prompts, ""),
+            format!("{REPLACEMENT}\n{HINT}")
+        );
+        prompts.set_template(prompt, "No slots".into());
+        assert_eq!(assemble(prompt, &prompts, ""), "No slots");
+    }
+
     #[test]
     fn research_drops_conventions_but_keeps_efficient_extras() {
         let s = slots(
@@ -483,7 +522,7 @@ mod tests {
         );
         let out = assemble(PromptId::Research, &s, "");
         assert!(!out.contains("DROPPED"));
-        assert!(out.contains(&format!("{NATIVE_EFFICIENT_LINE}, EXTRA.")));
+        assert!(out.contains("Most efficient tools: batch, code_execution, EXTRA."));
     }
 
     #[test_case(PromptId::System, Slot::ToolUsage, true ; "system_tool_usage")]

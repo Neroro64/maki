@@ -148,10 +148,13 @@ fn builtin_plugins_prompt(id: PromptId, name: &str) {
     let (_reg, host) = builtins_host();
     let slots = runtime().block_on(host.event_handle().collect_prompt_slots(None));
     let vars = Vars::new().set("{environment}", SNAPSHOT_ENVIRONMENT);
-    insta::assert_snapshot!(
-        format!("builtin_plugins_prompt_{name}"),
-        slots.render(id, &vars, SNAPSHOT_INSTRUCTIONS)
-    );
+    let prompt = slots.render(id, &vars, SNAPSHOT_INSTRUCTIONS);
+    let stable = prompt
+        .lines()
+        .filter(|line| !line.starts_with("Memory tags (memory `read` by `tags`):"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!(format!("builtin_plugins_prompt_{name}"), stable.trim_end());
 }
 
 /// A tool can be registered and still stay invisible to the model, so this

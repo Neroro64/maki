@@ -633,6 +633,47 @@ fn a_task_moved_without_allow_background_has_no_message_tool_and_still_reports()
     assert_eq!(done_text(&host.task_done()), (RESULT.to_owned(), false));
 }
 
+#[test]
+fn a_background_batch_moves_before_queued_subagents_get_a_slot() {
+    let mut host = Host::task_with_slots(Arc::new(ToolRegistry::new()), 1);
+    host.host
+        .load_source_with_permissions(BATCH_PLUGIN, BATCH, PluginPermissions::trusted())
+        .unwrap();
+    let chat = Chat::live();
+    let parked = Parked::new(RESULT);
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    ctx.provider = Arc::clone(&parked.provider);
+    let tasks = [NAME, SECOND_NAME].map(|name| {
+        json!({
+            "tool": TASK_TOOL, "description": name, "prompt": PROMPT,
+            "background": true, "wake_on_finish": true,
+        })
+    });
+    let count = tasks.len();
+    let reg = Arc::clone(&host.reg);
+    let (tx, rx) = sync_channel(1);
+    let call = thread::spawn(move || {
+        tx.send(exec(&reg, BATCH_TOOL, json!({ "tool_calls": tasks }), &ctx))
+            .ok();
+    });
+    parked.wait_started();
+    let result = rx.recv_timeout(WAIT).expect("receipt before slot release");
+    call.join().unwrap();
+    assert!(result.backgrounded);
+    assert_eq!(done_text(&result).0.matches(LISTED_TASK).count(), count);
+    assert!(parked.started.try_recv().is_err());
+    parked.release.send(()).unwrap();
+    parked.wait_started();
+    let notices = poll_until("first result while second task is parked", || {
+        Some(chat.mailbox.claim_wake()).filter(|notices| !notices.is_empty())
+    });
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].first_text_content().unwrap().contains(RESULT));
+    parked.release.send(()).unwrap();
+    assert!(!done_text(&host.task_done()).1);
+}
+
 /// The model sent its background tasks out in one batch, and the batch moved
 /// as one call. The receipt lists each subagent's id. The batch's id reaches
 /// all of them, a subagent's own id reaches just that one, and stopping one

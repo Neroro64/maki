@@ -728,9 +728,6 @@ function Batch:report_finished()
   end
   for _, c in ipairs(self.children) do
     if TERMINAL[c.status] and not c.reported then
-      -- A background subagent inside a batch is part of a parallel fan-out;
-      -- queue its intermediate notice quietly so it rides any active turn and
-      -- only the final child wakes an idle parent once the whole batch settles.
       c.reported = self.ctx:report_part({
         tool = c.tool,
         name = header_text(c),
@@ -738,7 +735,7 @@ function Batch:report_finished()
         output = c.output,
         is_error = c.status == STATUS.ERROR,
         format = c.format,
-        wake = not (c.background and c.task_id),
+        wake = not (c.background and c.task_id) or c.params.wake_on_finish == true,
       }) == true
     end
   end

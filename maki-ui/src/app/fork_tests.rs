@@ -116,68 +116,55 @@ fn model_tier_shortcuts_cycle_without_editing_input(
 }
 
 #[test]
-fn orchestrate_toggle_and_objective_kickoff() {
+fn orchestrate_toggle_reuses_the_ledger_until_disabled() {
     let mut app = test_app();
-    assert!(!app.orchestrate);
-
-    // bare command toggles on and arms the full protocol
-    app.execute_command(cmd("/orchestrate"), 0);
-    assert!(app.orchestrate && app.orchestrate_armed);
-    let flash = app.status_bar.flash_text().unwrap();
-    assert!(flash.contains("ON"), "flash={flash:?}");
-
-    // the next message carries the full protocol, then the flag disarms
-    let actions = app.submit_or_queue(QueuedMessage {
+    let msg = QueuedMessage {
         text: "build the thing".into(),
         images: Vec::new(),
-    });
-    let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
-        panic!("expected a send");
     };
-    assert!(input.message.contains("# ORCHESTRATE MODE"));
-    assert!(input.message.ends_with("build the thing"));
-    assert!(!app.orchestrate_armed);
-    assert!(app.orchestrate, "toggle stays on for later turns");
+    assert_eq!(app.build_agent_input(&msg).message, msg.text);
+    app.execute_command(cmd("/orchestrate"), 0);
+    assert!(app.status_bar.flash_text().unwrap().contains("ON"));
+    assert!(app.orchestrate.wrap("").is_empty());
 
-    // agent is streaming now, so the next message queues instead of sending
-    let actions = app.submit_or_queue(QueuedMessage {
-        text: "keep going".into(),
-        images: Vec::new(),
-    });
-    assert!(actions.is_empty(), "queued while streaming");
+    let first = app.build_agent_input(&msg).message;
+    let ledger = ledger_path(&first);
+    assert!(first.contains("# ORCHESTRATE MODE"));
+    assert!(first.ends_with(&msg.text));
+    let follow_up = app.build_agent_input(&msg).message;
+    assert_eq!(ledger_path(&follow_up), ledger);
+    assert!(!follow_up.contains("# ORCHESTRATE MODE"));
+    assert!(follow_up.ends_with(&msg.text));
+
+    app.execute_command(cmd("/orchestrate"), 0);
+    assert_eq!(app.build_agent_input(&msg).message, msg.text);
+}
+
+fn ledger_path(message: &str) -> &str {
+    message
+        .lines()
+        .find_map(|line| line.strip_prefix("Ledger: `.maki/orchestrate/"))
+        .and_then(|path| path.strip_suffix("/`"))
+        .unwrap()
 }
 
 #[test]
-fn orchestrate_with_objective_starts_the_run_immediately() {
+fn orchestrate_with_objective_starts_a_fresh_run_immediately() {
     let mut app = test_app();
-    assert!(!app.orchestrate);
-
+    app.execute_command(cmd("/orchestrate"), 0);
+    let first = app.orchestrate.wrap("previous objective");
     let actions = app.execute_command(cmd("/orchestrate ship the feature"), 0);
-    assert!(app.orchestrate, "mode stays on for later turns");
-    assert!(
-        !app.orchestrate_armed,
-        "protocol was consumed by the kickoff"
-    );
     let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
         panic!("expected the objective to go out as a turn");
     };
     assert!(input.message.contains("# ORCHESTRATE MODE"));
     assert!(input.message.ends_with("ship the feature"));
-    // armed was consumed by the kickoff message
-    assert!(!app.orchestrate_armed);
-}
-
-#[test]
-fn orchestrate_off_sends_messages_untouched() {
-    let mut app = test_app();
+    assert_ne!(ledger_path(&first), ledger_path(&input.message));
     let actions = app.submit_or_queue(QueuedMessage {
-        text: "plain message".into(),
+        text: "keep going".into(),
         images: Vec::new(),
     });
-    let Some(Action::SendMessage(input)) = actions.into_iter().next() else {
-        panic!("expected a send");
-    };
-    assert_eq!(input.message, "plain message");
+    assert!(actions.is_empty(), "queued while streaming");
 }
 
 /// The toggle is per-session like yolo, so it has to reach the log, and the
