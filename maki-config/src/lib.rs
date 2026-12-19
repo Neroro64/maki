@@ -751,6 +751,7 @@ pub struct UiFileConfig {
     pub typewriter_ms_per_char: Option<u64>,
     pub mouse_scroll_lines: Option<u32>,
     pub thinking_lines: Option<ThinkingLines>,
+    pub collapse_agent_output: Option<bool>,
     pub theme: Option<ThemePair>,
     pub clock_format: Option<ClockFormat>,
     #[merge(nested_option)]
@@ -1352,6 +1353,12 @@ pub struct UiConfig {
     )]
     pub thinking_lines: ThinkingLines,
 
+    #[config(
+        default = true,
+        desc = "Hide all but the last two activity entries per turn and keep the final answer visible. Click to toggle"
+    )]
+    pub collapse_agent_output: bool,
+
     #[config(default = ClockFormat::System, ty = "String", default_doc = "system", desc = "Clock format for timestamps: \"12h\", \"24h\", or \"system\" (follow the OS preference, 24h when unknown)")]
     pub clock_format: ClockFormat,
 
@@ -1383,6 +1390,7 @@ impl UiConfig {
             thinking_lines: f
                 .thinking_lines
                 .unwrap_or(ThinkingLines::Tail(DEFAULT_THINKING_LINES)),
+            collapse_agent_output: f.collapse_agent_output.unwrap_or(true),
             clock_format: f.clock_format.unwrap_or_default(),
             theme: f.theme,
             tool_output_lines: ToolOutputLines::from_file(f.tool_output_lines),
@@ -3237,6 +3245,7 @@ mod tests {
     fn empty_config_returns_defaults() {
         let config = RawConfig::default().into_config(&[]).unwrap();
         assert!(config.ui.splash_animation);
+        assert!(config.ui.collapse_agent_output);
         assert_eq!(config.ui.notifications, NotificationMethod::Auto);
         assert_eq!(config.agent.max_output_bytes, DEFAULT_MAX_OUTPUT_BYTES);
         assert_eq!(
@@ -3246,6 +3255,17 @@ mod tests {
         assert_eq!(
             config.storage.max_log_bytes,
             DEFAULT_MAX_LOG_BYTES_MB * 1024 * 1024
+        );
+    }
+
+    #[test_case(false ; "disabled")]
+    #[test_case(true ; "enabled")]
+    fn collapse_agent_output_deserializes(value: bool) {
+        let raw: RawConfig =
+            toml::from_str(&format!("[ui]\ncollapse_agent_output = {value}\n")).unwrap();
+        assert_eq!(
+            raw.into_config(&[]).unwrap().ui.collapse_agent_output,
+            value
         );
     }
 

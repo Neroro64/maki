@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use super::super::code_view::SectionFlags;
 use super::super::tool_display::{ElapsedSpan, HighlightRequest, ToolLines};
+use super::activity::Fold;
 use ratatui::text::{Line, Span};
 use std::cell::Cell;
 use std::mem;
@@ -69,6 +70,7 @@ impl HighlightKey {
 pub(super) struct Segment {
     lines: Arc<Vec<Line<'static>>>,
     pub images: Vec<InlineImage>,
+    pub fold: Fold,
     pub tool_id: Option<String>,
     /// Drawn on the first row only, left of the body. The height cache does
     /// not see it, so set it before `set_lines`.
@@ -150,6 +152,9 @@ impl Segment {
     /// and the copy path all read this one number, so none of them can
     /// disagree on how tall a segment is.
     pub fn height(&self, width: u16) -> u16 {
+        if self.fold.hidden() {
+            return 0;
+        }
         self.images
             .iter()
             .fold(self.text_height(width), |height, image| {
@@ -162,6 +167,9 @@ impl Segment {
     /// transcript pays for the whole document just to place a thumb that is
     /// allowed to be a little off until the segment is reflowed.
     pub fn scrollbar_height(&self) -> u16 {
+        if self.fold.hidden() {
+            return 0;
+        }
         let text = self.cached_height.get().map_or_else(
             || u16::try_from(self.lines.len()).unwrap_or(u16::MAX),
             |cached| cached.height,
@@ -446,20 +454,20 @@ impl<'a> RowWalk<'a> {
 
 pub(super) struct SegmentCache {
     segments: Vec<Segment>,
-    msg_count: usize,
+    msg_starts: Vec<usize>,
 }
 
 impl SegmentCache {
     pub fn new() -> Self {
         Self {
             segments: Vec::new(),
-            msg_count: 0,
+            msg_starts: Vec::new(),
         }
     }
 
     pub fn clear(&mut self) {
         self.segments.clear();
-        self.msg_count = 0;
+        self.msg_starts.clear();
     }
 
     pub fn push(&mut self, seg: Segment) {
@@ -485,16 +493,23 @@ impl SegmentCache {
             .push(Segment::with_tool(instruction_id(tool_id)));
     }
 
-    pub fn needs_rebuild(&self, msg_len: usize) -> bool {
-        self.msg_count != msg_len
-    }
-
-    pub fn mark_built(&mut self, count: usize) {
-        self.msg_count = count;
+    pub fn begin_message(&mut self) {
+        self.msg_starts.push(self.len());
+        self.push_spacer_if_needed();
     }
 
     pub fn msg_count(&self) -> usize {
-        self.msg_count
+        self.msg_starts.len()
+    }
+
+    pub fn message_segments(&mut self, index: usize) -> &mut [Segment] {
+        let start = self.msg_starts[index];
+        let end = self
+            .msg_starts
+            .get(index + 1)
+            .copied()
+            .unwrap_or(self.len());
+        &mut self.segments[start..end]
     }
 
     pub fn segments(&self) -> &[Segment] {
@@ -522,9 +537,8 @@ impl SegmentCache {
     /// The segment a message drew, so a message that changes in place can
     /// be drawn again.
     pub fn find_by_msg_index(&self, index: usize) -> Option<usize> {
-        self.segments
-            .iter()
-            .position(|s| s.msg_index == Some(index))
+        let start = *self.msg_starts.get(index)?;
+        Some(start + usize::from(start != 0))
     }
 
     pub fn len(&self) -> usize {

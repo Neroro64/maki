@@ -848,7 +848,7 @@ pub fn history_to_display(
                             ..
                         } if !thinking.is_empty() => {
                             let role = if *progress_update {
-                                DisplayRole::Assistant
+                                DisplayRole::Progress
                             } else {
                                 DisplayRole::Thinking
                             };
@@ -1532,7 +1532,7 @@ mod tests {
     }
 
     #[test_case(false, DisplayRole::Thinking ; "reasoning")]
-    #[test_case(true, DisplayRole::Assistant ; "progress_update")]
+    #[test_case(true, DisplayRole::Progress ; "progress_update")]
     fn history_to_display_thinking_blocks(progress_update: bool, role: DisplayRole) {
         let msgs = vec![Message {
             role: Role::Assistant,

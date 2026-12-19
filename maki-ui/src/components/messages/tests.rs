@@ -957,6 +957,153 @@ fn user_message_shows_as_typed(text: &str) {
     assert_eq!(rows.join("\n"), format!("{}{text}", user_style().label));
 }
 
+#[test_case(true ; "default_folds")]
+#[test_case(false ; "opt_out")]
+fn activity_keeps_two_recent_steps_and_the_answer(enabled: bool) {
+    const EARLY: &str = "checking options";
+    const THINKING: &str = "compare results";
+    const ANSWER: &str = "final response";
+    const TOOL: &str = "recent_call";
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            collapse_agent_output: enabled,
+            typewriter_ms_per_char: 0,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "prompt".into()));
+    panel.progress_update(EARLY.into());
+    panel.tool_start(start(TOOL, BASH_TOOL_NAME));
+    panel.tool_done(done(TOOL));
+    assert!(view_text(&mut panel).contains(EARLY));
+    panel.thinking_delta(THINKING);
+    let live = view_text(&mut panel);
+    assert_eq!(live.contains(EARLY), !enabled, "{live}");
+    assert!(live.contains(THINKING) && live.contains(TOOL), "{live}");
+    panel.text_delta(ANSWER);
+    let streaming = view_text(&mut panel);
+    assert_eq!(streaming.contains("1 earlier step"), enabled, "{streaming}");
+    assert_eq!(streaming.contains(EARLY), !enabled);
+    for visible in ["prompt", TOOL, THINKING, ANSWER] {
+        assert!(streaming.contains(visible), "{streaming}");
+    }
+    panel.flush();
+    assert_eq!(view_text(&mut panel), streaming);
+    panel.load_messages(panel.messages.clone());
+    assert_eq!(view_text(&mut panel), streaming);
+}
+
+#[test]
+fn activity_does_not_count_a_progress_update_as_an_answer() {
+    let mut panel = panel_without_typewriter();
+    panel.push(DisplayMessage::new(DisplayRole::User, "prompt".into()));
+    for update in ["earliest", "middle", "latest"] {
+        panel.progress_update(update.into());
+    }
+    let folded = view_text(&mut panel);
+    assert!(
+        !folded.contains("earliest") && folded.contains("middle") && folded.contains("latest"),
+        "{folded}"
+    );
+    panel.progress_update("pending".into());
+    panel.scroll_to_segment(first_row_of(&panel, "earliest", 0).seg);
+    let expanded = view_text(&mut panel);
+    assert!(
+        expanded.contains("earliest") && expanded.contains("pending"),
+        "{expanded}"
+    );
+}
+
+#[test]
+fn folded_activity_is_clickable_searchable_and_not_copied() {
+    const HIDDEN: &str = "early_call";
+    const ANSWER: &str = "result ready";
+    let mut panel = panel_without_typewriter();
+    panel.push(DisplayMessage::new(DisplayRole::User, "prompt".into()));
+    panel.tool_start(start(HIDDEN, BASH_TOOL_NAME));
+    panel.push(DisplayMessage::new(
+        DisplayRole::Notice,
+        "still visible".into(),
+    ));
+    panel.progress_update("progress".into());
+    panel.thinking_delta("reasoning");
+    panel.tool_start(start("latest_call", BASH_TOOL_NAME));
+    panel.tool_done(done("latest_call"));
+    panel.text_delta(ANSWER);
+    panel.flush();
+    rebuild(&mut panel);
+    panel.tool_done(done_with_instructions(HIDDEN));
+    let folded = view_text(&mut panel);
+    assert!(
+        folded.contains("2 earlier steps") && folded.contains("still visible"),
+        "{folded}"
+    );
+    assert!(
+        !folded.contains(HIDDEN) && !folded.contains("progress"),
+        "{folded}"
+    );
+    let target = first_row_of(&panel, HIDDEN, 0).seg;
+    let instruction = panel
+        .cache
+        .find_by_tool_id(&segment::instruction_id(HIDDEN))
+        .unwrap();
+    assert_eq!(panel.cache.get(instruction).unwrap().height(VIEW_WIDTH), 0);
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    let sel = make_sel(
+        &panel,
+        area,
+        (0, 0),
+        (panel.layout().total_rows() - 1, VIEW_WIDTH - 1),
+    );
+    let copied = panel.extract_selection_text(&sel, area);
+    assert!(
+        copied.contains(ANSWER) && !copied.contains(HIDDEN),
+        "{copied}"
+    );
+    let row = folded
+        .lines()
+        .position(|line| line.contains(EXPAND_HINT))
+        .unwrap() as u16;
+    assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
+    let expanded = view_text(&mut panel);
+    assert!(
+        expanded.contains(HIDDEN) && expanded.contains("progress"),
+        "{expanded}"
+    );
+    assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
+    assert_eq!(view_text(&mut panel), folded);
+    panel.scroll_to_segment(target);
+    assert!(view_text(&mut panel).contains(HIDDEN));
+    assert_eq!(panel.cache.find_by_tool_id(HIDDEN), Some(target));
+}
+
+#[test]
+fn restored_turns_fold_independently() {
+    let mut panel = panel_without_typewriter();
+    for prompt in ["first", "second"] {
+        panel.push(DisplayMessage::new(DisplayRole::User, prompt.into()));
+        panel.progress_update(format!("{prompt} progress"));
+        panel.thinking_delta("checking");
+        panel.tool_start(start(prompt, BASH_TOOL_NAME));
+        panel.tool_done(done(prompt));
+        panel.text_delta(&format!("{prompt} answer"));
+        panel.flush();
+    }
+    panel.load_messages(panel.messages.clone());
+    let folded = view_text(&mut panel);
+    assert_eq!(folded.matches("1 earlier step").count(), 2, "{folded}");
+    assert!(folded.contains("first answer") && folded.contains("second answer"));
+    panel.scroll_to_segment(first_row_of(&panel, "first progress", 0).seg);
+    let expanded = buffer_text(&render(&mut panel, 40, 40));
+    assert!(
+        expanded.contains("first progress") && !expanded.contains("second progress"),
+        "{expanded}"
+    );
+    panel.load_messages(panel.messages.clone());
+    assert_eq!(view_text(&mut panel), folded);
+}
+
 #[test]
 fn search_text_includes_role_label() {
     let md = "# Heading\n\nSome **bold** text";

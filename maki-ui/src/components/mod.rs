@@ -578,6 +578,7 @@ pub struct PluginItemRole {
 pub enum DisplayRole {
     User,
     Assistant,
+    Progress,
     Thinking,
     Tool(Box<ToolRole>),
     PluginItem(Box<PluginItemRole>),

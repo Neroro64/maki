@@ -4046,17 +4046,19 @@ fn setup_happy_path() {
 }
 
 #[test]
-fn setup_reads_a_negative_thinking_lines() {
+fn setup_reads_transcript_folding_settings() {
     let host = PluginHost::new(fresh_registry()).unwrap();
     let raw = host
         .send_run_init_lua(
-            "maki.setup({ ui = { thinking_lines = -1 } })".to_owned(),
+            "maki.setup({ ui = { thinking_lines = -1, collapse_agent_output = false } })"
+                .to_owned(),
             "test_init.lua".to_owned(),
             None,
         )
         .unwrap()
         .expect("expected Some(RawConfig)");
     assert_eq!(raw.ui.thinking_lines, Some(ThinkingLines::Never));
+    assert_eq!(raw.ui.collapse_agent_output, Some(false));
 }
 
 #[test]

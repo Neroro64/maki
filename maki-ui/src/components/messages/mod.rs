@@ -1,3 +1,4 @@
+mod activity;
 mod render;
 mod scroll;
 mod segment;
@@ -7,6 +8,7 @@ mod tests;
 
 pub use self::scroll::ScrollPos;
 
+use self::activity::{ActivityFolds, Fold};
 use self::render::RenderCursor;
 use self::scroll::Layout;
 use self::segment::{Segment, SegmentCache, body_width};
@@ -98,6 +100,7 @@ pub struct MessagesPanel {
     /// status bar does not walk the document again just to ask.
     following_bottom: bool,
     cache: SegmentCache,
+    activity: Option<ActivityFolds>,
     hl_worker: RenderWorker,
     /// Renders a non-tool message's markdown off the UI thread, so loading a
     /// transcript shows plain lines instead of blocking on syntect.
@@ -178,6 +181,7 @@ impl MessagesPanel {
             viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w.saturating_sub(1)),
             following_bottom: true,
             cache: SegmentCache::new(),
+            activity: ui_config.collapse_agent_output.then(ActivityFolds::default),
             hl_worker: RenderWorker::new(),
             lines_worker: render::LinesWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
@@ -293,6 +297,9 @@ impl MessagesPanel {
         self.messages = msgs;
         self.cache.clear();
         self.expanded_tools.clear();
+        if let Some(activity) = &mut self.activity {
+            *activity = ActivityFolds::default();
+        }
         self.lua_clicks.clear();
         self.live_bufs.clear();
         self.watched_bufs.clear();
@@ -319,7 +326,7 @@ impl MessagesPanel {
     pub fn progress_update(&mut self, text: String) {
         self.flush();
         self.messages
-            .push(DisplayMessage::new(DisplayRole::Assistant, text));
+            .push(DisplayMessage::new(DisplayRole::Progress, text));
     }
 
     pub fn tool_pending(&mut self, id: String, name: &str) {
@@ -771,7 +778,7 @@ impl MessagesPanel {
         self.messages
             .iter()
             .filter(|message| {
-                message.role == DisplayRole::Assistant
+                matches!(message.role, DisplayRole::Assistant | DisplayRole::Progress)
                     && (message.images.is_empty() || message.text != IMAGE_PLACEHOLDER)
             })
             .map(|message| message.text.as_str())
@@ -905,6 +912,9 @@ impl MessagesPanel {
     }
 
     pub fn scroll_to_segment(&mut self, segment_index: usize) {
+        if let Some(Fold::Hidden(turn)) = self.cache.get(segment_index).map(|s| &s.fold) {
+            self.toggle_activity(*turn);
+        }
         self.scroll_to(ScrollPos {
             seg: segment_index,
             row: 0,
@@ -997,6 +1007,11 @@ impl MessagesPanel {
         let Some(seg) = self.cache.get(pos.seg) else {
             return false;
         };
+        if let Fold::Header(turn) = seg.fold {
+            self.toggle_activity(turn);
+            self.scroll_to(self.scroll);
+            return true;
+        }
         if !seg.images.is_empty() && pos.row >= seg.text_height(width) {
             return false;
         }
@@ -1206,7 +1221,17 @@ impl MessagesPanel {
                 assistant.label_style(),
             );
         }
+        let built = self.cache.msg_count();
         self.rebuild_line_cache();
+        if let Some(activity) = &mut self.activity {
+            activity.refresh(
+                &mut self.cache,
+                &self.messages,
+                if theme_changed { 0 } else { built },
+                !self.streaming_thinking.is_empty(),
+                !self.streaming_text.is_empty(),
+            );
+        }
         if self.in_progress_count() > 0 || self.elapsed_due().is_some() {
             self.update_spinners();
         }
@@ -1236,6 +1261,9 @@ impl MessagesPanel {
         {
             if cursor.past_bottom() {
                 break;
+            }
+            if seg.fold.hidden() {
+                continue;
             }
             let highlight = self.highlight_segment == Some(i);
             let style = if seg.tool_id.is_some() {
@@ -1822,18 +1850,15 @@ impl MessagesPanel {
     }
 
     fn rebuild_line_cache(&mut self) {
-        if !self.cache.needs_rebuild(self.messages.len()) {
-            return;
-        }
         for i in self.cache.msg_count()..self.messages.len() {
             let msg = &self.messages[i];
+            self.cache.begin_message();
 
             if let DisplayRole::Tool(t) = &msg.role {
                 let exp = self.expanded_tools.get(&t.id).copied().unwrap_or_default();
                 let status = t.status;
                 let tl = Self::build_tool_segment_lines(msg, status, &self.rctx(), exp);
                 let id = t.id.clone();
-                self.cache.push_spacer_if_needed();
                 let mut seg = Segment::with_tool(id.clone());
                 seg.apply_highlight(tl, &self.hl_worker);
                 seg.set_images(message_images(msg));
@@ -1849,7 +1874,6 @@ impl MessagesPanel {
                 }
             } else {
                 let view = message_view(msg, self.thinking_lines, self.viewport_width, false);
-                self.cache.push_spacer_if_needed();
                 let seg_idx = self.cache.len();
                 let mut seg = Segment::with_lines(view.lines, Some(i));
                 seg.gutter = view.gutter;
@@ -1861,7 +1885,6 @@ impl MessagesPanel {
                 }
             }
         }
-        self.cache.mark_built(self.messages.len());
     }
 
     /// Clamps the scroll position against the document end and applies the
@@ -1909,6 +1932,9 @@ impl MessagesPanel {
         for i in indices {
             if rows >= row_budget {
                 return;
+            }
+            if self.cache.segments()[i].fold.hidden() {
+                continue;
             }
             rows += self.reflowed_height(i, width);
             self.send_pending_restore(i);
@@ -2013,7 +2039,7 @@ fn message_images(
 fn message_style(role: &DisplayRole) -> RoleStyle {
     match role {
         DisplayRole::User => user_style(),
-        DisplayRole::Assistant => assistant_style(),
+        DisplayRole::Assistant | DisplayRole::Progress => assistant_style(),
         DisplayRole::Thinking => thinking_style(),
         DisplayRole::Error => error_style(),
         DisplayRole::Done => done_style(),
