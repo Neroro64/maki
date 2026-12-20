@@ -2345,6 +2345,11 @@ impl App {
     /// {mode} is the one the key was pressed in. A fallback must not type in
     /// insert mode a key a plugin matched in normal mode.
     fn handle_chat_key(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) -> Vec<Action> {
+        if key::CYCLE_TRANSCRIPT.matches(key) {
+            let status = self.active_chat().cycle_transcript();
+            self.flash(status.into());
+            return vec![];
+        }
         if !self.chat_accepts_input() {
             return match key.code {
                 KeyCode::Tab if !self.is_bash_input() => self.toggle_mode(),

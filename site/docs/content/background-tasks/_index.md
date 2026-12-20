@@ -84,13 +84,14 @@ Other moved calls cannot prompt. A tool they call after the move is denied unles
 
 ### `/tasks`
 
-`/tasks` or `Ctrl+X` lists moved calls and subagents, with their running time and, for subagents, their cost. A moved `batch` lists each of its calls as a task of its own:
+`/tasks` or `Ctrl+X` lists moved calls and subagents, with their running time and, for subagents, their cost. When space allows, a running task also shows its current tool, whether it is thinking or writing, or whether it needs permission or sign-in. A moved `batch` lists each of its calls as a task of its own:
 
 ```
   Running
-  ⠹ Start the dev server                    30s · bash
+  ⠹ Start the dev server      Running bash  30s          bash
+  ⠹ Update the tests      Needs permission  12s  $0.002  task
   Finished
-  ✓ Review the diff                23s · $0.004 · task
+  ✓ Review the diff                         23s  $0.004  task
 ```
 
 | Key | Effect |

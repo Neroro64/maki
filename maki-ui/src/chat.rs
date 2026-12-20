@@ -407,6 +407,14 @@ impl Chat {
         self.messages_panel.follows_bottom()
     }
 
+    pub(crate) fn cycle_transcript(&mut self) -> &'static str {
+        self.messages_panel.cycle_transcript()
+    }
+
+    pub(crate) fn task_activity(&self) -> Option<String> {
+        self.messages_panel.task_activity()
+    }
+
     pub fn scroll_to_top(&mut self) {
         self.messages_panel.scroll_to_top();
     }

@@ -26,6 +26,8 @@ use crate::components::{
 };
 use crate::repaint::Dirty;
 
+const NEEDS_PERMISSION: &str = "Needs permission";
+const NEEDS_SIGN_IN: &str = "Needs sign-in";
 const UNKNOWN_TASK_ERR: &str = "unknown task: ";
 const MAIN_DELETE_ERR: &str = "cannot delete the main chat";
 const RUNNING_DELETE_ERR: &str = "task is still running: ";
@@ -208,6 +210,8 @@ pub(crate) struct TaskInfo {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<TaskStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    activity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     plugin: Option<Arc<str>>,
     /// The tool whose call the task runs: `task` for a subagent, moved or
@@ -694,6 +698,17 @@ impl App {
                 session: self.state.session.id,
                 name: chat.name.clone(),
                 status: chat.task_id().map(|_| chat.task_status()),
+                activity: chat.task_id().and_then(|id| {
+                    if chat.task_status() != TaskStatus::Working {
+                        None
+                    } else if self.permission_prompt.is_asking_subagent(id) {
+                        Some(NEEDS_PERMISSION.to_owned())
+                    } else if chat.auth_parked {
+                        Some(NEEDS_SIGN_IN.to_owned())
+                    } else {
+                        chat.task_activity()
+                    }
+                }),
                 plugin: chat.plugin.clone(),
                 tool: chat
                     .task_id()
@@ -935,6 +950,8 @@ mod tests {
     use crate::chat::{DONE_TEXT, ERROR_TEXT};
     use crate::components::input::Placeholder;
     use crate::components::keybindings::key;
+    use crate::components::messages::TASK_WRITING;
+    use crate::components::permission_prompt::ProjectAnswers;
     use crate::components::{Overlay, Status};
     use crate::repaint::Cadence;
     use maki_agent::{Envelope, SharedBuf, ToolOutput};
@@ -952,6 +969,56 @@ mod tests {
     const FINAL_OUTPUT: &str = "test result: ok";
     const SUB_TOOL: &str = "bash";
     const SUB_CALL_ID: &str = "toolu_sub_call";
+
+    #[test]
+    fn task_activity_tracks_waits_and_terminal_state() {
+        let mut app = app_with_subagent_id(TASK_ID);
+        app.permission_prompt.push(
+            OTHER_ID.into(),
+            ToolKey::native(SUB_TOOL),
+            vec![],
+            Some(OTHER_ID.into()),
+            ProjectAnswers::Saved,
+            None,
+        );
+        app.permission_prompt.push(
+            SUB_CALL_ID.into(),
+            ToolKey::native(SUB_TOOL),
+            vec![],
+            Some(TASK_ID.into()),
+            ProjectAnswers::Saved,
+            None,
+        );
+        app.chats[1].auth_parked = true;
+        let tasks = serde_json::to_value(app.tasks()).unwrap();
+        assert!(tasks[0].get("activity").is_none());
+        assert_eq!(tasks[1]["activity"], NEEDS_PERMISSION);
+
+        app.permission_prompt.drop_subagent(TASK_ID);
+        assert_eq!(app.tasks()[1].activity.as_deref(), Some(NEEDS_SIGN_IN));
+        app.chats[1].auth_parked = false;
+        assert_eq!(app.tasks()[1].activity.as_deref(), Some(TASK_WRITING));
+        subagent_event(&mut app, tool_start(SUB_CALL_ID, SUB_TOOL));
+        assert_eq!(app.tasks()[1].activity, Some(format!("Running {SUB_TOOL}")));
+
+        app.chats[1].auth_parked = true;
+        close_subagent_transcript(&mut app, TASK_ID);
+        let tasks = serde_json::to_value(app.tasks()).unwrap();
+        assert!(tasks[1].get("activity").is_none());
+        app.remove_task(TASK_ID).unwrap();
+        assert!(app.tasks().iter().all(|task| task.id.as_ref() != TASK_ID));
+    }
+
+    #[test]
+    fn idle_task_omits_activity_even_when_parked() {
+        let mut app = test_app();
+        let info = subagent_info(MONITOR_ID, BUILD_NAME);
+        app.open_plugin_task(&info, Arc::from(MONITOR_PLUGIN));
+        app.chats[1].auth_parked = true;
+        let tasks = serde_json::to_value(app.tasks()).unwrap();
+        assert_eq!(tasks[1]["status"], "idle");
+        assert!(tasks[1].get("activity").is_none());
+    }
 
     fn call_id(n: usize) -> String {
         format!("{TASK_ID}_{n}")

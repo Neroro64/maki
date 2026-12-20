@@ -257,6 +257,12 @@ impl PermissionPrompt {
         self.queue.iter().any(|request| request.id == id)
     }
 
+    pub(crate) fn is_asking_subagent(&self, id: &str) -> bool {
+        self.queue
+            .iter()
+            .any(|request| request.subagent_id.as_deref() == Some(id))
+    }
+
     pub(crate) fn tool(&self) -> Option<&ToolKey> {
         self.queue.front().map(|request| &request.tool)
     }

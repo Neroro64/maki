@@ -47,7 +47,9 @@ async fn roundtrip(
 /// `plugin` field.
 ///
 /// @return (table|nil, string|nil) Array of `{id, session, name, focused, status?, plugin?,
-///   tool?, parent?, part?, wrapper?, started_at?, ended_at?, cost?}`, or nil and an error.
+///   tool?, parent?, part?, wrapper?, started_at?, ended_at?, cost?, activity?}`, or nil and an error.
+///   `activity` is a short display label for a working task, such as `Running bash`
+///   or `Needs permission`. It is absent when the current activity is unknown.
 ///   `status` is `"working"`, `"idle"` (a plugin task between prompts), `"done"`,
 ///   `"error"` or `"cancelled"`. `session` is the chat session that `stop()` asks for.
 ///   `tool` is the tool whose call the task runs, like `"task"` or `"bash"`, and is

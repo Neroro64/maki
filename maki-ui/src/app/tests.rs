@@ -12,7 +12,9 @@ use crate::components::command::{PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
 use crate::components::file_picker::UNREADABLE_DIR_MSG;
 use crate::components::keybindings::key as kb;
 use crate::components::lua_float::CURSOR_STYLE_NAME;
-use crate::components::messages::{ClickOutcome, ScrollPos};
+use crate::components::messages::{
+    ClickOutcome, ScrollPos, TASK_WRITING, TRANSCRIPT_COMPACT, TRANSCRIPT_FULL, TRANSCRIPT_MINIMAL,
+};
 use crate::components::permission_prompt::ProjectAnswers;
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::plan_form::builtin_menu;
@@ -93,6 +95,7 @@ use tokio::sync::mpsc::{channel, unbounded_channel};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 
+const TRANSCRIPT_DRAFT: &str = "draft";
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_OUTPUT_CAP: u32 = 8192;
 const ALL_LANDED: &str = "a drain that wrote everything reports nothing unsaved";
@@ -3099,7 +3102,7 @@ fn tasks_report_main_chat_then_subagent_outcomes() {
             { "session": app.state.session.id, "id": "main", "name": "Main", "focused": true },
             { "session": app.state.session.id, "id": "task1", "name": "research", "status": "done", "focused": false },
             { "session": app.state.session.id, "id": "task2", "name": "build", "status": "error", "focused": false },
-            { "session": app.state.session.id, "id": "task3", "name": "deploy", "status": "working", "focused": false },
+            { "session": app.state.session.id, "id": "task3", "name": "deploy", "status": "working", "activity": TASK_WRITING, "focused": false },
         ])
     );
 }
@@ -6310,6 +6313,72 @@ fn open_editor(plan: PlanState, expect_flash: bool) {
         assert!(matches!(&actions[..], [Action::OpenEditor(p)] if p == &expected));
         assert!(!app.plan_form.is_visible());
     }
+}
+
+#[test_case(Status::Idle ; "idle")]
+#[test_case(Status::Streaming ; "streaming")]
+fn alt_v_cycles_transcript_without_editing_input(status: Status) {
+    let mut app = test_app();
+    app.status = status;
+    app.input_box.buffer.insert_text(TRANSCRIPT_DRAFT);
+
+    for expected in [TRANSCRIPT_MINIMAL, TRANSCRIPT_FULL, TRANSCRIPT_COMPACT] {
+        assert!(
+            app.update(Msg::Key(kb::CYCLE_TRANSCRIPT.to_key_event()))
+                .is_empty()
+        );
+        assert_eq!(app.status_bar.flash_text(), Some(expected));
+        assert_eq!(app.input_box.buffer.value(), TRANSCRIPT_DRAFT);
+    }
+}
+
+#[test]
+fn alt_v_cycles_only_the_active_chat() {
+    let mut app = app_with_active_subagent();
+    app.update(Msg::Key(kb::CYCLE_TRANSCRIPT.to_key_event()));
+    assert_eq!(app.status_bar.flash_text(), Some(TRANSCRIPT_MINIMAL));
+
+    app.set_active_chat(MAIN_CHAT);
+    app.update(Msg::Key(kb::CYCLE_TRANSCRIPT.to_key_event()));
+    assert_eq!(app.status_bar.flash_text(), Some(TRANSCRIPT_MINIMAL));
+    app.set_active_chat(1);
+    app.update(Msg::Key(kb::CYCLE_TRANSCRIPT.to_key_event()));
+    assert_eq!(app.status_bar.flash_text(), Some(TRANSCRIPT_FULL));
+}
+
+#[test]
+fn alt_v_works_in_a_finished_task_transcript() {
+    let mut app = app_with_active_subagent();
+    finish_subagent(&mut app, TASK_ID, false);
+    assert!(!app.chat_accepts_input());
+
+    app.update(Msg::Key(kb::CYCLE_TRANSCRIPT.to_key_event()));
+    assert_eq!(app.active_chat, 1);
+    assert_eq!(app.status_bar.flash_text(), Some(TRANSCRIPT_MINIMAL));
+}
+
+#[test]
+fn alt_v_respects_modal_and_plugin_priority() {
+    let mut app = test_app();
+    app.input_box.buffer.insert_text(TRANSCRIPT_DRAFT);
+    open_help(&mut app);
+    app.update(Msg::Key(kb::CYCLE_TRANSCRIPT.to_key_event()));
+    assert_ne!(app.status_bar.flash_text(), Some(TRANSCRIPT_MINIMAL));
+    app.close_all_overlays();
+
+    let probe = install_override(
+        &mut app,
+        kb::CYCLE_TRANSCRIPT.code,
+        kb::CYCLE_TRANSCRIPT.modifiers,
+    );
+    app.update(Msg::Key(kb::CYCLE_TRANSCRIPT.to_key_event()));
+    let ticket = probe.try_recv_ticket().expect(OVERRIDE_DISPATCHED);
+    assert_ne!(app.status_bar.flash_text(), Some(TRANSCRIPT_MINIMAL));
+    assert_eq!(app.input_box.buffer.value(), TRANSCRIPT_DRAFT);
+    app.keybind_fallback(ticket.id());
+    app.keybind_done(ticket.id());
+    assert_eq!(app.status_bar.flash_text(), Some(TRANSCRIPT_MINIMAL));
+    assert_eq!(app.input_box.buffer.value(), TRANSCRIPT_DRAFT);
 }
 
 #[test]

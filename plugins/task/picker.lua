@@ -446,9 +446,7 @@ local function browse()
       if board.expired then
         -- The session changed under us and its ids mean nothing here now.
         finish(true)
-      elseif board.dirty or (Rows.has_clock(board.tasks) and os.time() ~= board.drawn_at) then
-        -- A running clock ticks once a second, and the refresh brings the
-        -- cost a turn added since.
+      elseif board.dirty or (Rows.needs_refresh(board.tasks) and os.time() ~= board.drawn_at) then
         board.dirty = false
         refresh()
       end

@@ -1079,6 +1079,115 @@ fn folded_activity_is_clickable_searchable_and_not_copied() {
 }
 
 #[test]
+fn transcript_detail_cycles_without_changing_search_or_history() {
+    const PROMPT: &str = "prompt";
+    const ANSWER: &str = "answer goes here";
+    const TOOL: &str = "tool_step";
+    const EARLY: &str = "early activity";
+    const THOUGHT: &str = "recent thought";
+    let mut panel = panel_without_typewriter();
+    panel.push(DisplayMessage::new(DisplayRole::User, PROMPT.into()));
+    panel.progress_update(EARLY.into());
+    panel.thinking_delta(THOUGHT);
+    panel.tool_start(start(TOOL, BASH_TOOL_NAME));
+    panel.tool_done(done(TOOL));
+    panel.text_delta(ANSWER);
+    panel.flush();
+    let compact = view_text(&mut panel);
+    let search = panel.segment_search_texts();
+    assert!(compact.contains(THOUGHT) && compact.contains(TOOL) && !compact.contains(EARLY));
+    panel.cycle_transcript();
+    let minimal = view_text(&mut panel);
+    for visible in [PROMPT, ANSWER, "3 steps"] {
+        assert!(minimal.contains(visible), "{minimal}");
+    }
+    for hidden in [EARLY, TOOL, THOUGHT] {
+        assert!(!minimal.contains(hidden), "{minimal}");
+    }
+    let hit = first_row_of(&panel, TOOL, 0);
+    panel.scroll_to_segment(hit.seg);
+    panel.scroll_to_segment(hit.seg);
+    assert!(view_text(&mut panel).contains(TOOL));
+    panel.cycle_transcript();
+    let full = view_text(&mut panel);
+    for visible in [PROMPT, EARLY, THOUGHT, TOOL, ANSWER] {
+        assert!(full.contains(visible), "{full}");
+    }
+    assert!(!full.contains(EXPAND_HINT));
+    panel.cycle_transcript();
+    assert_eq!(view_text(&mut panel), compact);
+    assert_eq!(panel.segment_search_texts(), search);
+}
+
+#[test_case(false ; "first_step")]
+#[test_case(true ; "later_step")]
+fn minimal_transcript_has_one_live_summary_through_flush(prior_step: bool) {
+    const THOUGHT: &str = "live thought";
+    const ANSWER: &str = "live answer";
+    let mut panel = panel_without_typewriter();
+    panel.cycle_transcript();
+    panel.push(DisplayMessage::new(DisplayRole::User, "question".into()));
+    if prior_step {
+        panel.progress_update("preparing".into());
+    }
+    panel.thinking_delta(THOUGHT);
+    let minimal = view_text(&mut panel);
+    assert_eq!(minimal.matches(EXPAND_HINT).count(), 1, "{minimal}");
+    assert!(!minimal.contains(THOUGHT));
+    let row = minimal
+        .lines()
+        .position(|line| line.contains(EXPAND_HINT))
+        .unwrap() as u16;
+    let area = Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT);
+    assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
+    assert!(view_text(&mut panel).contains(THOUGHT));
+    assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
+    assert_eq!(view_text(&mut panel), minimal);
+    panel.text_delta(ANSWER);
+    let streaming = view_text(&mut panel);
+    assert!(
+        streaming.contains(ANSWER) && !streaming.contains(THOUGHT),
+        "{streaming}"
+    );
+    panel.flush();
+    assert_eq!(view_text(&mut panel), streaming);
+    panel.load_messages(panel.messages.clone());
+    assert_eq!(view_text(&mut panel), streaming);
+}
+
+#[test]
+fn minimal_transcript_reveals_the_last_answer_again_on_stream_reset() {
+    const ANSWER: &str = "prior answer";
+    let mut panel = panel_without_typewriter();
+    panel.cycle_transcript();
+    panel.push(DisplayMessage::new(DisplayRole::User, "prompt".into()));
+    panel.text_delta(ANSWER);
+    panel.flush();
+    let before = view_text(&mut panel);
+    panel.thinking_delta("retrying");
+    assert!(!view_text(&mut panel).contains(ANSWER));
+    panel.stream_reset();
+    assert_eq!(view_text(&mut panel), before);
+}
+
+#[test]
+fn task_activity_exposes_only_current_stream_or_tool_names() {
+    const CALL: &str = "private command details";
+    let mut panel = panel_without_typewriter();
+    panel.thinking_delta("private thought");
+    assert_eq!(panel.task_activity().as_deref(), Some(TASK_THINKING));
+    panel.text_delta("private message");
+    assert_eq!(panel.task_activity().as_deref(), Some(TASK_WRITING));
+    panel.tool_start(start(CALL, BASH_TOOL_NAME));
+    panel.tool_start(start("other", GREP_TOOL_NAME));
+    assert_eq!(panel.task_activity().as_deref(), Some("Running grep"));
+    panel.tool_done(done("other"));
+    assert_eq!(panel.task_activity().as_deref(), Some("Running bash"));
+    panel.cancel_in_progress();
+    assert_eq!(panel.task_activity(), None);
+}
+
+#[test]
 fn restored_turns_fold_independently() {
     let mut panel = panel_without_typewriter();
     for prompt in ["first", "second"] {

@@ -21,6 +21,7 @@ On Windows Terminal, Maki enables Win32 input mode so `Ctrl+M` opens the model p
 | `Ctrl+F` | Search messages |
 | `Ctrl+S` | File picker |
 | `Ctrl+O` | Open plan in editor |
+| `Alt+V` | Cycle transcript: compact, minimal, full |
 | `Ctrl+T` | Toggle plan panel |
 | `Ctrl+M` | Model picker |
 | `Ctrl+[` | Cycle model tier backward (strong, medium, weak) |

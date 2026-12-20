@@ -263,10 +263,38 @@ case("trailers_line_up_in_columns_over_every_task", function()
   eq(trailer(loaded, 8, tasks), "task ", "a narrow row keeps only the owner")
 end)
 
-case("only_a_live_task_with_a_start_keeps_the_clock_ticking", function()
-  eq(Rows.has_clock({ MAIN, RESEARCH, BUILD }), false, "no start times")
-  eq(Rows.has_clock({ MAIN, { id = "x", name = "x", status = "done", started_at = NOW } }), false)
-  eq(Rows.has_clock({ MAIN, { id = "y", name = "y", status = "working", started_at = NOW } }), true)
+case("activity_fits_without_displacing_stats_or_owner", function()
+  local task = {
+    id = "x",
+    name = "lint",
+    status = "working",
+    activity = "Running bash",
+    started_at = NOW - 12,
+    cost = 0.042,
+    tool = "task",
+  }
+  eq(trailer(task, WIDE), "Running bash  12s  $0.042  task ")
+  eq(trailer(task, 24), "12s  $0.042  task ")
+  eq(trailer(task, 8), "task ")
+  task.activity = "Needs permission"
+  eq(trailer(task, WIDE), "Needs permission  12s  $0.042  task ")
+  task.status = "done"
+  eq(trailer(task, WIDE), "$0.042  task ")
+end)
+
+case("activity_without_stats_and_missing_activity", function()
+  local task = { id = "x", name = "lint", status = "working", activity = "Thinking" }
+  eq(trailer(task, WIDE), "Thinking ")
+  eq(trailer(task, 8), "")
+  task.activity = nil
+  eq(trailer(task, WIDE), "")
+end)
+
+case("working_tasks_refresh_without_a_start_time", function()
+  eq(Rows.needs_refresh({ MAIN, RESEARCH, BUILD }), true)
+  eq(Rows.needs_refresh({ MAIN, { id = "x", name = "x", status = "done", started_at = NOW } }), false)
+  eq(Rows.needs_refresh({ MAIN, { id = "y", name = "y", status = "idle", started_at = NOW } }), true)
+  eq(Rows.needs_refresh({ MAIN, { id = "z", name = "z", status = "idle" } }), false)
 end)
 
 local TESTS = { id = 1, name = "just test", command = "just test", status = "running" }
@@ -378,7 +406,8 @@ local function prompts_of(capture, live, files)
   end
   local was = Runner.live
   Runner.live = live
-  local ok, err = pcall(Runner.run, sess, { message = "go", capture = capture, error_context = "", files = files }, "card")
+  local ok, err =
+    pcall(Runner.run, sess, { message = "go", capture = capture, error_context = "", files = files }, "card")
   Runner.live = was
   assert(ok, err)
   return sess.prompts

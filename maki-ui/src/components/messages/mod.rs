@@ -6,6 +6,8 @@ mod selection;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use self::activity::{TRANSCRIPT_COMPACT, TRANSCRIPT_FULL, TRANSCRIPT_MINIMAL};
 pub use self::scroll::ScrollPos;
 
 use self::activity::{ActivityFolds, Fold};
@@ -60,6 +62,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use tracing::warn;
 
+pub(crate) const TASK_WRITING: &str = "Writing";
+const TASK_THINKING: &str = "Thinking";
 const REFLOW_MARGIN_VIEWPORTS: u32 = 1;
 /// How far outside the drawn range an image keeps its encoded protocol.
 const IMAGE_KEEP_MARGIN_SEGMENTS: usize = 8;
@@ -100,7 +104,7 @@ pub struct MessagesPanel {
     /// status bar does not walk the document again just to ask.
     following_bottom: bool,
     cache: SegmentCache,
-    activity: Option<ActivityFolds>,
+    activity: ActivityFolds,
     hl_worker: RenderWorker,
     /// Renders a non-tool message's markdown off the UI thread, so loading a
     /// transcript shows plain lines instead of blocking on syntect.
@@ -181,7 +185,7 @@ impl MessagesPanel {
             viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w.saturating_sub(1)),
             following_bottom: true,
             cache: SegmentCache::new(),
-            activity: ui_config.collapse_agent_output.then(ActivityFolds::default),
+            activity: ActivityFolds::new(ui_config.collapse_agent_output),
             hl_worker: RenderWorker::new(),
             lines_worker: render::LinesWorker::new(),
             image_picker: terminal_image::picker(ui_config.inline_images),
@@ -297,9 +301,7 @@ impl MessagesPanel {
         self.messages = msgs;
         self.cache.clear();
         self.expanded_tools.clear();
-        if let Some(activity) = &mut self.activity {
-            *activity = ActivityFolds::default();
-        }
+        self.activity.reset();
         self.lua_clicks.clear();
         self.live_bufs.clear();
         self.watched_bufs.clear();
@@ -739,13 +741,27 @@ impl MessagesPanel {
         }
     }
 
+    fn running_tools(&self) -> impl DoubleEndedIterator<Item = &ToolRole> {
+        self.messages.iter().filter_map(|msg| match &msg.role {
+            DisplayRole::Tool(tool) if tool.status == ToolStatus::InProgress => Some(tool.as_ref()),
+            _ => None,
+        })
+    }
+
     pub fn in_progress_count(&self) -> usize {
-        self.messages
-            .iter()
-            .filter(
-                |m| matches!(&m.role, DisplayRole::Tool(t) if t.status == ToolStatus::InProgress),
-            )
-            .count()
+        self.running_tools().count()
+    }
+
+    pub(crate) fn task_activity(&self) -> Option<String> {
+        if !self.streaming_text.is_empty() {
+            return Some(TASK_WRITING.into());
+        }
+        if !self.streaming_thinking.is_empty() {
+            return Some(TASK_THINKING.into());
+        }
+        self.running_tools()
+            .next_back()
+            .map(|tool| format!("Running {}", tool.name))
     }
 
     #[cfg(test)]
@@ -913,7 +929,7 @@ impl MessagesPanel {
 
     pub fn scroll_to_segment(&mut self, segment_index: usize) {
         if let Some(Fold::Hidden(turn)) = self.cache.get(segment_index).map(|s| &s.fold) {
-            self.toggle_activity(*turn);
+            self.activity.expand(*turn);
         }
         self.scroll_to(ScrollPos {
             seg: segment_index,
@@ -1001,16 +1017,16 @@ impl MessagesPanel {
             .layout()
             .advance(self.scroll, u32::from(row.saturating_sub(area.y)));
         let width = self.viewport_width;
-        if pos.seg >= self.live_start {
-            return self.try_toggle_live_thinking(pos);
-        }
         let Some(seg) = self.cache.get(pos.seg) else {
             return false;
         };
         if let Fold::Header(turn) = seg.fold {
-            self.toggle_activity(turn);
+            self.activity.toggle(turn);
             self.scroll_to(self.scroll);
             return true;
+        }
+        if pos.seg >= self.live_start {
+            return self.try_toggle_live_thinking(pos);
         }
         if !seg.images.is_empty() && pos.row >= seg.text_height(width) {
             return false;
@@ -1122,6 +1138,7 @@ impl MessagesPanel {
         let smooth = self.streaming_text.is_animating()
             || self.accent.is_animating()
             || (self.streaming_thinking.is_animating()
+                && !self.activity.hides_thinking()
                 && thinking::reveals_text(self.thinking_lines, self.live_thinking_expanded));
         Cadence::any([
             // A running tool draws a spinner. Its output arriving is data, and
@@ -1223,15 +1240,13 @@ impl MessagesPanel {
         }
         let built = self.cache.msg_count();
         self.rebuild_line_cache();
-        if let Some(activity) = &mut self.activity {
-            activity.refresh(
-                &mut self.cache,
-                &self.messages,
-                if theme_changed { 0 } else { built },
-                !self.streaming_thinking.is_empty(),
-                !self.streaming_text.is_empty(),
-            );
-        }
+        self.activity.refresh(
+            &mut self.cache,
+            &self.messages,
+            if theme_changed { 0 } else { built },
+            !self.streaming_thinking.is_empty(),
+            !self.streaming_text.is_empty(),
+        );
         if self.in_progress_count() > 0 || self.elapsed_due().is_some() {
             self.update_spinners();
         }
@@ -1336,7 +1351,10 @@ impl MessagesPanel {
     /// the wrapped rows the cursor already walked.
     fn rebuild_live_segments(&mut self, width: u16, previous: &mut Vec<Segment>) {
         self.live_start = self.cache.len();
-        if !self.streaming_thinking.is_empty() {
+        if self.activity.hides_thinking() {
+            self.cache.push(Segment::default());
+            self.cache.push(Segment::default());
+        } else if !self.streaming_thinking.is_empty() {
             let collapsed = thinking::collapsed_view(
                 thinking::tail_rows(self.thinking_lines, self.live_thinking_expanded),
                 self.streaming_thinking.line_count(),
@@ -1355,6 +1373,7 @@ impl MessagesPanel {
                 self.push_live_shared_lines(lines, drawn_collapsed, previous);
             }
         }
+        self.activity.live_header(&mut self.cache, self.live_start);
         if !self.streaming_text.is_empty() {
             let lines = self.streaming_text.shared_lines(width);
             self.push_live_shared_lines(lines, false, previous);

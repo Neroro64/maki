@@ -79,6 +79,11 @@ pub mod key {
     pub const FORK: Bind = ctrl_bind!("F");
     pub const FILE_PICKER: Bind = ctrl_bind!("S");
     pub const OPEN_EDITOR: Bind = ctrl_bind!("O");
+    pub const CYCLE_TRANSCRIPT: Bind = Bind {
+        code: KeyCode::Char('v'),
+        modifiers: KeyModifiers::ALT,
+        label: "Alt+V",
+    };
     pub const PLAN_TOGGLE: Bind = ctrl_bind!("T");
     pub const MODEL_PICKER: Bind = ctrl_bind!("M");
     pub const MODEL_PREVIOUS: Bind = Bind {
@@ -281,6 +286,11 @@ pub const KEYBINDS: &[Keybind] = &[
     single(key::SEARCH.label, "Search messages", Ctx::General),
     single(key::FILE_PICKER.label, "File picker", Ctx::General),
     single(key::OPEN_EDITOR.label, "Open plan in editor", Ctx::General),
+    single(
+        key::CYCLE_TRANSCRIPT.label,
+        "Cycle transcript: compact, minimal, full",
+        Ctx::General,
+    ),
     single(key::PLAN_TOGGLE.label, "Toggle plan panel", Ctx::General),
     single(key::MODEL_PICKER.label, "Model picker", Ctx::General),
     single(

@@ -239,16 +239,21 @@ function M.trailer(task, now, room, humantime, columns)
     end
   end
   local full = #parts > 0 and table.concat(parts, COL_GAP) .. " " or ""
+  if task.status == "working" and task.activity and task.activity ~= "" then
+    local with_activity = task.activity .. (#parts > 0 and COL_GAP or " ") .. full
+    if dispw(with_activity) < room then
+      return with_activity
+    end
+  end
   if dispw(full) < room then
     return full
   end
   return columns.owner > 0 and pad_right(cell.owner, columns.owner) .. " " or ""
 end
 
--- Whether a row's running time still ticks.
-function M.has_clock(tasks)
+function M.needs_refresh(tasks)
   for _, task in ipairs(tasks) do
-    if task.started_at and alive(task.status) then
+    if task.status == "working" or (task.started_at and alive(task.status)) then
       return true
     end
   end
