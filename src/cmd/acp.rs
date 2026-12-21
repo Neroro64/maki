@@ -34,16 +34,16 @@ async fn load_stack(
         super::BuiltinFailure::Fatal,
         Interaction::None,
         |host, names, warnings| {
-            let names = names(host)?;
             let (config, answered, _) = setup::config_before_plugins(
                 host,
                 trust.take().expect(setup::CONFIG_READ_ONCE),
                 storage,
                 cli.no_plugins,
                 setup::PolicyGrant::Apply,
+                names,
                 warnings,
-                |_, raw, _| {
-                    let mut config = raw.into_config(&names).context("invalid config")?;
+                |_, raw, names, _| {
+                    let mut config = raw.into_config(names).context("invalid config")?;
                     cli.apply_tool_flags(&mut config.agent)?;
                     config.validate()?;
                     Ok(config)

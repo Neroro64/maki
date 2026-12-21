@@ -162,7 +162,6 @@ async fn build_stack(
         },
         launch.interaction,
         |host, names, warnings| {
-            let names = names(host)?;
             let fallback = fallback_config.as_ref();
             let (config, answered, pattern) = setup::config_before_plugins(
                 host,
@@ -170,10 +169,11 @@ async fn build_stack(
                 launch.storage,
                 cli.no_plugins,
                 policy,
+                names,
                 warnings,
-                |project_config, raw, warnings| {
+                |project_config, raw, names, warnings| {
                     config_or_fallback(
-                        config_from(raw, project_config, &names, cli),
+                        config_from(raw, project_config, names, cli),
                         fallback,
                         warnings,
                     )
@@ -650,6 +650,8 @@ mod tests {
     use maki_storage::sessions::SessionClaim;
     use maki_ui::AppSession;
     use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
@@ -662,6 +664,22 @@ mod tests {
     const FAST_PROJECT_INIT: &str = "maki.setup({ always_fast = true })";
     const GRANT_ENV: &str = "MAKI_TEST_TRUST_PATHS_ENV";
     const KEEP_KEYMAP: &str = "maki.keymap.set('n', '<F5>', function() end, { unique = true })";
+    const DECLARED_PACKAGE: &str = "declared-demo";
+    const PROBE_TOOL: &str = "declared_demo_probe";
+    const PROBE_TOOL_LUA: &str = r#"maki.api.register_tool({
+  name = "__TOOL__",
+  kind = "read",
+  description = "Reports that its package loaded.",
+  schema = { type = "object", properties = {} },
+  handler = function() return "loaded" end,
+})"#;
+    const NOT_ENABLED: &str = "a package init.lua declares must be enabled in the booted config";
+    const NOT_LOADED: &str = "an enabled package must load, so its tool is registered";
+
+    /// The package names of a boot that declares none.
+    fn no_packages(_: &PluginHost) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 
     /// Writes the global `init.lua` into a config dir this test owns. It is the
     /// only place `trust.paths` may come from, and the base directories are
@@ -805,6 +823,85 @@ mod tests {
         );
     }
 
+    /// A git repository on disk that `maki.pack.add` installs without the
+    /// network, whose only plugin registers a tool a boot can look for.
+    fn local_package(dir: &TempDir) -> PathBuf {
+        let origin = dir.path().join("origin");
+        fs::create_dir_all(origin.join("plugin")).expect("mkdir package");
+        fs::write(
+            origin.join("plugin").join("init.lua"),
+            PROBE_TOOL_LUA.replace("__TOOL__", PROBE_TOOL),
+        )
+        .expect("write package init.lua");
+        let steps: [&[&str]; 5] = [
+            &["init", "--quiet"],
+            &["config", "user.email", "maki@example.com"],
+            &["config", "user.name", "maki test"],
+            &["add", "."],
+            &["commit", "--quiet", "-m", "probe"],
+        ];
+        for args in steps {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&origin)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {} failed", args.join(" "));
+        }
+        origin
+    }
+
+    /// A package `init.lua` declares with `maki.pack.add` is known only once
+    /// the init files have run. The config read resolved the names first, so
+    /// the package was installed, left out of `plugins.packages` and never
+    /// loaded, with nothing said: its provider was missing from `/model` in
+    /// every mode but the one-shot subcommands, which read after the init files.
+    #[tokio::test]
+    async fn a_package_declared_in_init_lua_loads_in_the_booted_stack() {
+        let dir = tempdir().expect("tempdir");
+        let origin = local_package(&dir);
+        let _home = global_init_lua(&format!(
+            "maki.pack.add({{ {{ src = {:?}, name = {DECLARED_PACKAGE:?} }} }}, {{ confirm = false }})",
+            origin.display().to_string(),
+        ));
+        let project_dir = dir.path().join("project");
+        fs::create_dir_all(&project_dir).expect("mkdir project");
+        let cwd = canonicalize_clean(&project_dir);
+        let storage = StateDir::from_path(cwd.join(".state"));
+        let cli = Cli::parse_from(["maki"]);
+        let launch = Launch {
+            cli: &cli,
+            cwd: &cwd,
+            storage: &storage,
+            interaction: Interaction::None,
+        };
+
+        let Boot {
+            stack, warnings, ..
+        } = build_stack(
+            &launch,
+            project::resolve(&storage, &cwd, TrustMode::Consult),
+            None,
+            setup::PolicyGrant::Apply,
+        )
+        .await
+        .expect("boot");
+
+        assert!(
+            stack
+                .config
+                .plugins
+                .packages
+                .contains(&DECLARED_PACKAGE.to_owned()),
+            "{NOT_ENABLED}: {:?}",
+            stack.config.plugins.packages
+        );
+        assert!(
+            ToolRegistry::global().get(PROBE_TOOL).is_some(),
+            "{NOT_LOADED}: {warnings:?}"
+        );
+    }
+
     #[test_case(false, false, false ; "untrusted reload leaves the env alone")]
     #[test_case(true, true, false ; "ordinary reload of a trusted folder does not reload the env")]
     #[test_case(true, false, false ; "a revoked folder does not reload the env")]
@@ -907,8 +1004,9 @@ mod tests {
             &storage,
             cli.no_plugins,
             setup::PolicyGrant::Skip,
+            &no_packages,
             &mut Vec::new(),
-            |project_config, raw, _| config_from(raw, project_config, &[], &cli),
+            |project_config, raw, names, _| config_from(raw, project_config, names, &cli),
         )
         .expect("no-plugins must skip the broken init.lua and still load defaults");
         assert!(
@@ -947,8 +1045,9 @@ mod tests {
             &storage,
             cli.no_plugins,
             setup::PolicyGrant::Skip,
+            &no_packages,
             &mut Vec::new(),
-            |project_config, raw, _| config_from(raw, project_config, &[], &cli),
+            |project_config, raw, names, _| config_from(raw, project_config, names, &cli),
         );
         assert!(
             config.is_err(),

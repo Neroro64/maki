@@ -83,22 +83,32 @@ pub enum PolicyGrant {
     Skip,
 }
 
+/// Discovered package names plus the ones `init.lua` declared with
+/// `maki.pack.add`. Resolved by [`config_before_plugins`] once the init files
+/// have run, because the declared set is only complete then. Read before that,
+/// a package the user just declared is missing from `plugins.packages`: it is
+/// installed and never loaded, with nothing said.
+pub type KnownNames<'a> = dyn Fn(&PluginHost) -> Result<Vec<String>> + 'a;
+
 /// The user config a boot reads before any plugin loads, and the trust decision
 /// it leaves for the run.
 ///
 /// The policy lives in this config, so a match can only be answered once it is
 /// read. Answering it here re-reads the config with the project files the grant
 /// unlocks and hands back the trusted one, on the host that is already up.
-/// `finish` is the caller's own conversion of a raw config; it runs once per
-/// read, and the untrusted read's warnings are dropped with its config.
+/// `finish` is the caller's own conversion of a raw config, given the package
+/// names [`KnownNames`] resolved for that read; it runs once per read, and the
+/// untrusted read's warnings are dropped with its config.
+#[allow(clippy::too_many_arguments)]
 pub fn config_before_plugins(
     host: &PluginHost,
     mut trust: ProjectDecision,
     storage: &StateDir,
     no_plugins: bool,
     policy: PolicyGrant,
+    names: &KnownNames<'_>,
     warnings: &mut Vec<String>,
-    finish: impl Fn(&ProjectConfig, RawConfig, &mut Vec<String>) -> Result<Config>,
+    finish: impl Fn(&ProjectConfig, RawConfig, &[String], &mut Vec<String>) -> Result<Config>,
 ) -> Result<(Config, ProjectDecision, Option<String>)> {
     let read = |trust: &ProjectDecision, warnings: &mut Vec<String>| {
         warnings.extend(trust.warning.clone());
@@ -108,7 +118,13 @@ pub fn config_before_plugins(
                 warnings,
             )
             .context("load init.lua files")?;
-        finish(&trust.project_config, raw.unwrap_or_default(), warnings)
+        let names = names(host)?;
+        finish(
+            &trust.project_config,
+            raw.unwrap_or_default(),
+            &names,
+            warnings,
+        )
     };
 
     let base = warnings.len();

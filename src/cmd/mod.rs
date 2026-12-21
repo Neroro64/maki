@@ -18,7 +18,7 @@ use maki_storage::StateDir;
 
 use crate::cli::{AuthAction, Cli, Command, McpAction, MigrateAction, SessionAction, TrustAction};
 use crate::project_trust;
-use crate::setup;
+use crate::setup::{self, KnownNames};
 use crate::update;
 
 const CWD_GONE_MSG: &str =
@@ -46,13 +46,6 @@ enum BuiltinFailure {
     /// `/reload` keeps the open UI alive, so the failure is only reported.
     Warn,
 }
-
-/// Discovered package names plus the ones `init.lua` declared with
-/// `maki.pack.add`. Resolved by `build_config` instead of handed to it, because
-/// the declared set is only complete once the init files have run, and
-/// validation would otherwise reject a `plugins.<name>` for a package the user
-/// just declared.
-type KnownNames<'a> = dyn Fn(&PluginHost) -> Result<Vec<String>> + 'a;
 
 /// The plugin startup every entry point shares. Packages are discovered before
 /// `build_config` runs, so `plugins.<name>` can configure an installed package,
