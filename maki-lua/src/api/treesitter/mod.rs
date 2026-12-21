@@ -11,14 +11,15 @@ use mlua::{AnyUserData, Lua, LuaString, Result as LuaResult, Table};
 
 use crate::api::util::pair::{Pair, err_pair};
 use crate::language::Language;
+use crate::plugin_permissions::PluginPermissions;
 use language_tree::LuaLanguageTree;
 use node::LuaNode;
 
 fn parse_impl(lua: &Lua, source: String, lang_name: String) -> LuaResult<Pair<AnyUserData>> {
-    let Some(lang) = Language::from_name(&lang_name) else {
+    let Some(lang) = Language::get(lua, &lang_name) else {
         return Ok(err_pair(format!("no language registered: {lang_name}")));
     };
-    let tree = LuaLanguageTree::new(source.into(), lang_name.into(), lang);
+    let tree = LuaLanguageTree::new(source.into(), lang);
     Ok((Some(lua.create_userdata(tree)?), None))
 }
 
@@ -47,7 +48,8 @@ fn get_string_parser(lua: &Lua, source: String, lang: String) -> LuaResult<Pair<
     parse_impl(lua, source, lang)
 }
 
-/// Resolves a path to its built-in tree-sitter grammar using the shared extension registry.
+/// Resolves a path to a tree-sitter grammar name by extension.
+/// The grammar may need to be registered before it can be used.
 ///
 /// @param path string Source file path.
 /// @return (string|nil) Grammar name, or nil for an unsupported extension.
@@ -55,52 +57,48 @@ fn get_string_parser(lua: &Lua, source: String, lang: String) -> LuaResult<Pair<
 /// local lang = maki.treesitter.language_for_path("src/main.rs") -- "rust"
 #[lua_fn]
 fn language_for_path(_lua: &Lua, path: String) -> LuaResult<Option<String>> {
-    let Some(lang) = Path::new(&path)
+    let name = Path::new(&path)
         .extension()
         .and_then(|extension| extension.to_str())
-        .and_then(Language::from_extension)
-    else {
-        return Ok(None);
-    };
-    let name = match lang {
-        Language::Rust => "rust",
-        Language::Python => "python",
-        Language::TypeScript => "typescript",
-        Language::Tsx => "tsx",
-        Language::JavaScript => "javascript",
-        Language::Gleam => "gleam",
-        Language::Go => "go",
-        Language::Html => "html",
-        Language::Java => "java",
-        Language::C => "c",
-        Language::Cpp => "cpp",
-        Language::CSharp => "c_sharp",
-        Language::Ruby => "ruby",
-        Language::Php => "php",
-        Language::Swift => "swift",
-        Language::Kotlin => "kotlin",
-        Language::Scala => "scala",
-        Language::Bash => "bash",
-        Language::Lua => "lua",
-        Language::Elixir => "elixir",
-        Language::Markdown => "markdown",
-        Language::MarkdownInline => "markdown_inline",
-        Language::Starlark => "starlark",
-        Language::V => "v",
-        Language::Zig => "zig",
-        Language::Nix => "nix",
-        Language::Dart => "dart",
-        Language::Sql => "sql",
-        Language::Toml => "toml",
-        Language::Yaml => "yaml",
-        Language::Containerfile => "containerfile",
-        Language::Css => "css",
-        Language::Hcl => "hcl",
-        Language::Json => "json",
-        Language::Make => "make",
-        Language::Clojure => "clojure",
-    };
-    Ok(Some(name.to_owned()))
+        .and_then(|extension| match extension {
+            "rs" => Some("rust"),
+            "py" | "pyi" => Some("python"),
+            "ts" => Some("typescript"),
+            "tsx" | "jsx" => Some("tsx"),
+            "js" | "mjs" | "cjs" => Some("javascript"),
+            "gleam" => Some("gleam"),
+            "go" => Some("go"),
+            "html" | "htm" => Some("html"),
+            "java" => Some("java"),
+            "c" | "h" => Some("c"),
+            "cpp" | "cc" | "cxx" | "hpp" | "hxx" | "hh" | "ixx" => Some("cpp"),
+            "cs" => Some("c_sharp"),
+            "rb" | "rake" | "gemspec" => Some("ruby"),
+            "php" => Some("php"),
+            "swift" => Some("swift"),
+            "kt" | "kts" => Some("kotlin"),
+            "scala" | "sc" => Some("scala"),
+            "sh" | "bash" | "zsh" => Some("bash"),
+            "lua" => Some("lua"),
+            "ex" | "exs" => Some("elixir"),
+            "md" | "markdown" => Some("markdown"),
+            "bzl" => Some("starlark"),
+            "v" => Some("v"),
+            "zig" => Some("zig"),
+            "nix" => Some("nix"),
+            "dart" => Some("dart"),
+            "sql" => Some("sql"),
+            "toml" => Some("toml"),
+            "yaml" | "yml" => Some("yaml"),
+            "dockerfile" => Some("containerfile"),
+            "css" => Some("css"),
+            "hcl" | "tf" | "tfvars" => Some("hcl"),
+            "json" => Some("json"),
+            "mk" => Some("make"),
+            "clj" | "cljs" | "cljc" | "bb" => Some("clojure"),
+            _ => None,
+        });
+    Ok(name.map(str::to_owned))
 }
 
 /// Gets the text that {node} covers in {source}.
@@ -244,7 +242,7 @@ lua_table! {
     ///
     /// ```lua
     /// local parser, err = maki.treesitter.get_parser(source, "lua")
-    /// local trees = parser:parse()
+    /// local trees = assert(parser:parse())
     /// local root = trees[1]:root()
     /// ```
     extend "maki.treesitter" => pub(crate) fn add_treesitter_fns(), DOCS [
@@ -253,10 +251,36 @@ lua_table! {
     ]
 }
 
-pub(crate) fn create_treesitter_table(lua: &Lua) -> LuaResult<Table> {
+pub(crate) fn create_treesitter_table(
+    lua: &Lua,
+    permissions: &PluginPermissions,
+) -> LuaResult<Table> {
     let t = lua.create_table()?;
     add_treesitter_fns(&t, lua)?;
-    t.set("language", language::create_language_module(lua)?)?;
+    t.set(
+        "language",
+        language::create_language_module(lua, permissions.clone())?,
+    )?;
     t.set("query", query::create_query_module(lua)?)?;
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use mlua::Lua;
+    use test_case::test_case;
+
+    use super::language_for_path;
+
+    #[test_case("src/main.rs", Some("rust"))]
+    #[test_case("src/component.jsx", Some("tsx"))]
+    #[test_case("src/BUILD.bzl", Some("starlark"))]
+    #[test_case("src/file.cljc", Some("clojure"))]
+    #[test_case("src/no_extension", None)]
+    #[test_case("src/unknown.xyz", None)]
+    fn resolves_grammar_names_without_loading_them(path: &str, expected: Option<&str>) {
+        let lua = Lua::new();
+        let result = language_for_path(&lua, path.to_owned()).unwrap();
+        assert_eq!(result.as_deref(), expected);
+    }
 }

@@ -16,6 +16,7 @@ const INDEX: &str = "index";
 const DECLARATION: &str = "supported()";
 const SOURCE: &str = "pub fn supported() { println!(\"body is not the overview\"); }\n";
 const UNSUPPORTED: &str = "Unsupported file type:";
+const GREP_GUIDANCE: &str = "use grep to locate relevant lines";
 const CUT_NOTE: &str = "[output cut:";
 const FILE_HINT: &str = "index has no depth or symbol filter";
 const FILE_ALTERNATIVE: &str = "read with offset/limit";
@@ -181,4 +182,5 @@ fn supported_source_returns_declarations_instead_of_full_contents() {
 fn unsupported_files_are_rejected_without_reading_their_contents(name: &str) {
     let err = index_file(name, &[0xff], None).expect_err("unsupported file must be rejected");
     assert!(err.contains(UNSUPPORTED), "got: {err}");
+    assert!(err.contains(GREP_GUIDANCE), "got: {err}");
 }

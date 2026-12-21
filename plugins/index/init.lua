@@ -14,6 +14,9 @@ local opts = maki.api.register_options(output_limits.extend({
   max_file_size_mb = { default = 2, min = 1, desc = "Refuse to index files larger than this many MB." },
 }))
 
+local languages =
+  maki.api.declare_slot(indexer.LANGUAGES_SLOT, indexer.default_languages, { capability = { "fs_read" } })
+
 local function split_trailing_range(line)
   local pos = line:find(" %[%d[%d%-,]*%]$")
   if not pos then
@@ -149,7 +152,7 @@ end
 
 maki.api.register_prompt_hint({
   slot = "tool_usage",
-  content = "- Use **index** first only for the supported file types listed in its description, then **read** with offset/limit for the section needed. Skip index for unsupported types (including PowerShell .ps1/.psm1/.psd1); locate relevant lines with **grep**, then use bounded **read**. Directories remain supported.",
+  content = "- Use **index** first for supported file types, then **read** with offset/limit for the section needed. If index reports an unsupported type, use **grep** to locate relevant lines, then bounded **read**. Directories remain supported.",
 })
 
 maki.api.register_prompt_hint({
@@ -166,8 +169,9 @@ Return a compact overview of a source file: imports, type definitions, function 
 
 - For supported files, use this FIRST to understand structure before read with offset/limit.
 - Directories return a sorted listing, not a recursive source index.
-- Unsupported file types (including PowerShell .ps1/.psm1/.psd1) cannot be indexed. Skip index: use grep to locate relevant lines, then read with offset/limit; do not read the entire file just to discover its structure.
-- Supported file types (case-sensitive extensions and exact filenames): ]] .. indexer.SUPPORTED_FILE_TYPES .. ".",
+- Unsupported file types cannot be indexed. Skip index: use grep to locate relevant lines, then read with offset/limit; do not read the entire file just to discover its structure.
+- Built-in file types (case-sensitive extensions): ]] .. indexer.SUPPORTED_FILE_TYPES .. [[.
+- Language packs and plugins can add more types, including exact filenames.]],
 
   schema = {
     type = "object",
@@ -188,8 +192,7 @@ Return a compact overview of a source file: imports, type definitions, function 
     if meta and meta.is_dir then
       return dir_listing.view(output, ctx)
     end
-    local ext = input.path:match("%.([^%.]+)$") or ""
-    return render_index(output, ctx, ext)
+    return render_index(output, ctx, indexer.highlight_ext(input.path))
   end,
   handler = function(input, ctx)
     local path: string? = input.path
@@ -213,17 +216,8 @@ Return a compact overview of a source file: imports, type definitions, function 
       }
     end
 
-    local lang, ext = indexer.language_for_path(path)
-    if not lang then
-      local file_type = ext and ("." .. ext) or "(no extension)"
-      return {
-        llm_output = "Unsupported file type: " .. file_type .. ". Skip index for this type; use grep to locate relevant lines, then read with offset/limit.",
-        is_error = true,
-      }
-    end
-
     local max_file_size = opts.max_file_size_mb * 1024 * 1024
-    if meta and meta.size > max_file_size then
+    if meta.size > max_file_size then
       return {
         llm_output = "error: File too large ("
           .. meta.size
@@ -234,20 +228,24 @@ Return a compact overview of a source file: imports, type definitions, function 
       }
     end
 
+    local specs, resolve_err = indexer.resolve(languages, path)
+    if not specs then
+      return { llm_output = resolve_err, is_error = true }
+    end
+
     local source, err = maki.fs.read(path)
     if not source then
       return { llm_output = "error: " .. err, is_error = true }
     end
 
-    local skeleton, line_meta = indexer.index_source(source, lang)
+    local skeleton, line_meta = indexer.index_specs(source, specs)
     if not skeleton then
       return { llm_output = "error: " .. tostring(line_meta), is_error = true }
     end
 
-    local highlight_ext = ext or indexer.LANG_TO_EXT[lang] or ""
     return {
       llm_output = bound_output(skeleton:gsub("\n+$", ""), FILE_CUT_HINT, ctx),
-      body = render_index(skeleton, ctx, highlight_ext, line_meta),
+      body = render_index(skeleton, ctx, indexer.highlight_ext(path), line_meta),
     }
   end,
 })

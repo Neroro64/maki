@@ -6,7 +6,7 @@ use color_eyre::eyre::Context;
 
 use maki_acp::ProjectStack;
 use maki_config::project::{self, ProjectDecision, TrustMode};
-use maki_config::{Config, load_env_files};
+use maki_config::{Config, install_context_ceiling, load_env_files};
 use maki_lua::{Interaction, PluginHost};
 use maki_storage::StateDir;
 
@@ -50,6 +50,7 @@ async fn load_stack(
                 },
             )?;
             trust = Some(answered);
+            install_context_ceiling(config.context_window);
             Ok(config)
         },
     )

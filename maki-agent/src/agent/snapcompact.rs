@@ -14,7 +14,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -23,12 +22,6 @@ use image::ImageEncoder as _;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use maki_config::{AgentConfig, CompactionStrategy};
 use maki_providers::{ContentBlock, ImageMediaType, ImageSource, Message, Model, Role};
-use maki_storage::blocking;
-use tracing::info;
-
-use super::compaction::Compacted;
-use super::history::{History, stamp_new};
-use crate::AgentError;
 
 /// Matches `maki_providers::image::MAX_EDGE` (1568px): any larger dimension
 /// forces `adapt_images_for_model` (and Anthropic server-side) to downscale
@@ -79,7 +72,7 @@ const ARCHIVE_HEADER: &str = concat!(
     "¶call = tool call with <out>…</out> output. ",
     "In imaged frames, solid black blocks (█) mark line breaks.\n\n",
 );
-const ARCHIVE_ACK: &str =
+pub(super) const ARCHIVE_ACK: &str =
     "Understood. I have reviewed the archived session history above and am ready to continue.";
 
 const FONT_8X13: &str = include_str!("fonts/8x13.bdf");
@@ -899,78 +892,6 @@ pub fn compact_with_options(
     SnapResult { blocks, summary }
 }
 
-/// Replaces `history` with a bitmap archive of the discarded transcript on the
-/// blocking pool, with no model call. Uses a hidden `Role::User` archive turn
-/// and a `Role::Assistant` acknowledgement so every provider wire codec
-/// forwards the PNG frames cleanly, and preserves monotonic timestamps and
-/// `post_compaction_instructions` just like `rebuild_history`.
-pub async fn history(
-    history: &mut History,
-    compaction_history: Vec<Message>,
-    summarized: usize,
-    max_frames: usize,
-    instructions: Option<&str>,
-    post_compaction_instructions: Option<&str>,
-    compact_start: Instant,
-) -> Result<Compacted, AgentError> {
-    let notes = instructions.map(str::to_owned);
-    let SnapResult { blocks, summary } = blocking(move || {
-        Ok::<_, String>(compact_with_options(
-            &compaction_history,
-            max_frames,
-            notes.as_deref(),
-        ))
-    })
-    .await
-    .map_err(|message| AgentError::Config { message })?;
-
-    let carried_at = history
-        .as_slice()
-        .get(summarized)
-        .and_then(|m| m.created_at);
-    let stamp = |msg: Message| {
-        stamp_new(Message {
-            created_at: carried_at,
-            ..msg
-        })
-    };
-    let archive_user = stamp(Message {
-        role: Role::User,
-        content: blocks,
-        display_text: Some(String::new()),
-        ..Default::default()
-    });
-    let archive_ack = stamp(Message {
-        role: Role::Assistant,
-        content: vec![ContentBlock::Text {
-            text: ARCHIVE_ACK.into(),
-        }],
-        ..Default::default()
-    });
-
-    let mut new_history = vec![archive_user, archive_ack];
-    if let Some(post) = post_compaction_instructions
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        new_history.push(stamp(Message::synthetic(post.to_owned())));
-    }
-    let summary_len = new_history.len();
-    new_history.extend_from_slice(&history.as_slice()[summarized..]);
-    history.restart(new_history);
-    let duration = compact_start.elapsed();
-    info!(
-        duration_ms = duration.as_millis() as u64,
-        "snapcompact completed"
-    );
-
-    Ok(Compacted {
-        summary,
-        duration,
-        carried: history.len() - summary_len,
-    })
-}
-
 fn plain_text(text: &str) -> String {
     text.chars()
         .map(|ch| if ch == NEWLINE_GLYPH { '\n' } else { ch })
@@ -992,18 +913,26 @@ fn replace_non_archive_images(messages: &mut [Message]) {
 #[cfg(test)]
 mod tests {
     use std::iter;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use maki_providers::ContextGauge;
     use maki_providers::retry::RetryPolicy;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
-    use crate::agent::compaction::compact_history;
     use crate::agent::compaction::tests::{
         CARRIED, CONFIG_EXTRA, MockProvider, POST, REQUEST_EXTRA, default_model, test_hooks,
     };
+    use crate::agent::compaction::{
+        After, CompactReason, CompactSteer, Summarizer, compact_history, land,
+    };
+    use crate::agent::frame::{RunContext, new_frame};
+    use crate::agent::history::History;
+    use crate::agent::hook::testing::script_compact;
+    use crate::agent::hook::{CompactAnswer, SummaryInputs};
     use crate::cancel::CancelToken;
-    use crate::tools::ToolRegistry;
+    use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentEvent, EventSender, RunLedger};
 
     const OUT: &str = "build output";
@@ -1443,6 +1372,25 @@ mod tests {
 
         let mut history = History::new(entries);
         let registry = ToolRegistry::new();
+        let layer_called = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&layer_called);
+        script_compact(&registry, move |req| {
+            seen.store(true, Ordering::SeqCst);
+            let inputs = SummaryInputs {
+                instructions: req.instructions.clone(),
+                ..Default::default()
+            };
+            req.link.note_asked(&inputs);
+            let reply = req.link.open(inputs);
+            Box::pin(async move {
+                let served = reply?.await.ok()?.ok()?;
+                Some(CompactAnswer {
+                    result: served.result,
+                    plugin: None,
+                    author: None,
+                })
+            })
+        });
         let (raw_tx, mut rx) = unbounded_channel();
         let mut vision_model = default_model();
         vision_model.supports_vision_override = Some(true);
@@ -1452,21 +1400,41 @@ mod tests {
             post_compaction_instructions: Some(POST.into()),
             ..Default::default()
         };
-        let compacted = compact_history(
-            &provider,
-            &vision_model,
+        let event_tx = EventSender::new(raw_tx, 0);
+        let hooks = test_hooks(&registry, None, &vision_model, &cancel);
+        let ledger = RunLedger::default();
+        let summarizer = Summarizer {
+            provider: &provider,
+            model: &vision_model,
+            session_provider: &provider,
+            event_tx: &event_tx,
+            hooks: &hooks,
+            retry: RetryPolicy::default(),
+            ledger: &ledger,
+        };
+        let tools = RequestTools::assembled(Value::Array(Vec::new()), &config, &vision_model);
+        let frame = new_frame(RunContext::fixed(String::new(), tools), None, &vision_model);
+        let steer = CompactSteer {
+            reason: CompactReason::Manual,
+            instructions: Some(format!("{CONFIG_EXTRA}\n{REQUEST_EXTRA}")),
+            continue_text: None,
+        };
+        let compacted = compact_history(&summarizer, &history, &steer, 1, &frame, &config)
+            .await
+            .unwrap();
+        let landed = land(
             &mut history,
-            &EventSender::new(raw_tx, 0),
-            &test_hooks(&registry, None, &vision_model, &cancel),
+            &mut ContextGauge::default(),
+            frame,
+            compacted,
+            None,
+            After::Idle,
+            None,
             &config,
-            Some(REQUEST_EXTRA),
-            1,
-            RetryPolicy::default(),
-            &RunLedger::default(),
-        )
-        .await
-        .unwrap();
+            &vision_model,
+        );
 
+        assert!(layer_called.load(Ordering::SeqCst));
         assert!(
             provider.requests.lock().unwrap().is_empty(),
             "snapcompact must not call the summarizer"
@@ -1484,7 +1452,7 @@ mod tests {
         let msgs = history.as_slice();
         // [archive User, ack Assistant, synthetic POST, carried User]
         assert_eq!(msgs.len(), 4);
-        assert_eq!(compacted.carried, 1);
+        assert_eq!(msgs.len() - landed.lead, 1);
         assert!(matches!(msgs[0].role, Role::User));
         assert_eq!(msgs[0].display_text.as_deref(), Some(""));
         assert!(matches!(msgs[1].role, Role::Assistant));

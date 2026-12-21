@@ -475,7 +475,7 @@ mod tests {
 
     fn rust_root() -> LuaNode {
         let mut parser = Parser::new();
-        parser.set_language(&Language::Rust.ts_language()).unwrap();
+        parser.set_language(Language::built_in("rust").unwrap().ts()).unwrap();
         let tree: Arc<Tree> = Arc::new(parser.parse(SOURCE, None).unwrap());
         LuaNode::new(tree.root_node(), Arc::clone(&tree))
     }

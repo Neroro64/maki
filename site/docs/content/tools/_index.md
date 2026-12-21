@@ -274,10 +274,11 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `background` | boolean | no | Run while you work or to unblock tasks incrementally. End your turn when idle. An idle parent normally wakes once per batch. |
-| `description` | string | yes | Short (3-5 words) description of the task |
+| `description` | string | yes | Short description (3-5 words). Ignored on resume. |
 | `ledger` | string | no | Path to a self-contained task brief, usually .maki/orchestrate/&lt;run&gt;/tasks/&lt;id&gt;.md. Include ownership, dependencies, findings and acceptance checks there. |
 | `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
-| `prompt` | string | yes | Detailed task prompt for the agent |
+| `prompt` | string | yes | Detailed task prompt for the agent, or new instructions on resume. |
+| `resume` | string | no | Failed task id. Reuses the original input and tool results. |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
 | `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
 | `wake_on_finish` | boolean | no | With background=true in a batch, wake the parent as soon as this task unblocks dependent work. Omit for independent results. |
@@ -323,8 +324,8 @@ Persistent, project-scoped scratchpad for learnings, patterns, decisions, and go
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create/overwrite `path` with `content`; optional `tags`.<br>- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.<br>- `delete`: `path`. |
-| `content` | string | no | Body for write or append. Tags go in `tags`. Never include frontmatter. |
+| `command` | string | yes | - `list`: tag-grouped index, no bodies; optional `tags`.<br>- `read`: one body by `path`, or collated bodies by `tags`.<br>- `write`: create `path` with `content`, or replace its whole body and discard what was there. Optional `tags`.<br>- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.<br>- `delete`: `path`. |
+| `content` | string | no | Body for write or append. For `write` this is the whole note and everything not in it is discarded. Tags go in `tags`. Never include frontmatter. |
 | `path` | string | no | Relative path, e.g. 'architecture.md'. |
 | `tags` | array | no | snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem). |
 

@@ -177,10 +177,12 @@ impl App {
             return;
         };
 
+        let origin = self.runs.observe(&envelope);
         maki_lua::agent_autocmd::dispatch(
             &self.lua_event_handle,
             &self.state.session.id,
             &envelope,
+            origin,
         );
 
         let subagent_id = envelope
@@ -361,7 +363,7 @@ impl App {
             }
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = subagent_id {
-                let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
+                let formatted = tc.usage.format_total_cost(self.chats[chat_idx].cost);
                 self.chats[MAIN_CHAT].set_tool_turn_usage(tool_id, formatted);
             }
         }
@@ -547,8 +549,14 @@ impl App {
         if plugin.is_none() {
             self.chat_index.insert(id.clone(), idx);
             self.chats[MAIN_CHAT].update_tool_summary(id, &subagent.name);
-            if let Some(ref model) = subagent.model {
-                self.chats[MAIN_CHAT].update_tool_model(id, model);
+            // The row sits in the main chat, so its parent runs the session
+            // model, and only another model is worth naming.
+            if let Some(label) = subagent
+                .model
+                .as_deref()
+                .and_then(|model| self.state.model.subagent_label(model))
+            {
+                self.chats[MAIN_CHAT].update_tool_model(id, label);
             }
         }
         let mut chat = Chat::new(

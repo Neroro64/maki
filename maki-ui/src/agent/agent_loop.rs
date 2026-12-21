@@ -206,9 +206,12 @@ impl AgentLoop {
         ledger: &Arc<RunLedger>,
     ) -> Result<(), AgentError> {
         let event_tx = EventSender::new(self.agent_tx.clone(), run_id);
+        let _ = event_tx.send(AgentEvent::RunStarted {
+            origin: run.origin(run_id),
+        });
         match run {
             QueueRun::Compact(compaction) => {
-                self.do_compact(&event_tx, &compaction, cancel, ledger)
+                self.do_compact(&event_tx, compaction, cancel, ledger)
                     .await?;
             }
             QueueRun::Messages(messages) => {
@@ -291,7 +294,7 @@ impl AgentLoop {
     async fn do_compact(
         &mut self,
         event_tx: &EventSender,
-        compaction: &Compaction,
+        compaction: Compaction,
         cancel: &CancelToken,
         ledger: &RunLedger,
     ) -> Result<DoneReason, AgentError> {
@@ -315,6 +318,7 @@ impl AgentLoop {
         agent::compact(
             &*provider,
             &model,
+            &*slot.provider,
             &mut self.history,
             &mut self.gauge,
             &context,
@@ -323,9 +327,9 @@ impl AgentLoop {
             event_tx,
             &hooks,
             &self.seed.config,
-            compaction.instructions.as_deref(),
+            compaction.trigger,
+            Some(&self.mailbox),
             self.seed.timeouts.retry,
-            compaction.reason,
             ledger,
         )
         .await

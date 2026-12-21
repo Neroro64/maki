@@ -24,8 +24,8 @@ rebase-upstream:
     -git remote prune origin
     git rebase origin/main
 
-lint:
-    cargo clippy --all --all-targets -- -D warnings
+lint *ARGS:
+    cargo clippy --all --all-targets {{ARGS}} -- -D warnings
 
 # Narrow it down, e.g. `just bench -p maki-ui --bench input`.
 bench *ARGS:
@@ -78,6 +78,14 @@ gen-docs-check:
 
 machete:
     cargo machete
+
+# Rebuild the committed Wasm grammar fixtures in `maki-lua/tests/fixtures/wasm`. Needs node and network.
+wasm-fixtures:
+    maki-lua/tests/fixtures/grammar/build.sh
+
+# Rebuild the built-in languages plugin's grammars. Needs node and network.
+languages-wasm:
+    plugins/languages/build.sh
 
 # Full CI check
 ci: fmt-check lint pylint test gen-docs-check machete

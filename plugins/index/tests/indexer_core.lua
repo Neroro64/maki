@@ -4,14 +4,10 @@ local case = th.case
 local idx_with_meta = helpers.idx_with_meta
 local indexer = require("indexer")
 
-case("core_file_eligibility_handles_extensions_and_exact_filenames", function()
+case("core_file_eligibility_handles_extensions", function()
   local cases = {
     { "/src/main.rs", "rust" },
     { "C:\\src\\main.rs", "rust" },
-    { "/repo/BUILD.bazel", "bazel_build" },
-    { "C:\\repo\\MODULE.bazel", "bazel_module" },
-    { "/repo/Makefile", "make" },
-    { "C:\\repo\\Dockerfile", "containerfile" },
     { "/repo/notes.md", "markdown" },
   }
   for _, c in ipairs(cases) do

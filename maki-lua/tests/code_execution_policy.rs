@@ -17,7 +17,7 @@ use maki_agent::tools::{
 };
 use maki_config::PluginsConfig;
 use maki_lua::PluginHost;
-use maki_lua::test_support::runtime;
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 
 const CODE_EXECUTION_SRC: &str = include_str!("../../plugins/code_execution/init.lua");
 
@@ -193,8 +193,13 @@ fn setup_with(reg: Arc<ToolRegistry>) -> (Arc<ToolRegistry>, PluginHost) {
 
 fn setup_with_source(reg: Arc<ToolRegistry>, source: &str) -> (Arc<ToolRegistry>, PluginHost) {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    host.load_source("code_execution", source)
-        .expect("real plugin should load");
+    load_source_as_bundled(
+        &host,
+        CODE_EXECUTION,
+        source,
+        BundledLoad::default(),
+    )
+    .expect("real plugin should load");
     host.load_source("policy_fixtures", &fixture_plugin())
         .expect("fixture plugin should load");
     (reg, host)

@@ -1044,6 +1044,7 @@ async fn run_native_tool(
         input: None,
         raw_input: Some(input.clone()),
         output: invocation.start_output(ctx),
+        card_header: invocation.card_header(),
     };
     if origin.is_model() {
         let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
@@ -1244,6 +1245,7 @@ fn emit_raw_start(
         input: None,
         raw_input: Some(input.clone()),
         output: None,
+        card_header: None,
     };
     let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }
@@ -1533,7 +1535,6 @@ pub(super) async fn process_tool_calls(
     response: maki_providers::StreamResponse,
     recent_calls: &mut RecentCalls,
     history: &mut super::history::History,
-    event_tx: &crate::EventSender,
     ctx: &ToolContext,
     request_session_id: Option<&SessionRef>,
 ) -> Result<bool, AgentError> {
@@ -1583,7 +1584,8 @@ pub(super) async fn process_tool_calls(
     }
 
     for err in &immediate_errors {
-        event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
+        ctx.event_tx
+            .try_send(AgentEvent::ToolDone(Box::new(err.clone())));
     }
 
     let skip_keepalive = super::keepalive::is_explicit_sleep_wait(&runnable);
@@ -1629,7 +1631,7 @@ pub(super) async fn process_tool_calls(
                     history,
                     opts: ctx.opts,
                     session_id: request_session_id,
-                    event_tx,
+                    event_tx: &ctx.event_tx,
                     ledger: Some(&ctx.ledger),
                 },
                 ctx.cancel.clone(),
@@ -1656,7 +1658,7 @@ pub(super) async fn process_tool_calls(
     let mut all_results = results;
     all_results.extend(immediate_errors);
     let tool_msg = crate::types::tool_results(all_results);
-    event_tx.send(AgentEvent::ToolResultsSubmitted {
+    ctx.event_tx.send(AgentEvent::ToolResultsSubmitted {
         message: Box::new(tool_msg.clone()),
     })?;
     history.push(tool_msg);
@@ -3848,7 +3850,6 @@ mod tests {
             probe_turn(ids),
             &mut RecentCalls::new(),
             &mut History::new(Vec::new()),
-            &event_tx,
             &ctx,
             None,
         )
@@ -3891,7 +3892,6 @@ mod tests {
             malformed_response(),
             &mut RecentCalls::new(),
             &mut History::new(Vec::new()),
-            &event_tx,
             &ctx,
             None,
         )
@@ -3917,7 +3917,7 @@ mod tests {
     async fn repeated_malformed_arguments_trip_the_doom_loop() {
         let (tx, mut rx) = unbounded_channel::<Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let ctx = stub_ctx(&AgentMode::Build);
+        let ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), None);
         let mut recent_calls = RecentCalls::new();
         let mut history = History::new(Vec::new());
 
@@ -3926,7 +3926,6 @@ mod tests {
                 malformed_response(),
                 &mut recent_calls,
                 &mut history,
-                &event_tx,
                 &ctx,
                 None,
             )
@@ -3996,7 +3995,6 @@ mod tests {
             probe_turn(&[SLOW_ID, PANICKING_ID, FAST_ID]),
             &mut RecentCalls::new(),
             &mut history,
-            &event_tx,
             &ctx,
             None,
         )
@@ -4084,7 +4082,6 @@ mod tests {
                 probe_turn(&PARALLEL_IDS[..1]),
                 &mut recent,
                 &mut history,
-                &event_tx,
                 &ctx,
                 None,
             ),

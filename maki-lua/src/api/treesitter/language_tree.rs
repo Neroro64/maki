@@ -1,85 +1,78 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use crate::api::util::pair::{Pair, try_pair};
 use crate::language::Language;
 use maki_lua_macro::{lua_class, lua_fn};
-use mlua::{Function, Lua, Result as LuaResult, Table, UserDataRefMut, Value as LuaValue};
-use tokio::task::spawn_blocking;
-use tree_sitter::{Parser, Tree};
+use mlua::{Function, Lua, Result as LuaResult, Table, UserDataRef, Value as LuaValue};
+use tree_sitter::Tree;
 
 use super::tree::LuaTree;
 
-const PARSE_TASK_FAILED_MSG: &str = "parse task failed";
-
 pub(crate) struct LuaLanguageTree {
-    tree: Option<Arc<Tree>>,
+    /// A parse in flight keeps its own handle to this cell, because it lets
+    /// go of the userdata while it waits. `destroy` swaps in a fresh cell, so
+    /// a parse that lands late can't bring the old tree back.
+    tree: Arc<OnceLock<Arc<Tree>>>,
     source: Arc<str>,
-    lang_name: Arc<str>,
     lang: Language,
 }
 
 impl LuaLanguageTree {
-    pub(crate) fn new(source: Arc<str>, lang_name: Arc<str>, lang: Language) -> Self {
+    pub(crate) fn new(source: Arc<str>, lang: Language) -> Self {
         Self {
-            tree: None,
+            tree: Arc::default(),
             source,
-            lang_name,
             lang,
         }
     }
+}
 
-    /// Parsing a multi-megabyte source takes long enough to matter, so it
-    /// runs on the blocking pool instead of the shared Lua thread.
-    async fn ensure_parsed(&mut self) -> Result<Arc<Tree>, mlua::Error> {
-        if let Some(ref tree) = self.tree {
-            return Ok(Arc::clone(tree));
-        }
-        let source = Arc::clone(&self.source);
-        let lang = self.lang;
-        let tree = spawn_blocking(move || parse_source(source.as_bytes(), lang))
-            .await
-            .map_err(|e| mlua::Error::runtime(format!("{PARSE_TASK_FAILED_MSG}: {e}")))?
-            .map_err(mlua::Error::runtime)?;
-        let tree = Arc::new(tree);
-        self.tree = Some(Arc::clone(&tree));
-        Ok(tree)
+/// Lets go of the userdata before awaiting, so `destroy` can still borrow it
+/// mutably during a slow Wasm parse. When two parses race, the first tree
+/// wins.
+async fn parsed(this: UserDataRef<LuaLanguageTree>) -> Result<Arc<Tree>, String> {
+    if let Some(tree) = this.tree.get() {
+        return Ok(Arc::clone(tree));
     }
+    let cell = Arc::clone(&this.tree);
+    let lang = this.lang.clone();
+    let source = Arc::clone(&this.source);
+    drop(this);
+    let tree = Arc::new(lang.parse(source).await?);
+    Ok(Arc::clone(cell.get_or_init(|| tree)))
 }
 
-fn parse_source(source: &[u8], lang: Language) -> Result<Tree, String> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&lang.ts_language())
-        .map_err(|e| format!("failed to set language: {e}"))?;
-    parser
-        .parse(source, None)
-        .ok_or_else(|| "parse returned no tree".to_owned())
+fn trees_table(lua: &Lua, tree: Option<&Arc<Tree>>) -> LuaResult<Table> {
+    let result = lua.create_table()?;
+    if let Some(tree) = tree {
+        result.raw_set(
+            1,
+            LuaTree {
+                inner: Arc::clone(tree),
+            },
+        )?;
+    }
+    Ok(result)
 }
 
-/// Parses the source and returns a table containing the resulting Tree.
-/// The tree is cached, so calling this again is cheap.
+/// Parses the source. The tree is cached, so calling this again is cheap.
+///
+/// With a Wasm grammar, the first parse yields, so call it where Lua can yield.
 ///
 /// @param range table Unused. Accepted for API compatibility.
-/// @return (table) Array with one Tree element.
+/// @return (table|nil, string|nil) Array with one Tree element, or nil and an
+///   error when parsing fails.
 /// @example
-/// local trees = parser:parse()
-/// local root = trees[1]:root()
+/// local root = assert(parser:parse())[1]:root()
 #[lua_fn]
 async fn parse(
     lua: Lua,
-    mut this: UserDataRefMut<LuaLanguageTree>,
+    this: UserDataRef<LuaLanguageTree>,
     range: Option<LuaValue>,
-) -> LuaResult<Table> {
-    drop(range);
-    let tree = this.ensure_parsed().await?;
-    drop(this);
-    let result = lua.create_table()?;
-    result.raw_set(
-        1,
-        LuaTree {
-            inner: Arc::clone(&tree),
-        },
-    )?;
-    Ok(result)
+) -> LuaResult<Pair<Table>> {
+    let _ = range;
+    let tree = try_pair!(parsed(this).await);
+    Ok((Some(trees_table(&lua, Some(&tree))?), None))
 }
 
 /// Returns the language name this parser was created with.
@@ -87,7 +80,7 @@ async fn parse(
 /// @return (string) Language name, e.g. `"lua"`.
 #[lua_fn]
 fn lang(_lua: &Lua, this: &LuaLanguageTree) -> LuaResult<String> {
-    Ok(this.lang_name.to_string())
+    Ok(this.lang.name().to_owned())
 }
 
 /// Returns child LanguageTrees for injected languages.
@@ -106,16 +99,7 @@ fn children(lua: &Lua, this: &LuaLanguageTree) -> LuaResult<Table> {
 /// @return (table) Array of Tree.
 #[lua_fn]
 fn trees(lua: &Lua, this: &LuaLanguageTree) -> LuaResult<Table> {
-    let result = lua.create_table()?;
-    if let Some(ref tree) = this.tree {
-        result.raw_set(
-            1,
-            LuaTree {
-                inner: Arc::clone(tree),
-            },
-        )?;
-    }
-    Ok(result)
+    trees_table(lua, this.tree.get())
 }
 
 /// Returns the source string this parser was created with.
@@ -143,25 +127,26 @@ fn is_valid(
     Ok(true)
 }
 
-/// Calls {fn} with `(tree, nil)` for the parsed tree.
-/// Triggers a parse if the tree has not been parsed yet.
+/// Calls {fn} with `(tree, nil)` for each parsed tree. Like in Neovim, it does
+/// not parse, so call `parse()` first.
 ///
 /// @param fn function Callback receiving `(Tree, nil)`.
 /// @return
 /// @example
+/// assert(parser:parse())
 /// parser:for_each_tree(function(tree, _)
 ///   print(tree:root():type())
 /// end)
 #[lua_fn]
-async fn for_each_tree(
-    _lua: Lua,
-    mut this: UserDataRefMut<LuaLanguageTree>,
-    r#fn: Function,
-) -> LuaResult<()> {
-    let tree = this.ensure_parsed().await?;
-    drop(this);
-    r#fn.call_async::<()>((LuaTree { inner: tree }, LuaValue::Nil))
-        .await?;
+fn for_each_tree(_lua: &Lua, this: &LuaLanguageTree, r#fn: Function) -> LuaResult<()> {
+    if let Some(tree) = this.tree.get() {
+        r#fn.call::<()>((
+            LuaTree {
+                inner: Arc::clone(tree),
+            },
+            LuaValue::Nil,
+        ))?;
+    }
     Ok(())
 }
 
@@ -194,7 +179,7 @@ fn contains(_lua: &Lua, this: &LuaLanguageTree, range: LuaValue) -> LuaResult<bo
 /// @return
 #[lua_fn]
 fn destroy(_lua: &Lua, this: &mut LuaLanguageTree) -> LuaResult<()> {
-    this.tree = None;
+    this.tree = Arc::default();
     Ok(())
 }
 
@@ -207,7 +192,7 @@ lua_class! {
     /// ```lua
     /// local parser, err = maki.treesitter.get_parser(source, "lua")
     /// if not err then
-    ///   local trees = parser:parse()
+    ///   local trees = assert(parser:parse())
     ///   local root = trees[1]:root()
     /// end
     /// ```

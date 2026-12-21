@@ -103,8 +103,8 @@ const NAMESPACES: &[(&str, NamespaceBuilder)] = &[
     ("review", |lua, ctx| {
         review::create_review_table(lua, &ctx.permissions)
     }),
-    ("treesitter", |lua, _| {
-        treesitter::create_treesitter_table(lua)
+    ("treesitter", |lua, ctx| {
+        treesitter::create_treesitter_table(lua, &ctx.permissions)
     }),
     ("uv", |lua, ctx| uv::create_uv_table(lua, &ctx.permissions)),
     ("base64", |lua, _| base64::create_base64_table(lua)),
