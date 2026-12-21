@@ -134,24 +134,23 @@ impl ActivityFolds {
         let mut first = None;
         for index in (start..end).rev() {
             let msg = &messages[index];
-            match msg.role {
-                DisplayRole::Thinking
-                | DisplayRole::Progress
-                | DisplayRole::Assistant
-                | DisplayRole::Tool(_) => {}
+            let step = match msg.role {
+                DisplayRole::Thinking | DisplayRole::Tool(_) => true,
+                DisplayRole::Progress => self.detail == Detail::Minimal,
+                DisplayRole::Assistant => self.detail == Detail::Minimal && !answer_pending,
                 _ => continue,
-            }
-            let answer = answer_pending && msg.role == DisplayRole::Assistant;
-            answer_pending = answer && !msg.images.is_empty();
+            };
+            answer_pending =
+                answer_pending && msg.role == DisplayRole::Assistant && !msg.images.is_empty();
             let segments = cache.message_segments(index);
             if matches!(segments[0].fold, Fold::Header(_)) {
                 segments[0].set_lines(vec![Line::default()]);
             }
-            let older = !answer && steps >= keep;
+            let older = step && steps >= keep;
             if older {
                 first = Some(index);
             }
-            steps += usize::from(!answer);
+            steps += usize::from(step);
             for segment in segments {
                 segment.fold = if older && !expanded {
                     Fold::Hidden(turn)

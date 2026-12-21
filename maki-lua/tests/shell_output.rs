@@ -9,7 +9,7 @@ use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender, ToolOutput};
 use maki_lua::PluginHost;
-use maki_lua::test_support::runtime;
+use maki_lua::test_support::{BundledLoad, load_source_as_bundled, runtime};
 use maki_storage::id::SessionRef;
 use maki_storage::paths::{session_data_dir, session_outputs_dir, state_dir};
 use serde_json::{Value, json};
@@ -26,24 +26,24 @@ const TAIL_TOTAL: &str = "Total output lines: 6\n";
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const BASH_FAILURE: &str = "printf 'first\\n'; i=1; while [ \"$i\" -le 24 ]; do if [ \"$i\" -eq 12 ]; then printf 'original-diagnostic\\n'; else printf 'record-%s\\n' \"$i\"; fi; i=$((i + 1)); done; printf 'last\\n'; exit 7";
-const PWSH_FAILURE: &str = "'first'; 1..24 | ForEach-Object { if ($_ -eq 12) { 'original-diagnostic' } else { \"record-$_\" } }; 'last'; & \"$PSHOME/pwsh\" -NoProfile -NonInteractive -Command 'exit 7'";
+const PWSH_FAILURE: &str = "'first'; 1..24 | ForEach-Object { if ($_ -eq 12) { 'original-diagnostic' } else { \"record-$_\" } }; 'last'; & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command 'exit 7'";
 const BASH_PARTIAL: &str = "printf 'partial-capture\\n'; sleep 30";
-const PWSH_PARTIAL: &str = "[Console]::WriteLine('partial-capture'); [Console]::In.ReadLine()";
+const PWSH_PARTIAL: &str = "[Console]::WriteLine('partial-capture'); Start-Sleep -Seconds 30";
 
 fn setup() -> (Arc<ToolRegistry>, PluginHost, ToolContext) {
     let registry = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&registry)).unwrap();
-    host.load_source("bash", include_str!("../../plugins/bash/init.lua"))
-        .unwrap();
-    host.load_source("pwsh", include_str!("../../plugins/pwsh/init.lua"))
-        .unwrap();
-    host.load_source("read", include_str!("../../plugins/read/init.lua"))
-        .unwrap();
-    host.load_source(
-        "output_search",
-        include_str!("../../plugins/output_search/init.lua"),
-    )
-    .unwrap();
+    for (name, source) in [
+        ("bash", include_str!("../../plugins/bash/init.lua")),
+        ("pwsh", include_str!("../../plugins/pwsh/init.lua")),
+        ("read", include_str!("../../plugins/read/init.lua")),
+        (
+            "output_search",
+            include_str!("../../plugins/output_search/init.lua"),
+        ),
+    ] {
+        load_source_as_bundled(&host, name, source, BundledLoad::default()).unwrap();
+    }
     let mut ctx = stub_ctx(&AgentMode::Build);
     ctx.session_id = Some(SessionRef::generate());
     ctx.config.rtk = false;
@@ -141,7 +141,7 @@ fn shell_tail_preserves_the_earlier_output(tool: &str, command: &str) {
 }
 
 #[test_case("bash", "exit 7"; "bash")]
-#[test_case("pwsh", "& \"$PSHOME/pwsh\" -NoProfile -NonInteractive -Command 'exit 7'"; "pwsh")]
+#[test_case("pwsh", "& (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command 'exit 7'"; "pwsh")]
 fn silent_shell_failure_keeps_its_exit_code(tool: &str, command: &str) {
     let (registry, _host, ctx) = setup();
     assert_eq!(

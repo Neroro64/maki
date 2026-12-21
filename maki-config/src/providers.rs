@@ -13,9 +13,12 @@ use std::str::FromStr;
 use toml_edit::{DocumentMut, Item, Table};
 use tracing::debug;
 
+#[cfg(not(test))]
 use maki_storage::paths;
 use maki_storage::sessions::Effort;
 use serde_json::{Map as JsonMap, Value as JsonValue};
+#[cfg(test)]
+use tempfile::{TempDir, tempdir};
 
 const PROVIDERS_FILE: &str = "providers.toml";
 const APERTURE_SLUG: &str = "aperture";
@@ -605,10 +608,19 @@ fn override_is_blank(fields: &OverrideFields) -> bool {
 
 /// The `providers.toml` we already read, or where a fresh one goes; one file
 /// under the config dir is both.
+#[cfg(not(test))]
 fn providers_file_path() -> PathBuf {
     paths::config_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join(PROVIDERS_FILE)
+}
+
+#[cfg(test)]
+fn providers_file_path() -> PathBuf {
+    thread_local! {
+        static DIR: TempDir = tempdir().expect("isolated providers directory");
+    }
+    DIR.with(|dir| dir.path().join(PROVIDERS_FILE))
 }
 
 pub fn set_registered_providers(rows: Vec<&'static BuiltInProvider>) {
@@ -1259,14 +1271,6 @@ tier = "{input}"
         assert!(def2.top_p.unwrap() > 0.0);
     }
 
-    /// One config dir per test process; nextest runs each test in its own.
-    fn with_config_dir(dir: &tempfile::TempDir) {
-        unsafe {
-            std::env::set_var("HOME", dir.path());
-            std::env::set_var("XDG_CONFIG_HOME", dir.path());
-        }
-    }
-
     fn write_config(config: &ProvidersConfig) {
         config.save().expect("save providers.toml");
     }
@@ -1275,8 +1279,6 @@ tier = "{input}"
     /// must leave every other row, even an id-only one, in the picker.
     #[test]
     fn clearing_a_window_keeps_a_custom_providers_rows() {
-        let tmp = tempfile::tempdir().unwrap();
-        with_config_dir(&tmp);
         write_config(&ProvidersConfig {
             providers: HashMap::from([(
                 "my-proxy".to_string(),
@@ -1327,8 +1329,6 @@ tier = "{input}"
     /// states nothing goes, and only that row.
     #[test]
     fn clearing_a_window_drops_only_the_edited_row() {
-        let tmp = tempfile::tempdir().unwrap();
-        with_config_dir(&tmp);
         set_registered_providers(vec![&ANTHROPIC]);
         write_config(&ProvidersConfig {
             providers: HashMap::from([(
@@ -1368,8 +1368,6 @@ tier = "{input}"
     /// over: the user's providers stay as they wrote them.
     #[test]
     fn an_unparsable_providers_file_is_not_overwritten() {
-        let tmp = tempfile::tempdir().unwrap();
-        with_config_dir(&tmp);
         let path = providers_file_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let broken = "[anthropic\nbase_url = ";
@@ -1385,8 +1383,6 @@ tier = "{input}"
     /// everything the change did not touch.
     #[test]
     fn save_keeps_comments_and_order() {
-        let tmp = tempfile::tempdir().unwrap();
-        with_config_dir(&tmp);
         let path = providers_file_path();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(

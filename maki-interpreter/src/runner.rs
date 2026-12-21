@@ -459,7 +459,7 @@ impl OsHost<'_> {
         path: &str,
         read: impl FnOnce(&Cleared) -> Result<T, MontyException>,
     ) -> Result<T, Fault> {
-        let disk_path = native_path(path, cfg!(windows)).to_owned();
+        let disk_path = query_path(&self.cwd, path, cfg!(windows)).to_owned();
         self.flush_within(&disk_path)?;
         let started = self.clock.admit(Duration::ZERO)?;
         let result = Cleared::new(path, disk_path, |disk| {
@@ -678,17 +678,29 @@ fn to_sandbox_cwd(host: &str, windows: bool) -> String {
 /// That is what the host tools expect: they expand `~`, resolve relative paths
 /// and Windows drive paths themselves, and permission rules match the spelling.
 fn written_path(cwd: &str, sandbox: String, windows: bool) -> String {
-    let written = sandbox.strip_prefix(cwd).and_then(|rest| {
-        if cwd.ends_with('/') {
-            Some(rest)
-        } else {
-            rest.strip_prefix('/')
-        }
-    });
-    match written {
-        Some(written) => written.to_owned(),
-        None => native_path(&sandbox, windows).to_owned(),
+    strip_sandbox_cwd(cwd, &sandbox)
+        .unwrap_or_else(|| native_path(&sandbox, windows))
+        .to_owned()
+}
+
+fn strip_sandbox_cwd<'a>(cwd: &str, sandbox: &'a str) -> Option<&'a str> {
+    let rest = sandbox.strip_prefix(cwd)?;
+    if cwd.ends_with('/') {
+        Some(rest)
+    } else {
+        rest.strip_prefix('/')
     }
+}
+
+fn query_path<'a>(cwd: &str, sandbox: &'a str, windows: bool) -> &'a str {
+    if windows
+        && let Some(path) = strip_sandbox_cwd(cwd, sandbox)
+        && is_drive_path(path)
+        && matches!(path.as_bytes().get(2), Some(b'/' | b'\\'))
+    {
+        return path;
+    }
+    native_path(sandbox, windows)
 }
 
 /// The OS spelling of an absolute sandbox path: a Windows drive path loses
@@ -1513,6 +1525,21 @@ mod tests {
     #[test_case("/C:/proj", "/tmp/a.txt", true, "/tmp/a.txt" ; "windows_posix_absolute")]
     fn host_gets_the_path_as_written(cwd: &str, sandbox: &str, windows: bool, expected: &str) {
         assert_eq!(written_path(cwd, sandbox.to_owned(), windows), expected);
+    }
+
+    #[test_case("/F:/repo", "/F:/repo/C:/Users/me/file", true, "C:/Users/me/file" ; "windows_drive_absolute")]
+    #[test_case("/F:/repo", r"/F:/repo/C:\Users\me\file", true, r"C:\Users\me\file" ; "windows_backslash_drive_absolute")]
+    #[test_case("/F:/repo", "/F:/repo/C:relative", true, "F:/repo/C:relative" ; "windows_drive_relative")]
+    #[test_case("/F:/repo", "/F:/repo/sub/file", true, "F:/repo/sub/file" ; "windows_relative")]
+    #[test_case("/F:/repo", "/C:/Users/me/file", true, "C:/Users/me/file" ; "windows_sandbox_absolute")]
+    #[test_case("/repo", "/repo/C:/file", false, "/repo/C:/file" ; "unix_drive_name")]
+    fn query_uses_native_absolute_drive_paths(
+        cwd: &str,
+        sandbox: &str,
+        windows: bool,
+        expected: &str,
+    ) {
+        assert_eq!(query_path(cwd, sandbox, windows), expected);
     }
 
     #[test_case("a/b.txt", "a", true ; "under")]

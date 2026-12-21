@@ -308,7 +308,8 @@ mod tests {
             context_window: 0,
             cancel: &cancel,
         };
-        let verdict = AgentHook::run(&hook, AgentSlot::Stop, json!({}), &call, Instant::now()).await;
+        let verdict =
+            AgentHook::run(&hook, AgentSlot::Stop, json!({}), &call, Instant::now()).await;
         assert!(matches!(verdict, Verdict::Denied(warning)
             if warning.starts_with(STOP_FAILED)));
     }

@@ -643,11 +643,11 @@ maki.provider.register({{
 /// Parks until the test drops a file, so a reload can land while the call is
 /// genuinely in flight.
 fn park_until_released(started: &Path, release: &Path) -> String {
-    let started = started.display();
-    let release = release.display();
+    let started = json!(started);
+    let release = json!(release);
     format!(
-        r#"    maki.fs.write("{started}", "1")
-    while not maki.fs.read("{release}") do
+        r#"    maki.fs.write({started}, "1")
+    while not maki.fs.read({release}) do
       maki.async.sleep({PARKING_POLL_MS})
     end"#
     )
@@ -656,12 +656,12 @@ fn park_until_released(started: &Path, release: &Path) -> String {
 /// Writes the credential store from inside a hook, which is the call the test
 /// below wants to catch parking the host.
 fn write_credentials(entered: &Path, done: &Path) -> String {
-    let entered = entered.display();
-    let done = done.display();
+    let entered = json!(entered);
+    let done = json!(done);
     format!(
-        r#"    maki.fs.write("{entered}", "1")
+        r#"    maki.fs.write({entered}, "1")
     maki.provider.auth.set("{LOCKED_SLUG}", {{ token = "{LOCKED_TOKEN}" }})
-    maki.fs.write("{done}", "1")"#
+    maki.fs.write({done}, "1")"#
     )
 }
 

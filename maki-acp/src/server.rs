@@ -3688,8 +3688,9 @@ mod tests {
                 ..Default::default()
             },
         ];
+        let cwd = tmp.path().join("project");
         let mut session: Session<Message, TokenUsage, maki_agent::ToolOutput> =
-            Session::new("anthropic/test-model", "/project");
+            Session::new("anthropic/test-model", cwd.to_str().unwrap());
         session.replace_messages(messages.clone());
         session.token_usage = TokenUsage {
             input: 1_000,
@@ -3707,7 +3708,7 @@ mod tests {
             serde_json::to_value(restored.session.messages()).unwrap(),
             serde_json::to_value(&messages).unwrap()
         );
-        assert_eq!(restored.cwd, Some(PathBuf::from("/project")));
+        assert_eq!(restored.cwd, Some(cwd));
         assert_eq!(restored.session.token_usage, session.token_usage);
     }
 

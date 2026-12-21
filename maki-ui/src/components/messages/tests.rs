@@ -962,8 +962,10 @@ fn user_message_shows_as_typed(text: &str) {
 
 #[test_case(true ; "default_folds")]
 #[test_case(false ; "opt_out")]
-fn activity_keeps_two_recent_steps_and_the_answer(enabled: bool) {
+fn activity_keeps_two_recent_steps_and_direct_output(enabled: bool) {
     const EARLY: &str = "checking options";
+    const UPDATE: &str = "found two options";
+    const PROGRESS: &str = "checking the results";
     const THINKING: &str = "compare results";
     const ANSWER: &str = "final response";
     const TOOL: &str = "recent_call";
@@ -976,19 +978,23 @@ fn activity_keeps_two_recent_steps_and_the_answer(enabled: bool) {
         EventHandle::disconnected_for_test(),
     );
     panel.push(DisplayMessage::new(DisplayRole::User, "prompt".into()));
-    panel.progress_update(EARLY.into());
+    panel.thinking_delta(EARLY);
+    panel.text_delta(UPDATE);
     panel.tool_start(start(TOOL, BASH_TOOL_NAME));
     panel.tool_done(done(TOOL));
+    panel.progress_update(PROGRESS.into());
     assert!(view_text(&mut panel).contains(EARLY));
     panel.thinking_delta(THINKING);
     let live = view_text(&mut panel);
     assert_eq!(live.contains(EARLY), !enabled, "{live}");
-    assert!(live.contains(THINKING) && live.contains(TOOL), "{live}");
+    for visible in [UPDATE, TOOL, PROGRESS, THINKING] {
+        assert!(live.contains(visible), "{live}");
+    }
     panel.text_delta(ANSWER);
     let streaming = view_text(&mut panel);
     assert_eq!(streaming.contains("1 earlier step"), enabled, "{streaming}");
     assert_eq!(streaming.contains(EARLY), !enabled);
-    for visible in ["prompt", TOOL, THINKING, ANSWER] {
+    for visible in ["prompt", UPDATE, TOOL, PROGRESS, THINKING, ANSWER] {
         assert!(streaming.contains(visible), "{streaming}");
     }
     panel.flush();
@@ -998,29 +1004,25 @@ fn activity_keeps_two_recent_steps_and_the_answer(enabled: bool) {
 }
 
 #[test]
-fn activity_does_not_count_a_progress_update_as_an_answer() {
+fn compact_keeps_all_progress_updates_without_a_fold() {
+    const UPDATES: [&str; 3] = ["earliest", "middle", "latest"];
     let mut panel = panel_without_typewriter();
     panel.push(DisplayMessage::new(DisplayRole::User, "prompt".into()));
-    for update in ["earliest", "middle", "latest"] {
+    for update in UPDATES {
         panel.progress_update(update.into());
     }
-    let folded = view_text(&mut panel);
-    assert!(
-        !folded.contains("earliest") && folded.contains("middle") && folded.contains("latest"),
-        "{folded}"
-    );
-    panel.progress_update("pending".into());
-    panel.scroll_to_segment(first_row_of(&panel, "earliest", 0).seg);
-    let expanded = view_text(&mut panel);
-    assert!(
-        expanded.contains("earliest") && expanded.contains("pending"),
-        "{expanded}"
-    );
+    let compact = view_text(&mut panel);
+    for update in UPDATES {
+        assert!(compact.contains(update), "{compact}");
+    }
+    assert!(!compact.contains(EXPAND_HINT), "{compact}");
 }
 
 #[test]
 fn folded_activity_is_clickable_searchable_and_not_copied() {
     const HIDDEN: &str = "early_call";
+    const INTERIM: &str = "partial result";
+    const THOUGHT: &str = "earlier thought";
     const ANSWER: &str = "result ready";
     let mut panel = panel_without_typewriter();
     panel.push(DisplayMessage::new(DisplayRole::User, "prompt".into()));
@@ -1029,6 +1031,9 @@ fn folded_activity_is_clickable_searchable_and_not_copied() {
         DisplayRole::Notice,
         "still visible".into(),
     ));
+    panel.text_delta(INTERIM);
+    panel.flush();
+    panel.thinking_delta(THOUGHT);
     panel.progress_update("progress".into());
     panel.thinking_delta("reasoning");
     panel.tool_start(start("latest_call", BASH_TOOL_NAME));
@@ -1043,7 +1048,7 @@ fn folded_activity_is_clickable_searchable_and_not_copied() {
         "{folded}"
     );
     assert!(
-        !folded.contains(HIDDEN) && !folded.contains("progress"),
+        !folded.contains(HIDDEN) && !folded.contains(THOUGHT) && folded.contains(INTERIM),
         "{folded}"
     );
     let target = first_row_of(&panel, HIDDEN, 0).seg;
@@ -1061,7 +1066,7 @@ fn folded_activity_is_clickable_searchable_and_not_copied() {
     );
     let copied = panel.extract_selection_text(&sel, area);
     assert!(
-        copied.contains(ANSWER) && !copied.contains(HIDDEN),
+        copied.contains(INTERIM) && copied.contains(ANSWER) && !copied.contains(HIDDEN),
         "{copied}"
     );
     let row = folded
@@ -1071,7 +1076,7 @@ fn folded_activity_is_clickable_searchable_and_not_copied() {
     assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
     let expanded = view_text(&mut panel);
     assert!(
-        expanded.contains(HIDDEN) && expanded.contains("progress"),
+        expanded.contains(HIDDEN) && expanded.contains(THOUGHT) && expanded.contains(INTERIM),
         "{expanded}"
     );
     assert_eq!(panel.handle_click(row, 0, area), ClickOutcome::Handled);
@@ -1098,7 +1103,8 @@ fn transcript_detail_cycles_without_changing_search_or_history() {
     panel.flush();
     let compact = view_text(&mut panel);
     let search = panel.segment_search_texts();
-    assert!(compact.contains(THOUGHT) && compact.contains(TOOL) && !compact.contains(EARLY));
+    assert!(compact.contains(THOUGHT) && compact.contains(TOOL) && compact.contains(EARLY));
+    assert!(!compact.contains(EXPAND_HINT));
     panel.cycle_transcript();
     let minimal = view_text(&mut panel);
     for visible in [PROMPT, ANSWER, "3 steps"] {
@@ -1195,7 +1201,9 @@ fn restored_turns_fold_independently() {
     let mut panel = panel_without_typewriter();
     for prompt in ["first", "second"] {
         panel.push(DisplayMessage::new(DisplayRole::User, prompt.into()));
-        panel.progress_update(format!("{prompt} progress"));
+        panel.thinking_delta(&format!("{prompt} reasoning"));
+        panel.text_delta(&format!("{prompt} progress"));
+        panel.flush();
         panel.thinking_delta("checking");
         panel.tool_start(start(prompt, BASH_TOOL_NAME));
         panel.tool_done(done(prompt));
@@ -1206,10 +1214,11 @@ fn restored_turns_fold_independently() {
     let folded = view_text(&mut panel);
     assert_eq!(folded.matches("1 earlier step").count(), 2, "{folded}");
     assert!(folded.contains("first answer") && folded.contains("second answer"));
-    panel.scroll_to_segment(first_row_of(&panel, "first progress", 0).seg);
+    assert!(folded.contains("first progress") && folded.contains("second progress"));
+    panel.scroll_to_segment(first_row_of(&panel, "first reasoning", 0).seg);
     let expanded = buffer_text(&render(&mut panel, 40, 40));
     assert!(
-        expanded.contains("first progress") && !expanded.contains("second progress"),
+        expanded.contains("first reasoning") && !expanded.contains("second reasoning"),
         "{expanded}"
     );
     panel.load_messages(panel.messages.clone());

@@ -7,7 +7,7 @@ use maki_lua::{Permission, PluginHost, PluginPermissions};
 const PERMISSION_DENIED_SUBSTR: &str = "permission denied";
 const CWD: &str = "maki.uv.cwd()";
 const HOMEDIR: &str = "maki.uv.os_homedir()";
-const GETENV: &str = r#"maki.uv.os_getenv("HOME")"#;
+const GETENV: &str = r#"maki.uv.os_getenv("PATH")"#;
 const USEC_PER_SEC: u32 = 1_000_000;
 
 fn setup() -> PluginHost {

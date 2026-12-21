@@ -39,7 +39,7 @@ function M.mktmpdir(prefix: string?): string
     .. "_"
     .. _tmpdir_counter
   maki.fs.mkdir(name)
-  return name
+  return maki.fs.abspath(name)
 end
 
 function M.rmtree(dir: string)

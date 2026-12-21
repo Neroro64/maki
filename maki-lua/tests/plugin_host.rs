@@ -3069,7 +3069,8 @@ maki.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function()
-        local id = maki.fn.jobstart("while [ ! -e '{gate}' ]; do sleep 0.01; done; printf plugin-output; exit 7", {{
+        local id = maki.fn.jobstart("while [ ! -e gate ]; do sleep 0.01; done; printf plugin-output; exit 7", {{
+            cwd = {cwd},
             scope = "plugin",
             on_stdout = function(_, line) output = line end,
             on_exit = function(_, code) exit_code = tostring(code) end,
@@ -3087,7 +3088,7 @@ maki.api.register_tool({{
     end,
 }})
 "#,
-        gate = gate.display(),
+        cwd = json!(dir.path()),
     );
     host.load_source("plugin_job", &src).unwrap();
     assert_eq!(
@@ -7967,7 +7968,7 @@ maki.api.register_tool({{
         -- wait is really parked, where a sleep would just be a guess.
         local id = maki.fn.jobstart("echo parked; exec sleep 30", {{
             scope = {{ session = "{session}" }},
-            on_stdout = function() maki.fs.write("{parked}", "parked") end,
+            on_stdout = function() maki.fs.write({parked}, "parked") end,
         }})
         local res, err = maki.fn.jobwait(id, 25000)
         if not res then
@@ -7977,7 +7978,7 @@ maki.api.register_tool({{
     end,
 }})
 "#,
-        parked = parked_path.display(),
+        parked = json!(parked_path),
     );
     host.load_source("endkill", &src).unwrap();
 
@@ -10073,6 +10074,15 @@ fn bash_cd_hint_steps_aside_for_arguments_that_are_not_plain_paths(template: &st
     // `pwd` prints the real path, and macOS keeps its tempdirs behind the `/var` symlink.
     let real_dir = dir.path().canonicalize().unwrap();
     let path = real_dir.to_str().unwrap();
+    #[cfg(windows)]
+    let bash_path = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/");
+    #[cfg(windows)]
+    let path = bash_path.as_str();
+    #[cfg(windows)]
+    let template = template.replace("pwd", "pwd -W");
     let reply = bash_reply(&template.replace("{}", path), |_| {});
     assert_eq!(
         reply.lines().next().unwrap_or_default(),

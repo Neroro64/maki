@@ -67,15 +67,17 @@ pub(crate) fn breaks(line: &Line<'_>, width: u16, mut on_break: impl FnMut(Break
         return;
     }
     let mut pending = None;
-    let mut seen = 0;
+    let mut seen = 0usize;
     let rows = Scan::new(u32::from(width)).run(line, &mut |kind| {
         seen += 1;
-        if let Some(prev) = pending.replace(kind) {
+        if let Some(prev) = pending.replace(kind)
+            && u16::try_from(seen).is_ok()
+        {
             on_break(prev);
         }
     });
     if let Some(kind) = pending
-        && seen < rows
+        && seen < usize::from(rows)
     {
         on_break(kind);
     }
@@ -324,6 +326,15 @@ mod tests {
     #[test_case("hi worldaaaaaa", 5, &[Break::Word, Break::Char, Break::Char] ; "word_then_char")]
     fn break_kinds(input: &str, width: u16, expected: &[Break]) {
         assert_eq!(kinds(&Line::from(input), width), expected);
+    }
+
+    #[test]
+    fn breaks_saturate_for_very_long_lines() {
+        let line = Line::from("a".repeat(usize::from(u16::MAX) + 2));
+        let mut count = 0usize;
+        breaks(&line, 1, |_| count += 1);
+        assert_eq!(total_rows(slice::from_ref(&line), 1), u16::MAX);
+        assert_eq!(count, usize::from(u16::MAX) - 1);
     }
 
     #[test]

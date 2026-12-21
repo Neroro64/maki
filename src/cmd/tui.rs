@@ -11,7 +11,9 @@ use color_eyre::eyre::Context;
 use maki_agent::command::{self, CustomCommand};
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustMode};
-use maki_config::{Config, ProjectConfig, RawConfig, install_context_ceiling, load_env_files, load_permissions};
+use maki_config::{
+    Config, ProjectConfig, RawConfig, install_context_ceiling, load_env_files, load_permissions,
+};
 use maki_lua::{Interaction, PackPlan, PackReport, PluginHost};
 use maki_providers::model::Model;
 use maki_storage::StateDir;
@@ -644,6 +646,7 @@ mod tests {
     use color_eyre::eyre::eyre;
     use maki_config::project::policy_grant;
     use maki_providers::Message;
+    use maki_storage::paths::canonicalize_clean;
     use maki_storage::sessions::SessionClaim;
     use maki_ui::AppSession;
     use std::fs;
@@ -703,9 +706,10 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let project_dir = dir.path().join("project");
         fs::create_dir_all(&project_dir).expect("mkdir project");
-        let cwd = project_dir.canonicalize().expect("canonical project");
+        let cwd = canonicalize_clean(&project_dir);
+        let pattern = cwd.to_str().expect("UTF-8 project path").replace('\\', "/");
         let _home = global_init_lua(&format!(
-            "maki.setup({{ trust = {{ paths = {{ {cwd:?} }} }} }})\n{KEEP_KEYMAP}"
+            "maki.setup({{ trust = {{ paths = {{ {pattern:?} }} }} }})\n{KEEP_KEYMAP}"
         ));
         let (storage, trust) = unanswered_project(&cwd);
         fs::write(cwd.join(".maki/.env"), format!("{GRANT_ENV}=loaded\n")).expect("write .env");
@@ -738,7 +742,7 @@ mod tests {
         );
         assert_eq!(
             grant.as_deref(),
-            cwd.to_str(),
+            Some(pattern.as_str()),
             "the notice names the pattern that matched"
         );
         assert!(trust.project_config.is_trusted());

@@ -3,11 +3,12 @@ use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::slice;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch};
+use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -47,6 +48,7 @@ const NO_STORED_OUTPUTS: &str = "No stored outputs for this session.";
 const NO_MATCHES: &str = "No matches for query.";
 const NO_REGEX_MATCHES: &str = "No matches for regex.";
 const TRUNCATED_HINT: &str = "[output truncated; raise limit or narrow the query]";
+const LINE_TRUNCATED: &str = " [line truncated]";
 const PAGE_STORED_MARKER: &str = "Page stored as ";
 const STORED_STUB_MARKER: &str = "[Output stored as ";
 const FENCE_MIN_LEN: usize = 3;
@@ -613,16 +615,19 @@ fn build_preview(kind: OutputKind, value: Option<&Value>, content: &str, budget:
 }
 
 fn json_preview(value: &Value, content: &str, budget: usize) -> String {
-    let head = format!("Preview ({}):\n", json_summary(value));
-    let body = prefix_within(content, budget.saturating_sub(head.len()));
+    let head = format!("Preview ({}):\n", json_summary(value, budget));
+    if head.len() >= budget {
+        return prefix_within(content, budget).to_owned();
+    }
+    let body = prefix_within(content, budget - head.len());
     format!("{head}{body}")
 }
 
-fn json_summary(value: &Value) -> String {
+fn json_summary(value: &Value, budget: usize) -> String {
     let keys = |map: &serde_json::Map<String, Value>| {
         map.keys()
             .take(MAX_PREVIEW_KEYS)
-            .map(String::as_str)
+            .map(|key| prefix_within(key, budget))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -639,10 +644,11 @@ fn json_summary(value: &Value) -> String {
             let arrays: String = map
                 .iter()
                 .filter_map(|(key, value)| {
-                    value
-                        .as_array()
-                        .map(|items| format!(", {key}={} items", items.len()))
+                    value.as_array().map(|items| {
+                        format!(", {}={} items", prefix_within(key, budget), items.len())
+                    })
                 })
+                .take(MAX_PREVIEW_KEYS)
                 .collect();
             format!("JSON object: keys=[{}]{arrays}", keys(map))
         }
@@ -687,17 +693,31 @@ fn markdown_preview(content: &str, budget: usize) -> String {
 }
 
 fn plain_preview(content: &str, budget: usize) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.len() <= PLAIN_HEAD_LINES + PLAIN_TAIL_LINES {
+    let lines = count_lines(content);
+    if lines <= PLAIN_HEAD_LINES + PLAIN_TAIL_LINES {
         return prefix_within(content, budget).to_string();
     }
-    let tail_start = lines.len() - PLAIN_TAIL_LINES;
-    let omitted = tail_start - PLAIN_HEAD_LINES;
+    let omitted = lines - PLAIN_HEAD_LINES - PLAIN_TAIL_LINES;
     let separator = format!("\n... ({omitted} lines omitted) ...\n");
-    let room = budget.saturating_sub(separator.len());
+    if separator.len() >= budget {
+        return prefix_within(content, budget).to_owned();
+    }
+    let room = budget - separator.len();
     let head_budget = room / 2;
-    let head_text = lines[..PLAIN_HEAD_LINES].join("\n");
-    let tail_text = lines[tail_start..].join("\n");
+    let head_text = content
+        .lines()
+        .take(PLAIN_HEAD_LINES)
+        .map(|line| prefix_within(line, head_budget))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut tail_lines = content
+        .lines()
+        .rev()
+        .take(PLAIN_TAIL_LINES)
+        .map(|line| suffix_within(line, room - head_budget))
+        .collect::<Vec<_>>();
+    tail_lines.reverse();
+    let tail_text = tail_lines.join("\n");
     let head = prefix_within(&head_text, head_budget);
     let tail = suffix_within(&tail_text, room - head_budget);
     format!("{head}{separator}{tail}")
@@ -808,70 +828,67 @@ fn chunks_bytes(chunks: &[Chunk]) -> usize {
         .sum()
 }
 
-#[derive(Clone, Default)]
-struct SlotData {
-    loaded: Option<Loaded>,
-    chunks: Option<Arc<Vec<Chunk>>>,
-}
-
-#[derive(Clone)]
 struct Loaded {
     stamp: FileStamp,
-    text: Arc<str>,
+    text: String,
+    lines: usize,
+    chunks: OnceLock<Vec<Chunk>>,
 }
 
 struct OutputSlot {
     entry: ManifestEntry,
     artifact: PathBuf,
-    data: Mutex<SlotData>,
+    data: Mutex<Option<Arc<Loaded>>>,
 }
 
 impl OutputSlot {
-    fn new(entry: ManifestEntry, artifact: PathBuf, data: SlotData) -> Self {
-        Self {
-            entry,
-            artifact,
-            data: Mutex::new(data),
-        }
-    }
-
-    fn text(&self) -> Result<Arc<str>, OutputStoreError> {
+    fn load(&self) -> Result<Arc<Loaded>, OutputStoreError> {
         let mut data = lock_or_recover(&self.data);
-        if let Some(loaded) = &data.loaded {
-            return Ok(Arc::clone(&loaded.text));
+        let linked = Path::new(&self.entry.path).is_absolute();
+        if let Some(loaded) = data.as_ref()
+            && (!linked || file_stamp(&self.artifact).is_ok_and(|stamp| stamp == loaded.stamp))
+        {
+            return Ok(Arc::clone(loaded));
         }
         let (text, stamp) = read_artifact(&self.artifact)?;
-        let text: Arc<str> = Arc::from(text);
-        data.loaded = Some(Loaded {
+        let lines = if linked {
+            count_lines(&text)
+        } else {
+            self.entry.lines
+        };
+        let loaded = Arc::new(Loaded {
             stamp,
-            text: Arc::clone(&text),
+            text,
+            lines,
+            chunks: OnceLock::new(),
         });
-        Ok(text)
+        *data = Some(Arc::clone(&loaded));
+        Ok(loaded)
     }
 
-    fn chunks(&self, text: &str) -> Arc<Vec<Chunk>> {
-        let mut data = lock_or_recover(&self.data);
-        Arc::clone(
-            data.chunks
-                .get_or_insert_with(|| Arc::new(build_chunks(text))),
-        )
+    fn search_data(&self, targeted: bool) -> Result<Option<Arc<Loaded>>, OutputStoreError> {
+        match self.load() {
+            Ok(data) => Ok(Some(data)),
+            Err(source) if targeted => Err(source),
+            Err(source) => {
+                warn!(artifact = %self.artifact.display(), error = %source, "skipping unreadable stored output");
+                Ok(None)
+            }
+        }
     }
 
     fn loaded_bytes(&self) -> usize {
-        let data = lock_or_recover(&self.data);
-        let text = data.loaded.as_ref().map_or(0, |loaded| loaded.text.len());
-        text + data
-            .chunks
-            .as_ref()
-            .map_or(0, |chunks| chunks_bytes(chunks))
+        lock_or_recover(&self.data).as_ref().map_or(0, |loaded| {
+            loaded.text.len() + loaded.chunks.get().map_or(0, |chunks| chunks_bytes(chunks))
+        })
     }
 
-    fn reuse(&self, entry: &ManifestEntry, artifact: &Path) -> Option<SlotData> {
+    fn reuse(&self, entry: &ManifestEntry, artifact: &Path) -> Option<Arc<Loaded>> {
         if self.entry != *entry || self.artifact.as_path() != artifact {
             return None;
         }
-        let data = lock_or_recover(&self.data);
-        (data.loaded.as_ref()?.stamp == file_stamp(&self.artifact).ok()?).then(|| (*data).clone())
+        let loaded = lock_or_recover(&self.data).clone()?;
+        (loaded.stamp == file_stamp(&self.artifact).ok()?).then_some(loaded)
     }
 }
 
@@ -888,22 +905,20 @@ impl SessionOutputIndex {
     ) -> Self {
         let outputs = entries
             .into_iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(position, entry)| {
                 let artifact = resolve_artifact(outputs_dir, &entry.path);
                 let data = previous
-                    .and_then(|index| index.reusable(&entry, &artifact))
-                    .unwrap_or_default();
-                OutputSlot::new(entry, artifact, data)
+                    .and_then(|index| index.outputs.get(position))
+                    .and_then(|slot| slot.reuse(&entry, &artifact));
+                OutputSlot {
+                    entry,
+                    artifact,
+                    data: Mutex::new(data),
+                }
             })
             .collect();
         Self { outputs }
-    }
-
-    fn reusable(&self, entry: &ManifestEntry, artifact: &Path) -> Option<SlotData> {
-        self.outputs
-            .iter()
-            .find(|slot| slot.entry.id == entry.id)?
-            .reuse(entry, artifact)
     }
 
     fn loaded_bytes(&self) -> usize {
@@ -950,7 +965,9 @@ fn read_artifact(path: &Path) -> Result<(String, FileStamp), OutputStoreError> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|source| io_error(path, source))?;
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), stamp))
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    Ok((text, stamp))
 }
 
 struct CachedIndex {
@@ -1041,27 +1058,14 @@ fn find<'a>(index: &'a SessionOutputIndex, id: &str) -> Result<&'a OutputSlot, O
         .ok_or_else(|| OutputStoreError::NotFound(id.to_string()))
 }
 
-fn load_selected<'a>(
+fn selected<'a>(
     index: &'a SessionOutputIndex,
     target: Option<&str>,
-) -> Result<Vec<(&'a OutputSlot, Arc<str>)>, OutputStoreError> {
-    let slots: Vec<&OutputSlot> = match target {
-        None => index.outputs.iter().collect(),
-        Some(id) => vec![find(index, id)?],
-    };
-    let mut loaded = Vec::with_capacity(slots.len());
-    for slot in slots {
-        match slot.text() {
-            Ok(text) => loaded.push((slot, text)),
-            Err(source) if target.is_some() => return Err(source),
-            Err(source) => warn!(
-                artifact = %slot.artifact.display(),
-                error = %source,
-                "skipping unreadable stored output"
-            ),
-        }
+) -> Result<&'a [OutputSlot], OutputStoreError> {
+    match target {
+        None => Ok(&index.outputs),
+        Some(id) => Ok(slice::from_ref(find(index, id)?)),
     }
-    Ok(loaded)
 }
 
 fn push_line(out: &mut String, line: &str) -> bool {
@@ -1077,6 +1081,23 @@ fn push_line(out: &mut String, line: &str) -> bool {
     } else {
         false
     }
+}
+
+fn push_numbered(out: &mut String, number: usize, line: &str, first: bool) -> bool {
+    let prefix = format!("{number}: ");
+    let room = RESULT_BODY_BYTES.saturating_sub(out.len() + prefix.len() + 1);
+    if line.len() <= room && out.len() + prefix.len() < RESULT_BODY_BYTES {
+        out.push_str(&prefix);
+        out.push_str(line);
+    } else if first && room > LINE_TRUNCATED.len() {
+        out.push_str(&prefix);
+        out.push_str(prefix_within(line, room - LINE_TRUNCATED.len()));
+        out.push_str(LINE_TRUNCATED);
+    } else {
+        return false;
+    }
+    out.push('\n');
+    true
 }
 
 fn finish(mut out: String, hint: Option<String>) -> String {
@@ -1118,7 +1139,8 @@ fn windowed_read(
     query: &OutputQuery,
 ) -> Result<String, OutputStoreError> {
     let slot = find(index, id)?;
-    let total = slot.entry.lines;
+    let loaded = slot.load()?;
+    let total = loaded.lines;
     let offset = query.offset.unwrap_or(1).max(1);
     let limit = query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).max(1);
     if offset > total {
@@ -1128,14 +1150,8 @@ fn windowed_read(
     }
     let mut out = String::new();
     let mut shown = 0;
-    for (number, line) in slot
-        .text()?
-        .lines()
-        .enumerate()
-        .skip(offset - 1)
-        .take(limit)
-    {
-        if !push_line(&mut out, &format!("{}: {line}", number + 1)) {
+    for (number, line) in loaded.text.lines().enumerate().skip(offset - 1).take(limit) {
+        if !push_numbered(&mut out, number + 1, line, shown == 0) {
             break;
         }
         shown += 1;
@@ -1152,8 +1168,7 @@ fn windowed_read(
 
 struct SearchSource<'a> {
     slot: &'a OutputSlot,
-    text: Arc<str>,
-    chunks: Arc<Vec<Chunk>>,
+    data: Arc<Loaded>,
 }
 
 fn bm25_search(
@@ -1166,29 +1181,42 @@ fn bm25_search(
     terms.sort_unstable();
     terms.dedup();
     let mut sources: Vec<SearchSource> = Vec::new();
-    for (slot, text) in load_selected(index, target)? {
-        let chunks = slot.chunks(&text);
-        sources.push(SearchSource { slot, text, chunks });
+    let slots = selected(index, target)?;
+    if terms.is_empty() {
+        return Ok(NO_MATCHES.to_string());
+    }
+    for slot in slots {
+        if let Some(data) = slot.search_data(target.is_some())? {
+            sources.push(SearchSource { slot, data });
+        }
     }
     let chunks: Vec<(usize, &Chunk)> = sources
         .iter()
         .enumerate()
-        .flat_map(|(source, loaded)| loaded.chunks.iter().map(move |chunk| (source, chunk)))
+        .flat_map(|(source, loaded)| {
+            loaded
+                .data
+                .chunks
+                .get_or_init(|| build_chunks(&loaded.data.text))
+                .iter()
+                .map(move |chunk| (source, chunk))
+        })
         .collect();
-    if terms.is_empty() || chunks.is_empty() {
+    if chunks.is_empty() {
         return Ok(NO_MATCHES.to_string());
     }
 
     let total_chunks = chunks.len() as f64;
     let total_len: usize = chunks.iter().map(|(_, chunk)| chunk.len).sum();
     let avg_len = (total_len as f64 / total_chunks).max(1.0);
-    let dfs: Vec<f64> = terms
+    let weights: Vec<f64> = terms
         .iter()
         .map(|term| {
-            chunks
+            let df = chunks
                 .iter()
                 .filter(|(_, chunk)| chunk.terms.contains_key(term))
-                .count() as f64
+                .count() as f64;
+            ((total_chunks - df + 0.5) / (df + 0.5) + 1.0).ln()
         })
         .collect();
 
@@ -1198,13 +1226,12 @@ fn bm25_search(
             let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * chunk.len as f64 / avg_len);
             let score: f64 = terms
                 .iter()
-                .zip(dfs.iter().copied())
-                .map(|(term, df)| {
+                .zip(weights.iter().copied())
+                .map(|(term, idf)| {
                     let Some(&count) = chunk.terms.get(term) else {
                         return 0.0;
                     };
                     let tf = count as f64;
-                    let idf = ((total_chunks - df + 0.5) / (df + 0.5) + 1.0).ln();
                     idf * tf * (BM25_K1 + 1.0) / (tf + norm)
                 })
                 .sum();
@@ -1219,7 +1246,7 @@ fn bm25_search(
     let mut out = String::new();
     let mut lines_left = query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).max(1);
     let mut truncated = false;
-    'hits: for (_, source, chunk) in &scored {
+    'hits: for (hit, (_, source, chunk)) in scored.iter().enumerate() {
         if lines_left == 0 {
             truncated = true;
             break;
@@ -1234,13 +1261,15 @@ fn bm25_search(
             break;
         }
         let chunk_lines = loaded
+            .data
             .text
             .lines()
             .enumerate()
             .skip(chunk.start - 1)
             .take(chunk.end + 1 - chunk.start);
         for (number, line) in chunk_lines {
-            if lines_left == 0 || !push_line(&mut out, &format!("{}: {line}", number + 1)) {
+            let first = hit == 0 && number + 1 == chunk.start;
+            if lines_left == 0 || !push_numbered(&mut out, number + 1, line, first) {
                 truncated = true;
                 break 'hits;
             }
@@ -1250,49 +1279,63 @@ fn bm25_search(
     Ok(finish(out, truncated.then(|| TRUNCATED_HINT.to_string())))
 }
 
-#[derive(Default)]
-struct HunkSink {
-    groups: Vec<Vec<Hunk>>,
-    current: Vec<Hunk>,
+struct HunkSink<'a> {
+    out: &'a mut String,
+    lines_left: usize,
+    before: Vec<String>,
+    separator: Option<String>,
+    truncated: bool,
 }
 
-struct Hunk {
-    line_no: usize,
-    is_match: bool,
-    text: String,
-}
-
-impl Hunk {
-    fn render(&self) -> String {
-        let separator = if self.is_match { ':' } else { '-' };
-        format!("{}{separator} {}", self.line_no, self.text)
-    }
-}
-
-impl HunkSink {
-    fn push(&mut self, line_no: Option<u64>, is_match: bool, bytes: &[u8]) {
-        self.current.push(Hunk {
-            line_no: line_no.unwrap_or(0) as usize,
-            is_match,
-            text: String::from_utf8_lossy(bytes)
-                .trim_end_matches(['\n', '\r'])
-                .to_string(),
-        });
-    }
-
-    fn flush(&mut self) {
-        if !self.current.is_empty() {
-            self.groups.push(std::mem::take(&mut self.current));
+impl HunkSink<'_> {
+    fn push(&mut self, line_no: Option<u64>, separator: char, bytes: &[u8]) -> bool {
+        if self.lines_left == 0 {
+            self.truncated = true;
+            return false;
         }
+        let text = String::from_utf8_lossy(bytes);
+        let line = text.trim_end_matches(['\n', '\r']);
+        let prefix = format!("{}{separator} ", line_no.unwrap_or_default());
+        if separator == '-' && self.separator.is_some() {
+            if line.len() + prefix.len() < RESULT_BODY_BYTES {
+                self.before.push(format!("{prefix}{line}"));
+            }
+            return true;
+        }
+        if let Some(header) = self.separator.take() {
+            if !push_line(self.out, &header) {
+                self.truncated = true;
+                return false;
+            }
+            for context in self.before.drain(..) {
+                if self.lines_left > 1
+                    && self.out.len() + context.len() + prefix.len() + line.len() + 2
+                        <= RESULT_BODY_BYTES
+                {
+                    push_line(self.out, &context);
+                    self.lines_left -= 1;
+                }
+            }
+        }
+        let room = RESULT_BODY_BYTES.saturating_sub(self.out.len() + prefix.len() + 1);
+        if room == 0 || (separator == '-' && line.len() > room) {
+            self.truncated = true;
+            return false;
+        }
+        self.out.push_str(&prefix);
+        self.out.push_str(prefix_within(line, room));
+        self.out.push('\n');
+        self.lines_left -= 1;
+        self.truncated = line.len() > room;
+        !self.truncated
     }
 }
 
-impl Sink for HunkSink {
+impl Sink for HunkSink<'_> {
     type Error = io::Error;
 
     fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
-        self.push(mat.line_number(), true, mat.bytes());
-        Ok(true)
+        Ok(self.push(mat.line_number(), ':', mat.bytes()))
     }
 
     fn context(
@@ -1300,18 +1343,12 @@ impl Sink for HunkSink {
         _searcher: &Searcher,
         context: &SinkContext<'_>,
     ) -> Result<bool, io::Error> {
-        self.push(context.line_number(), false, context.bytes());
-        Ok(true)
+        Ok(self.push(context.line_number(), '-', context.bytes()))
     }
 
     fn context_break(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
-        self.flush();
+        self.separator = Some("--".into());
         Ok(true)
-    }
-
-    fn finish(&mut self, _searcher: &Searcher, _: &SinkFinish) -> Result<(), io::Error> {
-        self.flush();
-        Ok(())
     }
 }
 
@@ -1327,49 +1364,39 @@ fn regex_search(
             pattern: pattern.to_string(),
             source,
         })?;
+    let mut lines_left = query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).max(1);
     let mut searcher = SearcherBuilder::new()
-        .before_context(CONTEXT_LINES)
+        .before_context(CONTEXT_LINES.min(lines_left - 1))
         .after_context(CONTEXT_LINES)
         .line_number(true)
         .build();
-    let mut lines_left = query.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).max(1);
     let mut out = String::new();
-    let mut any_match = false;
-    let mut truncated = false;
-
-    'outputs: for (slot, text) in load_selected(index, target)? {
-        let mut sink = HunkSink::default();
-        searcher
-            .search_slice(&matcher, text.as_bytes(), &mut sink)
-            .map_err(|source| io_error(Path::new(&slot.entry.path), source))?;
-        if sink.groups.is_empty() {
+    for slot in selected(index, target)? {
+        if lines_left == 0 {
+            return Ok(finish(out, Some(TRUNCATED_HINT.into())));
+        }
+        let Some(data) = slot.search_data(target.is_some())? else {
             continue;
+        };
+        let mut sink = HunkSink {
+            out: &mut out,
+            lines_left,
+            before: Vec::new(),
+            separator: Some(format!("[{}] ({})", slot.entry.id, slot.entry.tool)),
+            truncated: false,
+        };
+        searcher
+            .search_slice(&matcher, data.text.as_bytes(), &mut sink)
+            .map_err(|source| io_error(&slot.artifact, source))?;
+        if sink.truncated {
+            return Ok(finish(out, Some(TRUNCATED_HINT.into())));
         }
-        any_match = true;
-        let header = format!("[{}] ({})", slot.entry.id, slot.entry.tool);
-        if !push_line(&mut out, &header) {
-            truncated = true;
-            break;
-        }
-        for (group_index, group) in sink.groups.iter().enumerate() {
-            if group_index > 0 && !push_line(&mut out, "--") {
-                truncated = true;
-                break 'outputs;
-            }
-            for hunk in group {
-                if lines_left == 0 || !push_line(&mut out, &hunk.render()) {
-                    truncated = true;
-                    break 'outputs;
-                }
-                lines_left -= 1;
-            }
-        }
+        lines_left = sink.lines_left;
     }
-
-    if !any_match {
+    if out.is_empty() {
         return Ok(NO_REGEX_MATCHES.to_string());
     }
-    Ok(finish(out, truncated.then(|| TRUNCATED_HINT.to_string())))
+    Ok(finish(out, None))
 }
 
 #[cfg(test)]
@@ -1474,6 +1501,19 @@ mod tests {
         let value: Value = serde_json::from_str(JSON_OBJECT).unwrap();
         let preview = build_preview(OutputKind::Json, Some(&value), JSON_OBJECT, PREVIEW_BYTES);
         assert!(preview.contains("JSON object: keys=[result, status], result=3 items"));
+    }
+
+    #[test_case(0 ; "zero_budget")]
+    #[test_case(SMALL_PREVIEW_BYTES ; "small_budget")]
+    #[test_case(PREVIEW_BYTES ; "normal_budget")]
+    fn oversized_json_metadata_cannot_bypass_preview_budget(budget: usize) {
+        let key = "界".repeat(PREVIEW_BYTES);
+        let object = serde_json::json!({key: []});
+        for value in [object.clone(), Value::Array(vec![object])] {
+            let content = value.to_string();
+            let preview = build_preview(OutputKind::Json, Some(&value), &content, budget);
+            assert_eq!(preview, prefix_within(&content, budget));
+        }
     }
 
     #[test]
@@ -1767,6 +1807,48 @@ mod tests {
     }
 
     #[test]
+    fn regex_limit_preserves_match_and_skips_remaining_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path();
+        let first = store(outputs, "before\ncontext\nneedle\nafter\n");
+        store(outputs, "needle\n");
+        let result = query_text(
+            outputs,
+            OutputQuery {
+                query: Some("needle".into()),
+                regex: true,
+                limit: Some(1),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            result,
+            format!("[{OUT_01}] ({TOOL})\n3: needle\n{TRUNCATED_HINT}")
+        );
+        assert_eq!(take_artifact_reads(outputs), [first.path]);
+    }
+
+    #[test]
+    fn regex_large_context_cannot_hide_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path();
+        store(
+            outputs,
+            &format!("{}\nneedle\n", "界".repeat(RESULT_BODY_BYTES)),
+        );
+        let result = query_text(
+            outputs,
+            OutputQuery {
+                query: Some("needle".into()),
+                regex: true,
+                ..Default::default()
+            },
+        );
+        assert!(result.contains("2: needle"));
+        assert!(result.len() <= MAX_SEARCH_RESULT_BYTES);
+    }
+
+    #[test]
     fn regex_search_reports_no_matches() {
         let dir = tempfile::tempdir().unwrap();
         let outputs = dir.path().join("outputs");
@@ -1796,6 +1878,27 @@ mod tests {
             },
         );
         assert!(matches!(result, Err(OutputStoreError::InvalidRegex { .. })));
+    }
+
+    #[test_case(None ; "read")]
+    #[test_case(Some("needle") ; "bm25")]
+    fn oversized_first_line_is_visible_and_marked(query: Option<&str>) {
+        let dir = tempfile::tempdir().unwrap();
+        store(
+            dir.path(),
+            &format!("needle {}", "界".repeat(RESULT_BODY_BYTES)),
+        );
+        let result = query_text(
+            dir.path(),
+            OutputQuery {
+                target: Some(OUT_01.into()),
+                query: query.map(str::to_owned),
+                ..Default::default()
+            },
+        );
+        assert!(result.contains("1: needle"));
+        assert!(result.ends_with(LINE_TRUNCATED));
+        assert!(result.len() <= MAX_SEARCH_RESULT_BYTES);
     }
 
     #[test]
@@ -2036,6 +2139,36 @@ mod tests {
         assert!(result.stub.contains(LARGE_HEAD));
         assert!(result.stub.contains(LARGE_TAIL));
         assert!(result.stub.len() < PREVIEW_BYTES + STUB_FRAME_BYTES);
+    }
+
+    #[test]
+    fn linked_changes_refresh_text_line_counts_and_search_chunks_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let log = dir.path().join(LINKED_LOG);
+        fs::write(&log, LINKED_BODY).unwrap();
+        let stored = store_linked_output(&outputs, TOOL, CALL, &log, false, PREVIEW_BYTES).unwrap();
+        let query = OutputQuery {
+            target: Some(stored.id),
+            query: Some("needle".into()),
+            ..Default::default()
+        };
+        assert_eq!(query_outputs(&outputs, &query).unwrap(), NO_MATCHES);
+        fs::write(&log, format!("{LINKED_BODY}needle\n")).unwrap();
+        let window = OutputQuery {
+            offset: Some(3),
+            query: None,
+            ..query.clone()
+        };
+        assert_eq!(query_text(&outputs, window.clone()), "3: needle");
+        assert!(
+            query_outputs(&outputs, &query)
+                .unwrap()
+                .contains("3: needle")
+        );
+        fs::write(&log, "short\n").unwrap();
+        assert!(query_text(&outputs, window).contains("1 lines total"));
+        assert_eq!(query_outputs(&outputs, &query).unwrap(), NO_MATCHES);
     }
 
     #[test]

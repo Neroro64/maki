@@ -370,8 +370,11 @@ mod tests {
             assert!(!text.contains(slot), "{slot} left unfilled");
         }
         for script in &scripts {
-            let line = format!("- `{}`: {}\n", script.slug, script.path.display());
-            assert!(text.contains(&line), "{line:?} missing");
+            let line = format!("- `{}`: {}", script.slug, script.path.display());
+            assert!(
+                text.lines().any(|actual| actual == line),
+                "{line:?} missing"
+            );
         }
         let old_models = format!("`{OLD_MAKI} models`");
         assert_eq!(text.contains(&old_models), old_maki.is_some());
@@ -390,12 +393,13 @@ mod tests {
         };
         let text = prompt(Path::new("/cfg/providers"), &scripts, &reference);
 
-        assert!(
-            text.contains(
-                "- `acme`: /cfg/providers/acme (models I used: `acme/big`, `acme/small`)\n"
-            )
+        let used_line = format!(
+            "- `acme`: {} (models I used: `acme/big`, `acme/small`)",
+            scripts[0].path.display()
         );
-        assert!(text.contains("- `zeta-proxy`: /cfg/providers/zeta-proxy\n"));
+        let unused_line = format!("- `zeta-proxy`: {}", scripts[1].path.display());
+        assert!(text.lines().any(|line| line == used_line));
+        assert!(text.lines().any(|line| line == unused_line));
         assert!(text.contains(USED_MODELS));
     }
 

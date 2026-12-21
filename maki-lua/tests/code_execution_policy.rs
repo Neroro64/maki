@@ -193,13 +193,8 @@ fn setup_with(reg: Arc<ToolRegistry>) -> (Arc<ToolRegistry>, PluginHost) {
 
 fn setup_with_source(reg: Arc<ToolRegistry>, source: &str) -> (Arc<ToolRegistry>, PluginHost) {
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    load_source_as_bundled(
-        &host,
-        CODE_EXECUTION,
-        source,
-        BundledLoad::default(),
-    )
-    .expect("real plugin should load");
+    load_source_as_bundled(&host, CODE_EXECUTION, source, BundledLoad::default())
+        .expect("real plugin should load");
     host.load_source("policy_fixtures", &fixture_plugin())
         .expect("fixture plugin should load");
     (reg, host)

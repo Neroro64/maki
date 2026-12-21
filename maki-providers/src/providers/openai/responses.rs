@@ -393,7 +393,7 @@ pub(crate) async fn parse_sse(
                     Some("function_call") => {
                         let call_id = item["call_id"].as_str().unwrap_or_default().to_string();
                         let name = item["name"].as_str().unwrap_or_default().to_string();
-                        if !name.is_empty() {
+                        if !name.is_empty() && !call_id.is_empty() {
                             event_tx.send(ProviderEvent::ToolUseStart {
                                 id: call_id.clone(),
                                 name: name.clone(),
@@ -465,11 +465,21 @@ pub(crate) async fn parse_sse(
                         tool_accumulators
                             .iter_mut()
                             .find(|acc| acc.output_index == idx)
+                    } else if !call_id.is_empty() {
+                        let index = tool_accumulators
+                            .iter()
+                            .position(|acc| acc.call_id == call_id)
+                            .or_else(|| {
+                                tool_accumulators
+                                    .iter()
+                                    .rposition(|acc| acc.call_id.is_empty())
+                            });
+                        index.map(|i| &mut tool_accumulators[i])
                     } else {
                         tool_accumulators.last_mut()
                     };
                     if let Some(acc) = acc {
-                        let should_emit_start = acc.name.is_empty() && !name.is_empty();
+                        let pending = acc.name.is_empty() || acc.call_id.is_empty();
                         if acc.call_id.is_empty() {
                             acc.call_id = call_id.clone();
                         }
@@ -479,7 +489,7 @@ pub(crate) async fn parse_sse(
                         if !arguments.is_empty() {
                             acc.arguments = arguments;
                         }
-                        if should_emit_start {
+                        if pending && !acc.call_id.is_empty() && !acc.name.is_empty() {
                             event_tx.send(ProviderEvent::ToolUseStart {
                                 id: acc.call_id.clone(),
                                 name: acc.name.clone(),
@@ -493,7 +503,9 @@ pub(crate) async fn parse_sse(
                             })?;
                         }
                         tool_accumulators.push(ToolAccumulator {
-                            output_index: tool_accumulators.len() as u64,
+                            output_index: parsed["output_index"]
+                                .as_u64()
+                                .unwrap_or(tool_accumulators.len() as u64),
                             call_id,
                             name,
                             arguments,
@@ -832,6 +844,53 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"ou
             })
             .collect();
         assert_eq!(starts, vec![("c1", "bash"), ("c2", "read")]);
+    }
+
+    #[tokio::test]
+    async fn unindexed_done_events_keep_distinct_call_ids() {
+        let sse = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"item\":{\"type\":\"function_call\",\"name\":\"bash\"}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"item\":{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"read\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.completed\ndata: {\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        let (response, events) = run_sse(sse).await;
+        let response = response.unwrap();
+        let ids: Vec<_> = response.message.tool_uses().map(|(id, _, _)| id).collect();
+        let starts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProviderEvent::ToolUseStart { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["c1", "c2"]);
+        assert_eq!(starts, ids);
+    }
+
+    #[tokio::test]
+    async fn parse_sse_done_without_added_preserves_output_index() {
+        let sse = concat!(
+            "event: response.output_item.done\n",
+            "data: {\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"read\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"/tmp\\\"}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"response\":{\"status\":\"completed\"}}\n\n",
+        );
+        let (response, _) = run_sse(sse).await;
+        let response = response.unwrap();
+        let tools: Vec<_> = response.message.tool_uses().collect();
+        assert_eq!(tools.len(), 2);
+        assert_eq!((tools[0].0, tools[0].1), ("c1", "bash"));
+        assert_eq!(tools[0].2, &json!({}));
+        assert_eq!((tools[1].0, tools[1].1), ("c2", "read"));
+        assert_eq!(tools[1].2, &json!({"path": "/tmp"}));
     }
 
     // Codex hides an overload in `code` on an otherwise healthy 200 stream, so these tags are what

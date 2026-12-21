@@ -79,6 +79,8 @@ const MAX_CONNECT_TIMEOUT_SECS: u64 = 60;
 /// Anything past this waits in the kernel, not in our memory. So a plugin
 /// that stops reading slows the peer down instead of growing a buffer.
 const READ_CHUNK: usize = 64 * 1024;
+#[cfg(windows)]
+const WRITE_CHUNK: usize = 64 * 1024;
 const READ_IN_PROGRESS: &str = "read already in progress";
 const CONN_CLOSED: &str = "connection closed";
 /// Reserved IPv4 ranges the standard library has no predicate for. Carrier
@@ -700,7 +702,11 @@ async fn read_some(stream: &Stream, buf: &mut [u8]) -> io::Result<usize> {
 async fn write_all(stream: &Stream, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
         stream.writable().await?;
-        match stream.try_write(data) {
+        #[cfg(windows)]
+        let chunk = &data[..data.len().min(WRITE_CHUNK)];
+        #[cfg(not(windows))]
+        let chunk = data;
+        match stream.try_write(chunk) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(written) => data = &data[written..],
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}

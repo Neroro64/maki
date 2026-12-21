@@ -479,10 +479,13 @@ fn invoke_chain(
             }
             let returned = result?;
             if let Some(policy) = &chain.policy
-                && !policy.accept(&chain.lua, idx, &layer.plugin, &returned).await
+                && !policy
+                    .accept(&chain.lua, idx, &layer.plugin, &returned)
+                    .await
             {
                 return Err(mlua::Error::runtime(format!(
-                    "slot '{}': layer '{}' answer refused", chain.name, layer.plugin
+                    "slot '{}': layer '{}' answer refused",
+                    chain.name, layer.plugin
                 )));
             }
             return Ok(returned);

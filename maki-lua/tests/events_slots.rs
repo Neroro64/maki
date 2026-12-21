@@ -1136,7 +1136,7 @@ fn tool_input_layer_may_run_a_job() {
         "job_policy",
         r#"
 maki.api.set_slot("tool.slotted.input", function(prev, input, ctx)
-    local result = maki.fn.jobwait(maki.fn.jobstart({ "echo", "from-job" }))
+    local result = maki.fn.jobwait(maki.fn.jobstart("echo from-job"))
     input.command = result.stdout
     return prev(input, ctx)
 end)

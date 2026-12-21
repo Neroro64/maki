@@ -2478,7 +2478,9 @@ mod tests {
 
         let stream: Vec<Value> = iter::from_fn(|| out_rx.try_recv().ok())
             .map(|line| serde_json::from_str::<Value>(&line).unwrap())
-            .filter(|message| message["type"] == STREAM_EVENT_TYPE && message["parent_tool_use_id"].is_null())
+            .filter(|message| {
+                message["type"] == STREAM_EVENT_TYPE && message["parent_tool_use_id"].is_null()
+            })
             .map(|message| message["event"].clone())
             .collect();
         let deltas: String = stream

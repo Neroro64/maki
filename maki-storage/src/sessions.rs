@@ -2035,7 +2035,7 @@ enum ScanRecord {
 #[derive(Clone, Serialize, Deserialize)]
 struct ScanCacheEntry {
     size: u64,
-    mtime_ms: u64,
+    modified: SystemTime,
     header: Option<ScannedHeader>,
 }
 
@@ -2090,11 +2090,8 @@ fn scan_sessions(dir: &Path) -> Result<Vec<ScannedFile>, StorageError> {
         let Some((size, modified)) = file_signature(&path) else {
             continue;
         };
-        let Some(mtime_ms) = epoch_ms(modified) else {
-            continue;
-        };
         let header = match cache.remove(name) {
-            Some(entry) if entry.size == size && entry.mtime_ms == mtime_ms => entry.header,
+            Some(entry) if entry.size == size && entry.modified == modified => entry.header,
             _ => {
                 dirty = true;
                 scan_jsonl_header(&path)
@@ -2104,7 +2101,7 @@ fn scan_sessions(dir: &Path) -> Result<Vec<ScannedFile>, StorageError> {
             name.to_owned(),
             ScanCacheEntry {
                 size,
-                mtime_ms,
+                modified,
                 header: header.clone(),
             },
         );
@@ -2163,7 +2160,7 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
 }
 
 fn read_last_meta(path: &Path, file: &mut File) -> Option<(String, u64)> {
-    let len = file.seek(SeekFrom::End(0)).ok()?;
+    let mut len = file.seek(SeekFrom::End(0)).ok()?;
     let mut tail = TAIL_BUF.min(len);
     loop {
         let start = len - tail;
@@ -2173,7 +2170,7 @@ fn read_last_meta(path: &Path, file: &mut File) -> Option<(String, u64)> {
 
         // A crash can leave the last record half written. Ignoring it leaves the
         // meta of the last complete record, which is still the session's.
-        let end = match buf.last() {
+        let mut end = match buf.last() {
             Some(&b'\n') => buf.len() - 1,
             _ => match buf.iter().rposition(|&b| b == b'\n') {
                 Some(nl) => {
@@ -2185,24 +2182,31 @@ fn read_last_meta(path: &Path, file: &mut File) -> Option<(String, u64)> {
                     nl
                 }
                 None if tail < len => {
-                    tail = (tail * 2).min(len);
+                    tail = tail.saturating_mul(2).min(len);
                     continue;
                 }
                 None => return None,
             },
         };
-        let line = match buf[..end].iter().rposition(|&b| b == b'\n') {
-            Some(nl) => &buf[nl + 1..end],
-            None if start == 0 => &buf[..end],
-            None => {
-                tail = (tail * 2).min(len);
-                continue;
+        loop {
+            let line_start = match buf[..end].iter().rposition(|&b| b == b'\n') {
+                Some(nl) => nl + 1,
+                None if start == 0 => 0,
+                None => break,
+            };
+            let line = &buf[line_start..end];
+            if !line.starts_with(MSG_PREFIX)
+                && let Ok(ScanRecord::Meta { title, updated_at }) = serde_json::from_slice(line)
+            {
+                return Some((title, updated_at));
             }
-        };
-        return match serde_json::from_slice(line) {
-            Ok(ScanRecord::Meta { title, updated_at }) => Some((title, updated_at)),
-            _ => None,
-        };
+            if line_start == 0 {
+                return None;
+            }
+            end = line_start - 1;
+        }
+        len = start + end as u64 + 1;
+        tail = tail.saturating_mul(2).min(len);
     }
 }
 
@@ -4566,6 +4570,27 @@ mod tests {
     }
 
     #[test]
+    fn list_invalidates_legacy_cache_after_torn_record_recovery_change() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.title = CRASHED_TITLE.into();
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+        let meta = fs::metadata(&path).unwrap();
+        let cache = json!({
+            format!("{}.jsonl", session.id): {
+                "size": meta.len(),
+                "mtime_ms": super::epoch_ms(meta.modified().unwrap()),
+                "header": null,
+            }
+        });
+        fs::write(dir.join(SCAN_CACHE_FILE), cache.to_string()).unwrap();
+        let list = TestSession::list_in("/project", dir).unwrap();
+        assert_eq!(list[0].title, CRASHED_TITLE);
+    }
+
+    #[test]
     fn list_rescans_changed_file_and_prunes_deleted() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
@@ -4628,8 +4653,10 @@ mod tests {
     /// A crash leaves the last record half written. The session it interrupted
     /// is the one `--continue` is for, so the meta before that record must
     /// still come out of the log, and the log must stay as it is.
-    #[test]
-    fn list_keeps_the_meta_before_a_torn_trailing_record() {
+    #[test_case(b"".as_slice() ; "partial_record")]
+    #[test_case(b"{\"t\":\"msg\",\"d\":\"complete\"}\n".as_slice() ; "complete_message_then_partial_meta")]
+    #[test_case(b"{invalid}\n".as_slice() ; "corrupt_complete_record_then_partial_meta")]
+    fn list_keeps_the_meta_before_a_torn_trailing_record(complete_tail: &[u8]) {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("m", "/project");
@@ -4639,6 +4666,7 @@ mod tests {
         write_legacy_jsonl(&path, &session);
         let torn = format!("{{\"t\":\"meta\",\"title\":\"{TORN_TITLE}");
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(complete_tail).unwrap();
         file.write_all(torn.as_bytes()).unwrap();
 
         let list = TestSession::list_in("/project", dir).unwrap();
@@ -4650,6 +4678,29 @@ mod tests {
             fs::read_to_string(&path).unwrap().ends_with(&torn),
             "scanning must not rewrite the log"
         );
+    }
+
+    #[test]
+    fn list_finds_meta_before_large_complete_record_and_torn_tail() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.title = CRASHED_TITLE.into();
+        session.updated_at = CRASHED_SESSION_TIME;
+        let path = jsonl_path(dir, session.id);
+        write_legacy_jsonl(&path, &session);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            file,
+            "{{\"t\":\"msg\",\"d\":\"{}\"}}",
+            "x".repeat(TAIL_BUF as usize * 2)
+        )
+        .unwrap();
+        file.write_all(b"{\"t\":\"meta\"").unwrap();
+
+        let list = TestSession::list_in("/project", dir).unwrap();
+        assert_eq!(list[0].title, CRASHED_TITLE);
+        assert_eq!(list[0].updated_at, CRASHED_SESSION_TIME);
     }
 
     #[test]

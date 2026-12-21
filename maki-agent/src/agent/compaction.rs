@@ -1499,9 +1499,10 @@ fn default_collapse(
 ) -> Vec<bool> {
     let mut collapse = vec![false; positions.len()];
     for (i, &pos) in positions.iter().enumerate().rev() {
-        match budget.checked_sub(tool_result(messages, pos).1.len()) {
+        let bytes = tool_result(messages, pos).1.len();
+        match budget.checked_sub(bytes) {
             Some(rest) => budget = rest,
-            None => collapse[i] = true,
+            None => collapse[i] = bytes > TOOL_RESULT_PLACEHOLDER.len(),
         }
     }
     collapse
@@ -1746,8 +1747,8 @@ pub(super) mod tests {
     const SUMMARY_CONTEXT_WINDOW: u32 = 128_000;
     /// Shorter than [`NEW_RESULT`], so the budget-burn case below is the only
     /// reason it collapses.
-    const OLD_RESULT: &str = "old";
-    const NEW_RESULT: &str = "new result";
+    const OLD_RESULT: &str = "old tool result";
+    const NEW_RESULT: &str = "newer tool result";
     const KEPT_TEXT: &str = "keep me";
     /// These tests assert on the transcript and on gauge sizes relative to each
     /// other, so the baseline would only add noise.
@@ -3911,6 +3912,21 @@ pub(super) mod tests {
         );
     }
 
+    #[test_case("ok" ; "shorter")]
+    #[test_case("equal in size" ; "same_length")]
+    fn overflow_collapse_does_not_expand_short_results(result: &str) {
+        let mut messages = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::tool_result("t1", result, false)],
+            ..Default::default()
+        }];
+
+        assert!(!collapse_tool_results(&mut messages, 0));
+        assert!(
+            matches!(&messages[0].content[0], ContentBlock::ToolResult { content, .. } if content == result)
+        );
+    }
+
     /// The layer flips the host's pick, and its index past the end is dropped
     /// rather than trusted.
     #[tokio::test]
@@ -4010,7 +4026,7 @@ pub(super) mod tests {
             tool_use(TOOL_USE_ID),
             Message {
                 role: Role::User,
-                content: vec![tool_result(TOOL_USE_ID)],
+                content: vec![ContentBlock::tool_result(TOOL_USE_ID, NEW_RESULT, false)],
                 ..Default::default()
             },
             Message::user("prompt".into()),

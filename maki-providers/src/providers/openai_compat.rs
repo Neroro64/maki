@@ -646,6 +646,7 @@ struct SseChunk {
     copilot_usage: Option<Value>,
 }
 
+#[derive(Default)]
 struct ToolAccumulator {
     id: String,
     name: String,
@@ -653,24 +654,25 @@ struct ToolAccumulator {
 }
 
 impl ToolAccumulator {
-    /// Plenty of providers never send a tool call id, so we hand out our own the
-    /// moment the call shows up instead of at the end of the stream, which is
-    /// what lets `ToolUseStart` carry an id the agent can match against the
-    /// finished call. The counter is process wide because a parent turn and a
+    /// The counter is process wide because a parent turn and a
     /// subagent turn stream side by side, and numbering per response had both of
     /// them mint `maki_unnamed_0`. The per-process tag extends that uniqueness
     /// across runs, so resuming a session cannot re-mint an id its transcript
     /// already carries.
-    fn new() -> Self {
-        Self {
-            id: format!(
-                "{UNNAMED_TOOL_ID_PREFIX}{}_{}",
-                *PROCESS_TAG,
-                NEXT_UNNAMED_TOOL_ID.fetch_add(1, Ordering::Relaxed)
-            ),
-            name: String::new(),
-            arguments: String::new(),
-        }
+    fn mint_id() -> String {
+        format!(
+            "{UNNAMED_TOOL_ID_PREFIX}{}_{}",
+            *PROCESS_TAG,
+            NEXT_UNNAMED_TOOL_ID.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    fn start(&self, event_tx: &UnboundedSender<ProviderEvent>) -> Result<(), AgentError> {
+        event_tx.send(ProviderEvent::ToolUseStart {
+            id: self.id.clone(),
+            name: self.name.clone(),
+        })?;
+        Ok(())
     }
 }
 
@@ -760,7 +762,7 @@ pub async fn parse_sse(
     usage_cost: bool,
 ) -> Result<StreamResponse, AgentError> {
     let mut streamed = StreamedText::default();
-    let mut tool_accumulators: Vec<ToolAccumulator> = Vec::new();
+    let mut tool_accumulators: Vec<Option<ToolAccumulator>> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
 
@@ -863,13 +865,14 @@ pub async fn parse_sse(
                     warn!(index = tc.index, "ignoring out-of-range tool call index");
                     continue;
                 }
-                while tool_accumulators.len() <= tc.index {
-                    tool_accumulators.push(ToolAccumulator::new());
+                if tc.index >= tool_accumulators.len() {
+                    tool_accumulators.resize_with(tc.index + 1, || None);
                 }
-                let acc = &mut tool_accumulators[tc.index];
-                let was_unnamed = acc.name.is_empty();
-                // An "" id off the wire is no id at all, and it must not wipe ours.
-                if let Some(id) = tc.id.filter(|id| !id.is_empty()) {
+                let acc = tool_accumulators[tc.index].get_or_insert_default();
+                let pending = acc.id.is_empty() || acc.name.is_empty();
+                if acc.id.is_empty()
+                    && let Some(id) = tc.id
+                {
                     acc.id = id;
                 }
                 // GLM-5.2 via Mistral sends "" names in subsequent chunks; skip to keep the accumulated name.
@@ -883,11 +886,8 @@ pub async fn parse_sse(
                         acc.arguments.push_str(&args);
                     }
                 }
-                if was_unnamed && !acc.name.is_empty() {
-                    event_tx.send(ProviderEvent::ToolUseStart {
-                        id: acc.id.clone(),
-                        name: acc.name.clone(),
-                    })?;
+                if pending && !acc.id.is_empty() && !acc.name.is_empty() {
+                    acc.start(event_tx)?;
                 }
             }
         }
@@ -895,7 +895,13 @@ pub async fn parse_sse(
 
     let mut content_blocks = streamed.into_blocks();
 
-    for acc in tool_accumulators {
+    for mut acc in tool_accumulators.into_iter().flatten() {
+        if acc.id.is_empty() {
+            acc.id = ToolAccumulator::mint_id();
+            if !acc.name.is_empty() {
+                acc.start(event_tx)?;
+            }
+        }
         let name = if acc.name.is_empty() {
             warn!(id = %acc.id, raw_args = %acc.arguments, "provider sent empty tool_use name; substituting placeholder");
             "maki_unknown_tool".to_owned()
@@ -1397,6 +1403,30 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
+    async fn sparse_tool_delta_with_late_id_starts_only_the_real_call() {
+        let sse = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":2,"function":{"name":"read","arguments":"{}"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":2,"id":"late"}]}}]}"#,
+            "\n\ndata: [DONE]\n\n",
+        );
+        let (tx, mut rx) = unbounded_channel();
+        let response = parse_sse(sse_body(sse.as_bytes()), &tx, false)
+            .await
+            .unwrap();
+        let calls: Vec<_> = response.message.tool_uses().collect();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "late");
+        let starts: Vec<_> = iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                ProviderEvent::ToolUseStart { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, [calls[0].0], "{PENDING_ID_MUST_MATCH}");
+    }
+
+    #[tokio::test]
     async fn parse_sse_unnamed_tool_ids_never_repeat() {
         let mut minted = Vec::new();
         for _ in 0..RESPONSES {
@@ -1429,8 +1459,8 @@ data: [DONE]\n\n";
 
     #[test]
     fn minted_tool_ids_differ_and_carry_the_process_tag() {
-        let first = ToolAccumulator::new().id;
-        let second = ToolAccumulator::new().id;
+        let first = ToolAccumulator::mint_id();
+        let second = ToolAccumulator::mint_id();
 
         assert_ne!(first, second, "{IDS_MUST_DIFFER}");
         for id in [&first, &second] {

@@ -1392,7 +1392,7 @@ pub struct UiConfig {
 
     #[config(
         default = true,
-        desc = "Hide all but the last two activity entries per turn and keep the final answer visible. Click to toggle"
+        desc = "Show all agent messages and the last two tool calls or thinking steps per turn. Click the count to toggle earlier steps"
     )]
     pub collapse_agent_output: bool,
 
