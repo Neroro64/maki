@@ -323,6 +323,7 @@ impl App {
     /// [`Self::reset_ui_chrome`] that keeps every task tab {keep} accepts, as
     /// it is. The main chat always goes.
     fn reset_ui_chrome_keeping(&mut self, keep: impl Fn(&Chat) -> bool) {
+        self.cancel_speech();
         // Brings the main draft back to the box before the chats holding it go.
         self.set_active_chat(MAIN_CHAT);
         self.chats

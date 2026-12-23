@@ -182,6 +182,10 @@ impl App {
     }
 
     pub(super) fn mode_label(&self) -> (Cow<'static, str>, Style) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if let Some(speech) = &self.speech {
+            return (speech.label().into(), theme::current().status_notice);
+        }
         let label: Cow<'static, str> = if self.is_bash_input() {
             "[BASH]".into()
         } else {

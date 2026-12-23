@@ -790,16 +790,26 @@ impl MessagesPanel {
         true
     }
 
+    fn settled_outputs(&self) -> impl DoubleEndedIterator<Item = &DisplayMessage> {
+        self.messages.iter().filter(|message| {
+            matches!(message.role, DisplayRole::Assistant | DisplayRole::Progress)
+                && (message.images.is_empty() || message.text != IMAGE_PLACEHOLDER)
+                && !message.text.trim().is_empty()
+        })
+    }
+
     pub(crate) fn assistant_outputs(&self) -> impl DoubleEndedIterator<Item = &str> {
-        self.messages
-            .iter()
-            .filter(|message| {
-                matches!(message.role, DisplayRole::Assistant | DisplayRole::Progress)
-                    && (message.images.is_empty() || message.text != IMAGE_PLACEHOLDER)
-            })
+        self.settled_outputs()
             .map(|message| message.text.as_str())
-            .chain(once(self.streaming_text.text()))
-            .filter(|text| !text.trim().is_empty())
+            .chain(once(self.streaming_text.text()).filter(|text| !text.trim().is_empty()))
+    }
+
+    #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn last_answer(&self) -> Option<&str> {
+        self.settled_outputs()
+            .rev()
+            .find(|message| message.role == DisplayRole::Assistant)
+            .map(|message| message.text.as_str())
     }
 
     #[cfg(test)]

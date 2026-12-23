@@ -115,6 +115,9 @@ logidiff = { path = "logidiff" }
 aho-corasick = "1"
 anyhow = "1"
 blake3 = "1"
+flite-rs = { version = "0.3", default-features = false }
+maudio = "0.1.16"
+whisper-rs = "0.16"
 maki-agent = { path = "maki-agent" }
 maki-acp = { path = "maki-acp" }
 maki-config = { path = "maki-config" }

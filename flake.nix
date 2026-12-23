@@ -69,8 +69,7 @@
             inherit src version;
             CARGO_PROFILE = profile;
             doCheck = false;
-            # cmake only installs wasmtime's C headers for tree-sitter's Wasm
-            # support. Its setup hook would try to configure maki itself.
+            WHISPER_DONT_GENERATE_BINDINGS = "1";
             nativeBuildInputs = with pkgs; [
               cmake
               pkg-config
@@ -94,6 +93,9 @@
             );
             cargoExtraArgs = "--package ${packageName}";
             MAKI_DISABLE_UPDATE = "1";
+            postInstall = ''
+              install -Dm644 ${./SPEECH-LICENSES} "$out/share/licenses/maki/SPEECH-LICENSES"
+            '';
           }
         );
 
@@ -184,6 +186,7 @@
         in
         {
           default = craneLib.devShell {
+            WHISPER_DONT_GENERATE_BINDINGS = "1";
             packages = with pkgs; [
               cargo-machete
               cargo-nextest

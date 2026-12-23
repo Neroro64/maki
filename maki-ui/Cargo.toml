@@ -44,6 +44,15 @@ tempfile = { workspace = true }
 shell-words = { workspace = true }
 notify-rust = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+flite-rs = { workspace = true }
+reqwest = { workspace = true }
+sha2 = { workspace = true }
+whisper-rs = { workspace = true }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+maudio = { workspace = true }
+
 [target.'cfg(not(target_os = "haiku"))'.dependencies]
 arboard = { workspace = true, features = ["wayland-data-control"] }
 

@@ -1603,6 +1603,7 @@ impl<'t> EventLoop<'t> {
     /// Exits with the editor's status code; `-1` (flashed on the session's
     /// app) when the editor could not be launched.
     fn open_editor(&mut self, idx: usize, path: &std::path::Path) -> i32 {
+        self.focused_app().cancel_speech();
         let result = {
             let _pause = self.input.pause();
             terminal::open_in_editor(path, self.terminal)
@@ -2251,6 +2252,7 @@ impl<'t> EventLoop<'t> {
         if idx == self.focused {
             return;
         }
+        self.focused_app().cancel_speech();
         let left = mem::replace(&mut self.focused, idx);
         if let Ok([from, to]) = self.sessions.get_disjoint_mut([left, idx]) {
             from.app.hand_typeahead_to(&mut to.app);
@@ -2432,6 +2434,7 @@ impl<'t> EventLoop<'t> {
                 (None, None)
             }
             Event::FocusLost => {
+                self.focused_app().cancel_speech();
                 self.focus.report(Focus::Unfocused);
                 (None, None)
             }
@@ -2795,6 +2798,7 @@ impl<'t> EventLoop<'t> {
                 self.sessions[idx].app.flash(SUSPEND_UNAVAILABLE_MSG.into())
             }
             Action::Suspend => {
+                self.focused_app().cancel_speech();
                 self.clear_program_status();
                 let _pause = self.input.pause();
                 terminal::suspend(self.terminal);
@@ -2981,6 +2985,7 @@ impl<'t> EventLoop<'t> {
     }
 
     async fn shutdown(mut self) -> ShutdownReport {
+        self.focused_app().cancel_speech();
         let started = Instant::now();
         let mut phase_start = started;
         let mut lap = || {

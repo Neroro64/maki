@@ -149,6 +149,46 @@ fn panel_without_typewriter() -> MessagesPanel {
     )
 }
 
+#[test_case(false; "no_answer")]
+#[test_case(true; "settled_answer")]
+fn last_answer_ignores_non_answers(has_answer: bool) {
+    const ANSWER: &str = "settled answer";
+    let mut panel = panel_without_typewriter();
+    if has_answer {
+        panel.push(DisplayMessage::new(
+            DisplayRole::Assistant,
+            "older answer".into(),
+        ));
+        panel.push(DisplayMessage::new(DisplayRole::Assistant, ANSWER.into()));
+    }
+    panel.push(DisplayMessage::new(DisplayRole::Assistant, "  ".into()));
+    panel.push(DisplayMessage::with_images(
+        DisplayRole::Assistant,
+        String::new(),
+        vec![ImageSource::new(
+            ImageMediaType::Png,
+            Arc::from(UNDECODABLE_IMAGE),
+        )],
+    ));
+    assert_eq!(
+        panel.messages.last().map(|message| message.text.as_str()),
+        Some(IMAGE_PLACEHOLDER)
+    );
+    panel.push(DisplayMessage::new(
+        DisplayRole::Progress,
+        "progress".into(),
+    ));
+    panel.push(DisplayMessage::new(
+        DisplayRole::Thinking,
+        "thinking".into(),
+    ));
+    panel.push(DisplayMessage::new(DisplayRole::User, "prompt".into()));
+    panel.tool_pending("tool".into(), BASH_TOOL_NAME);
+    panel.text_delta("streaming");
+    assert_eq!(panel.last_answer(), has_answer.then_some(ANSWER));
+    assert_eq!(panel.assistant_outputs().next_back(), Some("streaming"));
+}
+
 fn numbered_rows(prefix: &str, rows: u16) -> String {
     (0..rows)
         .map(|i| format!("{prefix}{i:02}"))

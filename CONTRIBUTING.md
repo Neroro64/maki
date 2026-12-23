@@ -16,7 +16,7 @@ When opening an issue, validate there is no open / closed issue talking about th
 
 Regarding AI use in PRs, describe how you used AI, even include the prompts if unsure.
 
-Building needs a C/C++ toolchain and cmake, because wasmtime installs its C headers for tree-sitter (`nix develop` has both).
+Building needs a C/C++ toolchain and CMake. On Windows, macOS and Linux, install libclang for the Whisper bindings (`nix develop` uses prebuilt bindings). On Windows, the LLVM component of Visual Studio includes libclang.
 
 Useful commands are in the `justfile` file, most useful probably is `just ci` that runs locally basically everything we run in the CI automatically to block PRs.
 

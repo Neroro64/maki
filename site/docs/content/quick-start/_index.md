@@ -102,6 +102,16 @@ Type what you want done, press Enter, watch it work. Worth knowing on day one:
 - **Escape hatch.** `Esc Esc` cancels a streaming response. When idle, it rewinds instead.
 - **Help.** `Ctrl+H` lists every keybinding, or see [Keybindings](/docs/keybindings/).
 
+## Voice shortcuts
+
+`Ctrl+L` reads the latest completed answer in the current chat. Press it again to stop. The English voice is built in.
+
+`Ctrl+I` starts English dictation. On first use, Maki downloads [Whisper tiny.en Q5](https://huggingface.co/ggerganov/whisper.cpp) (32 MB) to its cache. Press `Ctrl+I` again when the model is ready. Wait for **Recording**, speak, then press `Ctrl+I` to stop. Recording stops after 30 seconds. Review the text in the prompt and press `Enter` to send it. `Esc` discards the recording. Changing the draft, switching chats or losing terminal focus also cancels dictation.
+
+If your terminal sends `Ctrl+I` as `Tab`, Maki switches modes instead of starting dictation. Use a terminal that distinguishes the two keys.
+
+Both shortcuts run on the machine running Maki. Audio stays on that machine. Windows and macOS use the default audio devices. Linux needs `aplay` and `arecord` from `alsa-utils`.
+
 ## Default model (optional)
 
 ```lua

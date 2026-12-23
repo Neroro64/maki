@@ -84,6 +84,8 @@ pub mod key {
         modifiers: KeyModifiers::ALT,
         label: "Alt+V",
     };
+    pub const SPEAK: Bind = ctrl_bind!("L");
+    pub const DICTATE: Bind = ctrl_bind!("I");
     pub const PLAN_TOGGLE: Bind = ctrl_bind!("T");
     pub const MODEL_PICKER: Bind = ctrl_bind!("M");
     pub const MODEL_PREVIOUS: Bind = Bind {
@@ -289,6 +291,18 @@ pub const KEYBINDS: &[Keybind] = &[
     single(
         key::CYCLE_TRANSCRIPT.label,
         "Cycle transcript: compact, minimal, full",
+        Ctx::General,
+    ),
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    single(
+        key::SPEAK.label,
+        "Read latest answer aloud / stop",
+        Ctx::General,
+    ),
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    single(
+        key::DICTATE.label,
+        "Start / stop dictation to draft",
         Ctx::General,
     ),
     single(key::PLAN_TOGGLE.label, "Toggle plan panel", Ctx::General),

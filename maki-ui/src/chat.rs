@@ -750,6 +750,11 @@ impl Chat {
         self.messages_panel.assistant_outputs()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    pub(crate) fn last_answer(&self) -> Option<&str> {
+        self.messages_panel.last_answer()
+    }
+
     #[cfg(test)]
     pub fn message_count(&self) -> usize {
         self.messages_panel.message_count()

@@ -22,6 +22,8 @@ mod review_tests;
 mod session;
 pub(crate) mod session_state;
 pub(crate) mod shell;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod speech;
 pub(crate) mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -122,6 +124,8 @@ use session::Sent;
 pub(crate) use session::session_has_content;
 use session_state::SessionState;
 use shell::ShellPrefix;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+use speech::Speech;
 use typeahead::{Hold, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -651,6 +655,8 @@ pub struct App {
     storage_writer: Arc<StorageWriter>,
     last_sent: Option<Sent>,
     pub(crate) shell: shell::ShellState,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    speech: Option<Speech>,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
     /// Rules `/permissions` removed from a permissions file. Every tab kept a
@@ -805,6 +811,8 @@ impl App {
             storage_writer,
             last_sent: None,
             shell: shell::ShellState::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            speech: None,
             ui_config,
             permissions,
             saved_rule_removals: Vec::new(),
@@ -965,6 +973,7 @@ impl App {
         if idx == self.active_chat {
             return;
         }
+        self.cancel_speech();
         self.copy_picker.close();
         let draft = mem::take(&mut self.chats[idx].draft);
         self.chats[self.active_chat].draft = self.input_box.swap_draft(draft);
@@ -1316,6 +1325,11 @@ impl App {
             cursor_only,
         });
         self.announced_input = now;
+    }
+
+    pub(crate) fn cancel_speech(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        self.speech.take();
     }
 
     pub(crate) fn flash(&mut self, msg: String) {
@@ -2351,6 +2365,10 @@ impl App {
     /// {mode} is the one the key was pressed in. A fallback must not type in
     /// insert mode a key a plugin matched in normal mode.
     fn handle_chat_key(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) -> Vec<Action> {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if self.handle_speech_key(key) {
+            return vec![];
+        }
         if key::CYCLE_TRANSCRIPT.matches(key) {
             let status = self.active_chat().cycle_transcript();
             self.flash(status.into());
@@ -2907,11 +2925,16 @@ impl App {
     /// Every poller that feeds the screen, in one place and never in `view`;
     /// see [`crate::repaint`] for why.
     pub fn tick(&mut self) -> Dirty {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let speech = self.poll_speech();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        let speech = Dirty::NO;
         // `|` never short-circuits: every poller must run on every tick.
         self.float_mgr.tick()
             | self.tick_typeahead()
             | self.tick_edge_scroll()
             | self.tick_error_expiry()
+            | speech
             | self.poll_paste()
             | self.poll_copy()
             | self.poll_mouse_paste()
@@ -3008,6 +3031,8 @@ impl App {
             Cadence::when(!self.background_moves.pending.is_empty(), Cadence::PENDING),
             // A clipboard write answers on its own thread, which wakes nothing.
             Cadence::when(!self.copy_rx.is_empty(), Cadence::PENDING),
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Cadence::when(self.speech.is_some(), Cadence::PENDING),
         ])
     }
 
