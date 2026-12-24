@@ -80,7 +80,9 @@ pub fn user_agent() -> &'static str {
 
 /// Decode a tool call's JSON arguments. Empty arguments are valid, since a
 /// tool without parameters sends none. `Err` carries why the arguments are
-/// not JSON, which dispatch reports instead of validating an empty object.
+/// not a JSON object, which dispatch reports instead of validating an empty
+/// object. Replaying anything else as an Anthropic `tool_use` 400s the whole
+/// session, so providers never hand one to history.
 pub(crate) fn parse_tool_input(tool: &str, arguments: &str) -> Result<Value, String> {
     let arguments = arguments.trim();
     if arguments.is_empty() {
@@ -89,13 +91,30 @@ pub(crate) fn parse_tool_input(tool: &str, arguments: &str) -> Result<Value, Str
     match serde_json::from_str(arguments) {
         Ok(input) => {
             debug!(tool = %tool, json = %arguments, "tool input JSON");
-            Ok(input)
+            object_input(input)
         }
         Err(e) => {
             warn!(error = %e, tool = %tool, json = %arguments, "malformed tool JSON");
             Err(e.to_string())
         }
     }
+}
+
+/// A tool call's input must be a JSON object, as every provider's wire format
+/// and history replay require. Anything else is reported as an invalid call.
+pub(crate) fn object_input(input: Value) -> Result<Value, String> {
+    if input.is_object() {
+        return Ok(input);
+    }
+    let kind = match input {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => unreachable!("checked above"),
+    };
+    Err(format!("expected a JSON object, got {kind}"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -949,6 +968,16 @@ mod tests {
     fn parse_tool_input_returns_the_json_error() {
         let err = parse_tool_input("bash", "{broken").unwrap_err();
         assert!(err.contains("line 1"), "err: {err}");
+    }
+
+    #[test_case("null", "null" ; "null")]
+    #[test_case("[]", "array" ; "array")]
+    #[test_case("\"hi\"", "string" ; "string")]
+    #[test_case("42", "number" ; "number")]
+    #[test_case("true", "boolean" ; "boolean")]
+    fn parse_tool_input_rejects_non_object_json(json: &str, kind: &str) {
+        let err = parse_tool_input("bash", json).unwrap_err();
+        assert_eq!(err, format!("expected a JSON object, got {kind}"));
     }
 
     fn state_with_tokens(access: &str) -> TempDir {

@@ -45,7 +45,7 @@ const DOOM_LOOP_THRESHOLD: usize = 3;
 const SPILL_ANNOTATION_SEPARATOR: &str = " · ";
 const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
-const INVALID_ARGUMENTS_PREFIX: &str = "invalid tool input: the arguments were not valid JSON";
+const INVALID_ARGUMENTS_PREFIX: &str = "invalid tool input: the arguments were not a JSON object";
 /// A frame never drops a tool, so a server that went away, or stopped
 /// publishing one, leaves its names listed. Saying so stops the model from
 /// retrying them.
@@ -1589,7 +1589,7 @@ pub(super) async fn process_tool_calls(
             warn!(tool = %name, "doom loop detected, skipping execution");
             immediate_errors.push(ToolDoneEvent::error(id.clone(), DOOM_LOOP_MESSAGE));
         } else if let Some(error) = input_error {
-            warn!(tool = %name, error = %error, "tool call arguments were not valid JSON");
+            warn!(tool = %name, error = %error, "tool call arguments were not a JSON object");
             let text = format!(
                 "{INVALID_ARGUMENTS_PREFIX} ({error}). Send the call again with complete JSON arguments."
             );

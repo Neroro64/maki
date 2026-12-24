@@ -383,7 +383,10 @@ impl History {
             (!typed.is_empty() && kept.contains(typed)).then(|| Arc::from(typed));
     }
 
-    pub fn push(&mut self, msg: Message) {
+    pub fn push(&mut self, mut msg: Message) {
+        if clear_non_object_tool_inputs(std::slice::from_mut(&mut msg)) {
+            warn!("replaced a non-object tool input with an empty object");
+        }
         if let (Some(live), Some(stored)) = (&mut self.live, &mut self.snapshot.frame)
             && !live.tools.deferred.is_empty()
         {
@@ -658,11 +661,28 @@ fn is_empty_marker(m: &Message) -> bool {
         && matches!(&m.content[..], [ContentBlock::Text { text }] if text == EMPTY_RESPONSE_MARKER)
 }
 
-/// Restored sessions can have orphaned tool_results or unclosed tool_uses
-/// (e.g. the process was killed mid-turn). The API returns 400 if it sees those.
+/// A `tool_use` must carry a JSON object, since Anthropic rejects any other
+/// value on replay and one stuck call then fails every later request.
+fn clear_non_object_tool_inputs(messages: &mut [Message]) -> bool {
+    let mut changed = false;
+    for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+        if let ContentBlock::ToolUse { input, .. } = block
+            && !input.is_object()
+        {
+            *input = Value::Object(Default::default());
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Restored sessions can have orphaned tool_results, unclosed tool_uses
+/// (e.g. the process was killed mid-turn) or non-object tool inputs from
+/// older builds. The API returns 400 if it sees those.
 pub(super) fn sanitize_restored(messages: &mut Vec<Message>) {
     let len_before = messages.len();
     let mut changed = remove_orphaned_tool_results(messages);
+    changed |= clear_non_object_tool_inputs(messages);
     close_dangling_tool_calls(messages, UNAVAILABLE_RESULT);
     changed |= messages.len() != len_before;
 
@@ -978,6 +998,30 @@ mod tests {
     fn sanitize_restored_cases(messages: Vec<Message>, expected_len: usize) {
         let history = History::restored(messages);
         assert_eq!(history.len(), expected_len);
+    }
+
+    #[test]
+    fn sanitize_restored_replaces_non_object_tool_inputs() {
+        let mut tool_msg = make_tool_use_msg(&["t1"]);
+        tool_msg.content[0] = ContentBlock::tool_use("t1", "bash", Value::Null);
+        let history = History::restored(vec![
+            Message::user(GO.into()),
+            tool_msg,
+            make_tool_result_msg(&["t1"]),
+        ]);
+        assert!(matches!(
+            &history.as_slice()[1].content[0],
+            ContentBlock::ToolUse { input, .. } if input.is_object()
+        ));
+
+        let mut pushed = History::new(Vec::new());
+        let mut msg = make_tool_use_msg(&["t2"]);
+        msg.content[0] = ContentBlock::tool_use("t2", "bash", Value::Array(Vec::new()));
+        pushed.push(msg);
+        assert!(matches!(
+            &pushed.as_slice()[0].content[0],
+            ContentBlock::ToolUse { input, .. } if input.is_object()
+        ));
     }
 
     #[test]

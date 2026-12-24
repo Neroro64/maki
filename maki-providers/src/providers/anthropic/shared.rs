@@ -558,34 +558,22 @@ impl EventParser {
                 Ok(ev) => self.delta(ev, event_tx)?,
                 Err(e) => warn!(error = %e, "failed to parse content_block_delta"),
             },
-            "content_block_stop" => match self.content_blocks.get_mut(self.current_block_idx) {
-                Some(BlockSlot::Modeled(ContentBlock::Thinking {
+            "content_block_stop" => {
+                if let Some(BlockSlot::Modeled(ContentBlock::Thinking {
                     thinking,
                     progress_update,
                     ..
-                })) if self.progress_updates && !thinking.is_empty() => {
+                })) = self.content_blocks.get_mut(self.current_block_idx)
+                    && self.progress_updates
+                    && !thinking.is_empty()
+                {
                     *progress_update = true;
                     event_tx.send(ProviderEvent::ProgressUpdate {
                         text: thinking.clone(),
                     })?;
                 }
-                Some(BlockSlot::Modeled(ContentBlock::ToolUse {
-                    name,
-                    input,
-                    input_error,
-                    ..
-                })) => {
-                    match parse_tool_input(name, &self.current_tool_json) {
-                        Ok(v) => *input = v,
-                        Err(error) => {
-                            *input = Value::Object(Default::default());
-                            *input_error = Some(error);
-                        }
-                    }
-                    self.current_tool_json.clear();
-                }
-                _ => {}
-            },
+                self.finalize_tool_block();
+            }
             "message_delta" => {
                 if let Ok(ev) = serde_json::from_str::<MessageDeltaEvent>(data) {
                     if let Some(u) = ev.usage {
@@ -677,7 +665,34 @@ impl EventParser {
         Ok(())
     }
 
-    pub fn finish(self) -> StreamResponse {
+    /// A tool block still holding [`Value::Null`] never got its stop event, so
+    /// finish it here: leaving the null would fail every later request once the
+    /// call is replayed.
+    fn finalize_tool_block(&mut self) {
+        let Some(BlockSlot::Modeled(ContentBlock::ToolUse {
+            name,
+            input,
+            input_error,
+            ..
+        })) = self.content_blocks.get_mut(self.current_block_idx)
+        else {
+            return;
+        };
+        if input.is_object() {
+            return;
+        }
+        match parse_tool_input(name, &self.current_tool_json) {
+            Ok(v) => *input = v,
+            Err(error) => {
+                *input = Value::Object(Default::default());
+                *input_error = Some(error);
+            }
+        }
+        self.current_tool_json.clear();
+    }
+
+    pub fn finish(mut self) -> StreamResponse {
+        self.finalize_tool_block();
         StreamResponse {
             message: Message {
                 role: Role::Assistant,
@@ -776,6 +791,56 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ProviderEvent::TextDelta { text } if text == BLOCK_TEXT)),
             "{events:?}"
+        );
+    }
+
+    const TOOL_BLOCK_START: &str = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"bash"}}"#;
+    const TOOL_BLOCK_STOP: &str = r#"{"type":"content_block_stop","index":0}"#;
+
+    fn tool_json_delta(partial_json: &str) -> String {
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {
+                "type": "input_json_delta",
+                "partial_json": partial_json
+            }
+        })
+        .to_string()
+    }
+
+    /// A stream that ends inside a tool block leaves its input null unless
+    /// finish closes it like `content_block_stop` would.
+    #[test]
+    fn tool_block_without_stop_is_finalized_on_finish() {
+        let (resp, _) = parse_stream(&[
+            ("content_block_start", TOOL_BLOCK_START),
+            (
+                "content_block_delta",
+                &tool_json_delta(r#"{"command":"ls"}"#),
+            ),
+        ]);
+        assert!(
+            matches!(&resp.message.content[0], ContentBlock::ToolUse { input, input_error, .. }
+                if input["command"] == "ls" && input_error.is_none()),
+            "{:?}",
+            resp.message.content
+        );
+    }
+
+    #[test_case("null", "null" ; "null")]
+    #[test_case("{broken", "line 1" ; "malformed")]
+    fn tool_block_with_non_object_json_keeps_an_error(partial_json: &str, error_hint: &str) {
+        let (resp, _) = parse_stream(&[
+            ("content_block_start", TOOL_BLOCK_START),
+            ("content_block_delta", &tool_json_delta(partial_json)),
+            ("content_block_stop", TOOL_BLOCK_STOP),
+        ]);
+        assert!(
+            matches!(&resp.message.content[0], ContentBlock::ToolUse { input, input_error, .. }
+                if input.is_object() && input_error.as_deref().is_some_and(|e| e.contains(error_hint))),
+            "{:?}",
+            resp.message.content
         );
     }
 

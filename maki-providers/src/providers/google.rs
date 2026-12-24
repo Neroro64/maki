@@ -28,7 +28,7 @@ use crate::{
 
 use super::{
     KeyHeader, KeyPool, KeyRotation, ResolvedAuth, SseBody, SseErrorDetail, SseErrorPayload,
-    http_client, http_client_streaming, ok_sse, ok_text,
+    http_client, http_client_streaming, object_input, ok_sse, ok_text,
 };
 
 pub(crate) const SLUG: &str = "google";
@@ -658,7 +658,16 @@ async fn parse_sse(
             for part in parts {
                 if let Some(func_call) = part.function_call {
                     let id = format!("call_{}_{}", func_call.name, MakiId::generate());
-                    let input = func_call.args.unwrap_or_default();
+                    let (input, input_error) = match func_call.args {
+                        Some(args) => match object_input(args) {
+                            Ok(input) => (input, None),
+                            Err(error) => {
+                                warn!(tool = %func_call.name, %error, "tool call arguments were not a JSON object");
+                                (Value::Object(Default::default()), Some(error))
+                            }
+                        },
+                        None => (Value::Object(Default::default()), None),
+                    };
                     let thought_signature = func_call.thought_signature.or(part.thought_signature);
                     event_tx.send(ProviderEvent::ToolUseStart {
                         id: id.clone(),
@@ -669,7 +678,7 @@ async fn parse_sse(
                         name: func_call.name,
                         input,
                         thought_signature,
-                        input_error: None,
+                        input_error,
                     });
                     merge_stop_reason(&mut stop_reason, StopReason::ToolUse);
                 } else if let Some(text) = part.text {
@@ -1258,6 +1267,42 @@ mod tests {
             &result.message.content[0],
             ContentBlock::ToolUse { name, .. } if name == "bash"
         ));
+    }
+
+    #[test_case(None, Value::Object(Default::default()), None ; "missing_args")]
+    #[test_case(Some(Value::Null), Value::Object(Default::default()), None ; "null_args_is_absent")]
+    #[test_case(Some(json!([])), Value::Object(Default::default()), Some("array") ; "array_args")]
+    #[tokio::test]
+    async fn parse_sse_tool_call_normalizes_non_object_args(
+        args: Option<Value>,
+        expected_input: Value,
+        expected_error: Option<&str>,
+    ) {
+        let mut function_call = json!({"name": "bash"});
+        if let Some(args) = args {
+            function_call["args"] = args;
+        }
+        let payload = json!({
+            "candidates": [{
+                "content": {"parts": [{"functionCall": function_call}]},
+                "finishReason": "STOP"
+            }]
+        });
+        let data = format!("data: {payload}\n\n");
+        let (tx, _rx) = unbounded_channel();
+        let result = parse_sse(sse_body(data), &tx).await.unwrap();
+        let ContentBlock::ToolUse {
+            input, input_error, ..
+        } = &result.message.content[0]
+        else {
+            panic!("expected a tool call: {:?}", result.message.content);
+        };
+        assert_eq!(input, &expected_input);
+        match (input_error.as_deref(), expected_error) {
+            (Some(error), Some(kind)) => assert!(error.contains(kind), "{error}"),
+            (None, None) => {}
+            other => panic!("unexpected input error: {other:?}"),
+        }
     }
 
     #[test_case(
