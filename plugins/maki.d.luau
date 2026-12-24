@@ -19,6 +19,7 @@ declare maki: {
     lock_symbols: @checked (ctx: any, path: string, symbols: any) -> (boolean?, string?),
     edit_snapshot: @checked (ctx: any, path: string) -> (string?, string?),
     rewind_trajectory: @checked (opts: any) -> (string?, string?),
+    workspace_fingerprint: @checked (ctx: any) -> (string?, string?),
     session: @checked (ctx: any, opts: any) -> (any, string?),
     list: @checked (opts: any) -> (any, string?),
   },

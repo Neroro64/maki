@@ -52,5 +52,9 @@ tokio = { workspace = true, features = ["test-util"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 
+[[bench]]
+name = "continuation"
+harness = false
+
 [lints]
 workspace = true

@@ -3,6 +3,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use maki_providers::is_deferred_tool;
 use maki_providers::{
     CompactionMark, ContentBlock, EMPTY_RESPONSE_MARKER, Message, Model, RequestOptions, Role,
 };
@@ -226,6 +227,9 @@ impl History {
             return;
         }
         let mut grown = StoredFrame::clone(stored);
+        if added.iter().any(|tool| !is_deferred_tool(tool)) {
+            grown.last_prefix_change = Some("MCP tools appended".into());
+        }
         grown.mcp_tools.extend_from_slice(added);
         *stored = Arc::new(grown);
         self.unsaved = true;
@@ -324,7 +328,8 @@ impl History {
     /// Thinking is unbound, as signatures belong to the old prefix, and the
     /// epoch moves, so nothing sent before counts as cached. The last request
     /// goes too, so the old frame and wire it holds are released now.
-    pub(crate) fn restart(&mut self, mut messages: Vec<Message>, frame: NewFrame) {
+    pub(crate) fn restart(&mut self, mut messages: Vec<Message>, mut frame: NewFrame) {
+        frame.stored.last_prefix_change = Some("compaction".into());
         messages.retain(|m| !m.is_context_update());
         unbind_thinking(&mut messages);
         self.sent = None;
@@ -379,6 +384,31 @@ impl History {
     }
 
     pub fn push(&mut self, msg: Message) {
+        if let (Some(live), Some(stored)) = (&mut self.live, &mut self.snapshot.frame)
+            && !live.tools.deferred.is_empty()
+        {
+            for block in &msg.content {
+                let ContentBlock::ToolResult { loaded_tools, .. } = block else {
+                    continue;
+                };
+                for name in loaded_tools {
+                    if let Some(tool) = live
+                        .tools
+                        .deferred
+                        .iter()
+                        .find(|tool| tool.wire_name() == name)
+                        && !stored.mcp_tools.iter().any(|def| def["name"] == *name)
+                        && let Some(wire) = Arc::make_mut(&mut live.wire).as_array_mut()
+                    {
+                        wire.push(tool.definition().clone());
+                        let stored = Arc::make_mut(stored);
+                        stored.last_prefix_change =
+                            Some(format!("loaded built-in {}", tool.wire_name()));
+                        stored.mcp_tools.push(tool.definition().clone());
+                    }
+                }
+            }
+        }
         self.edit(|msgs| msgs.push(stamp_new(msg)));
     }
 
@@ -446,6 +476,10 @@ impl History {
             .filter(|b| b.is_thinking())
             .count();
         if thinking > 0 {
+            if let Some(frame) = &mut self.snapshot.frame {
+                Arc::make_mut(frame).last_prefix_change =
+                    Some("thinking signatures refused".into());
+            }
             self.rewrite(|msgs| strip_thinking(msgs));
         }
         thinking

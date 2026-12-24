@@ -65,6 +65,9 @@ const MAX_APPENDS: usize = 512;
 const ARCHIVE_DIR: &str = "archive";
 /// Beside `<seq>.jsonl`, what sealed that window.
 const ARCHIVE_META_EXT: &str = "meta";
+const ARCHIVE_COMPRESSED_EXT: &str = "jsonl.zst";
+const ARCHIVE_COMPRESSION_LEVEL: i32 = 3;
+const ARCHIVE_COMPARE_BUFFER: usize = 64 * 1024;
 /// Where plugins keep session-scoped data, as `data/<id>/<plugin>/`, swept on
 /// delete without knowing the contents, installed plugin or not.
 pub const DATA_DIR: &str = "data";
@@ -619,6 +622,12 @@ impl<M> Default for HistorySnapshot<M> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkProvenance {
+    pub parent_id: MakiId,
+    pub inherited_messages: usize,
+}
+
 /// The conversation collections are private so every change goes through a
 /// mutator that classifies itself: `revision` says "this needs writing",
 /// `epoch` says "append cursors into the log are void". The other fields stay
@@ -635,6 +644,8 @@ impl<M> Default for HistorySnapshot<M> {
 pub struct Session<M, U, T> {
     pub version: u32,
     pub id: MakiId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork: Option<ForkProvenance>,
     pub title: String,
     pub cwd: String,
     pub model: String,
@@ -1037,6 +1048,8 @@ enum LogRecord<M, U, T> {
         model: String,
         cwd: String,
         created_at: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fork: Option<ForkProvenance>,
     },
     #[serde(rename = "msg")]
     Msg { d: M },
@@ -1220,13 +1233,9 @@ fn next_archive_seq(archive_dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(archive_dir) else {
         return 1;
     };
-    let newest = entries.flatten().filter_map(|entry| {
-        let path = entry.path();
-        if !is_jsonl(&path) {
-            return None;
-        }
-        path.file_stem()?.to_str()?.parse::<u64>().ok()
-    });
+    let newest = entries
+        .flatten()
+        .filter_map(|entry| archive_seq(&entry.path()));
     newest.max().map_or(1, |seq| seq + 1)
 }
 
@@ -1280,42 +1289,151 @@ fn archives_oldest_first(archive_dir: &Path) -> Vec<ArchiveWindow> {
     let Ok(entries) = fs::read_dir(archive_dir) else {
         return Vec::new();
     };
-    let mut windows: Vec<ArchiveWindow> = entries
+    let mut sequences: Vec<u64> = entries
         .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !is_jsonl(&path) {
-                return None;
-            }
+        .filter_map(|entry| archive_seq(&entry.path()))
+        .collect();
+    sequences.sort_unstable();
+    sequences.dedup();
+    sequences
+        .into_iter()
+        .map(|seq| {
+            let plain = archive_dir.join(format!("{seq}.jsonl"));
+            let path = if plain.exists() {
+                plain
+            } else {
+                plain.with_extension(ARCHIVE_COMPRESSED_EXT)
+            };
             let meta = read_archive_meta(&path);
-            Some(ArchiveWindow {
-                seq: path.file_stem()?.to_str()?.parse().ok()?,
+            ArchiveWindow {
+                seq,
                 sealed_at: meta.sealed_at,
                 sealed_by: meta.sealed_by,
-            })
+            }
         })
-        .collect();
-    windows.sort_unstable_by_key(|window| window.seq);
-    windows
+        .collect()
+}
+
+fn archive_seq(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let number = name
+        .strip_suffix(".jsonl")
+        .or_else(|| name.strip_suffix(".jsonl.zst"))?;
+    let seq = number.parse::<u64>().ok()?;
+    (number == seq.to_string()).then_some(seq)
+}
+
+fn streams_equal(left: impl Read, right: impl Read) -> Result<bool, StorageError> {
+    let mut left = BufReader::with_capacity(ARCHIVE_COMPARE_BUFFER, left);
+    let mut right = BufReader::with_capacity(ARCHIVE_COMPARE_BUFFER, right);
+    loop {
+        let a = left.fill_buf()?;
+        let b = right.fill_buf()?;
+        let n = a.len().min(b.len());
+        if a[..n] != b[..n] || (n == 0 && a.len() != b.len()) {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+        left.consume(n);
+        right.consume(n);
+    }
+}
+
+fn verify_compressed(plain: &Path, compressed: &Path) -> Result<bool, StorageError> {
+    let input = File::open(plain)?;
+    let decoder = zstd::stream::read::Decoder::new(File::open(compressed)?)?;
+    streams_equal(input, decoder)
+}
+
+fn compress_archive(plain: &Path) -> Result<(), StorageError> {
+    let compressed = plain.with_extension(ARCHIVE_COMPRESSED_EXT);
+    if !compressed.exists() {
+        let parent = plain.parent().unwrap_or_else(|| Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        {
+            let mut input = File::open(plain)?;
+            let mut encoder =
+                zstd::stream::write::Encoder::new(&mut tmp, ARCHIVE_COMPRESSION_LEVEL)?;
+            encoder.include_checksum(true)?;
+            std::io::copy(&mut input, &mut encoder)?;
+            encoder.finish()?;
+        }
+        tmp.as_file().sync_all()?;
+        if !verify_compressed(plain, tmp.path())? {
+            return Err(std::io::Error::other("compressed archive verification failed").into());
+        }
+        tmp.persist_noclobber(&compressed)
+            .map_err(|error| error.error)?;
+        crate::sync_parent_dir(&compressed);
+    }
+    if !verify_compressed(plain, &compressed)? {
+        return Err(
+            std::io::Error::other("existing compressed archive differs from original").into(),
+        );
+    }
+    let meta_path = archive_meta_path(plain);
+    if stored_archive_meta(plain).is_none() {
+        let meta = read_archive_meta(plain);
+        atomic_write(&meta_path, &serde_json::to_vec(&meta)?)?;
+    }
+    fs::remove_file(plain)?;
+    crate::sync_parent_dir(plain);
+    Ok(())
+}
+
+pub fn compress_archives(id: MakiId, storage: &StateDir) -> Result<usize, SessionError> {
+    let _claim = SessionClaim::acquire(id, storage)?;
+    let dir = storage.path().join(SESSIONS_DIR);
+    if locate_session_file(&dir, id).is_none() {
+        return Err(StorageError::NotFound(id.to_string()).into());
+    }
+    compress_archives_in(id, &dir).map_err(Into::into)
+}
+
+fn compress_archives_in(id: MakiId, dir: &Path) -> Result<usize, StorageError> {
+    let archive_dir = dir.join(ARCHIVE_DIR).join(id.to_string());
+    let entries = match fs::read_dir(archive_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut count = 0;
+    for entry in entries {
+        let path = entry?.path();
+        if is_jsonl(&path) && archive_seq(&path).is_some() {
+            compress_archive(&path)?;
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn archive_meta_path(archive: &Path) -> PathBuf {
-    archive.with_extension(ARCHIVE_META_EXT)
+    if archive.extension().is_some_and(|ext| ext == "zst") {
+        archive.with_extension("").with_extension(ARCHIVE_META_EXT)
+    } else {
+        archive.with_extension(ARCHIVE_META_EXT)
+    }
 }
 
 /// An archive written before the sidecar existed answers `Unknown` and the
 /// time its file was last written, which is the closest thing to a seal time
 /// it still holds.
-fn read_archive_meta(archive: &Path) -> ArchiveMeta {
+fn stored_archive_meta(archive: &Path) -> Option<ArchiveMeta> {
     fs::read(archive_meta_path(archive))
         .ok()
         .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_else(|| ArchiveMeta {
-            sealed_by: SealedBy::Unknown,
-            sealed_at: file_signature(archive)
-                .and_then(|(_, modified)| epoch_ms(modified))
-                .map_or(0, |mtime_ms| mtime_ms / 1000),
-        })
+}
+
+fn read_archive_meta(archive: &Path) -> ArchiveMeta {
+    stored_archive_meta(archive).unwrap_or_else(|| ArchiveMeta {
+        sealed_by: SealedBy::Unknown,
+        sealed_at: file_signature(archive)
+            .and_then(|(_, modified)| epoch_ms(modified))
+            .map_or(0, |mtime_ms| mtime_ms / 1000),
+    })
 }
 
 fn write_archive_meta(archive: &Path, sealed_by: SealedBy, sealed_at: u64) {
@@ -1638,6 +1756,7 @@ where
             model: session.model.clone(),
             cwd: session.cwd.clone(),
             created_at: session.created_at,
+            fork: session.fork.clone(),
         },
     )?;
     for msg in session.messages.iter() {
@@ -1737,6 +1856,7 @@ where
     let mut model = String::new();
     let mut cwd = String::new();
     let mut created_at = 0u64;
+    let mut fork = None;
     let mut messages: Vec<M> = Vec::new();
     let mut tool_outputs = HashMap::new();
     let mut subagent_messages: HashMap<String, Vec<M>> = HashMap::new();
@@ -1784,12 +1904,14 @@ where
                 model: h_model,
                 cwd: h_cwd,
                 created_at: h_created,
+                fork: h_fork,
             } => {
                 check_log_format(v)?;
                 id = Some(h_id);
                 model = h_model;
                 cwd = h_cwd;
                 created_at = h_created;
+                fork = h_fork;
                 got_header = true;
             }
             LogRecord::Msg { d } => messages.push(d),
@@ -1832,6 +1954,7 @@ where
     Ok(Session {
         version: SESSION_VERSION,
         id,
+        fork,
         title,
         cwd,
         model,
@@ -2267,6 +2390,7 @@ where
         Self {
             version: SESSION_VERSION,
             id: MakiId::generate(),
+            fork: None,
             title: DEFAULT_TITLE.into(),
             cwd: cwd.into(),
             model: model.into(),
@@ -2289,6 +2413,10 @@ where
             rewrites: 0,
             sealed_by: SealedBy::Unknown,
         }
+    }
+
+    pub fn fork_provenance(&self) -> Option<&ForkProvenance> {
+        self.fork.as_ref()
     }
 
     pub fn messages(&self) -> &[M] {
@@ -2400,6 +2528,10 @@ where
         }
         copy_outputs(storage, self.id, id)?;
         fork_manifest(storage, self.id, id)?;
+        self.fork = Some(ForkProvenance {
+            parent_id: self.id,
+            inherited_messages: self.messages.len(),
+        });
         self.id = id;
         self.cwd = cwd.into();
         self.token_usage = U::default();
@@ -2764,10 +2896,32 @@ where
             .join(ARCHIVE_DIR)
             .join(id.to_string())
             .join(format!("{seq}.jsonl"));
-        if !path.exists() {
-            return Ok(None);
+        let (path, data) = match fs::read(&path) {
+            Ok(data) => (path, data),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let compressed = path.with_extension(ARCHIVE_COMPRESSED_EXT);
+                let file = match File::open(&compressed) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(StorageError::from(e).into()),
+                };
+                (
+                    compressed,
+                    zstd::stream::decode_all(file).map_err(StorageError::from)?,
+                )
+            }
+            Err(e) => return Err(StorageError::from(e).into()),
+        };
+        let _intern = crate::intern::Scope::enter();
+        let mut session: Self = load_jsonl(&data, &path.display().to_string())?;
+        if session.id != id {
+            return Err(SessionError::IdMismatch {
+                log_id: session.id,
+                given_id: id,
+            });
         }
-        load_session_at(&path).map(Some)
+        session.title = normalize_title(&session.title);
+        Ok(Some(session))
     }
 
     /// When the session began, from its header record alone. `None` when the
@@ -3522,6 +3676,45 @@ mod tests {
         assert!(forked.usage_by_spec().is_empty());
     }
 
+    #[test]
+    fn fork_provenance_survives_log_and_session_serde() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut parent: TestSession = Session::new("model", "/project");
+        parent.push_message(user_message("one"));
+        parent.push_message(user_message("two"));
+        parent.truncate_messages(1);
+        let parent_id = parent.id;
+        let child_id = MakiId::generate();
+        let mut child = parent.fork(child_id, "/project", &storage).unwrap();
+        let expected = super::ForkProvenance {
+            parent_id,
+            inherited_messages: 1,
+        };
+        assert_eq!(child.fork_provenance(), Some(&expected));
+        let portable = serde_json::to_vec(&child).unwrap();
+        let restored: TestSession = serde_json::from_slice(&portable).unwrap();
+        assert_eq!(restored.fork_provenance(), Some(&expected));
+        let claim = claim_in(&storage, &child);
+        child.save(&claim, &storage).unwrap();
+        drop(claim);
+        let restored = TestSession::read_only(child_id, &storage).unwrap();
+        assert_eq!(restored.fork_provenance(), Some(&expected));
+        let grandchild = restored
+            .fork(MakiId::generate(), "/project", &storage)
+            .unwrap();
+        assert_eq!(grandchild.fork_provenance().unwrap().parent_id, child_id);
+    }
+
+    #[test]
+    fn sessions_without_fork_provenance_remain_readable() {
+        let session: TestSession = Session::new("model", "/project");
+        let encoded = serde_json::to_value(&session).unwrap();
+        assert!(encoded.get("fork").is_none());
+        let restored: TestSession = serde_json::from_value(encoded).unwrap();
+        assert!(restored.fork_provenance().is_none());
+    }
+
     #[test_case("{\"path\":\"/elsewhere/a.log\"}\r\n{\"path\":\"/elsewhere/b.log\"}" ; "crlf_without_final_newline")]
     #[test_case("{\"path\":\"/elsewhere/a.log\"}\n" ; "lf_with_final_newline")]
     fn fork_manifest_keeps_unchanged_rows_byte_for_byte(manifest: &str) {
@@ -4222,6 +4415,110 @@ mod tests {
         .unwrap();
         let archived = TestSession::load_from(session.id, scratch.path()).unwrap();
         assert_eq!(archived.messages(), pre.as_slice());
+    }
+
+    #[test_case(false ; "valid_metadata")]
+    #[test_case(true ; "invalid_metadata")]
+    fn compressed_archives_restore_and_keep_sequence_and_metadata(invalid_meta: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("model", "/project");
+        let original = vec![user_message("one"), assistant_message("two")];
+        for message in &original {
+            session.push_message(message.clone());
+        }
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        session.truncate_messages(1);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let archive_dir = archive_dir_for(dir, session.id);
+        let plain = archive_dir.join("1.jsonl");
+        if invalid_meta {
+            fs::write(super::archive_meta_path(&plain), b"{").unwrap();
+        }
+        let before = TestSession::archive_windows_in(session.id, dir);
+        let bytes = fs::read(&plain).unwrap();
+
+        assert_eq!(super::compress_archives_in(session.id, dir).unwrap(), 1);
+        assert!(!plain.exists());
+        assert_eq!(
+            super::stored_archive_meta(&plain).unwrap().sealed_at,
+            before[0].sealed_at
+        );
+        assert_eq!(
+            zstd::stream::decode_all(fs::File::open(archive_dir.join("1.jsonl.zst")).unwrap())
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(TestSession::archive_windows_in(session.id, dir), before);
+        assert_eq!(
+            TestSession::archive_in(session.id, 1, dir)
+                .unwrap()
+                .unwrap()
+                .messages(),
+            original
+        );
+        assert_eq!(super::compress_archives_in(session.id, dir).unwrap(), 0);
+
+        session.replace_messages(vec![user_message("different")]);
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        assert!(archive_dir.join("2.jsonl").exists());
+    }
+
+    #[test_case(false ; "interrupted_write")]
+    #[test_case(true ; "different_complete_archive")]
+    fn compression_preserves_original_if_destination_is_invalid(valid_other: bool) {
+        let tmp = TempDir::new().unwrap();
+        let plain = tmp.path().join("1.jsonl");
+        let compressed = tmp.path().join("1.jsonl.zst");
+        let original = b"original archive";
+        fs::write(&plain, original).unwrap();
+        let invalid = if valid_other {
+            zstd::stream::encode_all(&b"different archive"[..], super::ARCHIVE_COMPRESSION_LEVEL)
+                .unwrap()
+        } else {
+            b"partial zstd".to_vec()
+        };
+        fs::write(&compressed, &invalid).unwrap();
+        assert!(super::compress_archive(&plain).is_err());
+        assert_eq!(fs::read(&plain).unwrap(), original);
+        assert_eq!(fs::read(&compressed).unwrap(), invalid);
+    }
+
+    #[test]
+    fn compression_refuses_a_live_session() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session: TestSession = Session::new("model", "/project");
+        session.push_message(user_message("one"));
+        let claim = claim_in(&storage, &session);
+        session.save(&claim, &storage).unwrap();
+        assert!(
+            super::compress_archives(session.id, &storage)
+                .unwrap_err()
+                .is_busy()
+        );
+        drop(claim);
+        assert_eq!(super::compress_archives(session.id, &storage).unwrap(), 0);
+    }
+
+    #[test]
+    fn compression_recovers_when_both_copies_survive() {
+        let tmp = TempDir::new().unwrap();
+        let plain = tmp.path().join("1.jsonl");
+        let compressed = tmp.path().join("1.jsonl.zst");
+        let original = b"original archive";
+        fs::write(&plain, original).unwrap();
+        fs::write(
+            &compressed,
+            zstd::stream::encode_all(&original[..], super::ARCHIVE_COMPRESSION_LEVEL).unwrap(),
+        )
+        .unwrap();
+        super::compress_archive(&plain).unwrap();
+        assert!(!plain.exists());
+        assert_eq!(
+            zstd::stream::decode_all(fs::File::open(compressed).unwrap()).unwrap(),
+            original
+        );
     }
 
     /// Nothing prunes an archive any more, so every shrink rewrite leaves its
@@ -5592,6 +5889,7 @@ mod tests {
             expected.subagent_messages(),
             "subagent messages",
         );
+        assert_eq!(loaded.fork_provenance(), expected.fork_provenance(), "fork");
         assert_eq!(loaded.title, expected.title, "title");
         assert_eq!(loaded.meta, expected.meta, "meta");
         assert_eq!(loaded.frame(), expected.frame(), "frame");

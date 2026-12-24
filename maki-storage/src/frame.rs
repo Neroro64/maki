@@ -156,6 +156,10 @@ pub struct StoredFrame {
     /// resumed process cannot reproduce.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_tools: Vec<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_tool_bytes: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prefix_change: Option<String>,
 }
 
 impl StoredFrame {
@@ -171,6 +175,8 @@ impl StoredFrame {
             facts,
             inherited: FactsUpdate::default(),
             mcp_tools,
+            base_tool_bytes: BTreeMap::new(),
+            last_prefix_change: None,
         }
     }
 
@@ -183,6 +189,8 @@ impl StoredFrame {
             facts: Some(facts),
             inherited: FactsUpdate::default(),
             mcp_tools: Vec::new(),
+            base_tool_bytes: BTreeMap::new(),
+            last_prefix_change: None,
         }
     }
 

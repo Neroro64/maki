@@ -1,0 +1,18 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Show context estimates, cache usage and per-tool costs
+
+Usage: maki session stats [OPTIONS] <SESSION_ID>
+
+Arguments:
+  <SESSION_ID>
+          Session ID (see `maki session list`)
+
+Options:
+      --json
+          Print the report as JSON
+
+  -h, --help
+          Print help

@@ -1,0 +1,14 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Show session fork lineage
+
+Usage: maki session tree [OPTIONS]
+
+Options:
+      --json
+          Print the tree as JSON
+
+  -h, --help
+          Print help

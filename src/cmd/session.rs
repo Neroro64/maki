@@ -1,3 +1,6 @@
+pub(super) mod branches;
+pub(super) mod stats;
+
 use std::borrow::Cow;
 use std::env;
 use std::fmt::Write as _;

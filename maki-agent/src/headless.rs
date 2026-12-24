@@ -529,12 +529,8 @@ impl ContextSpec {
 /// would put in the model's context from MCP (always-load definitions and
 /// `tool_search`). Probed as [`ToolDeferral::Client`] because the native
 /// array lists every deferred definition too.
-fn advertised_tool_names(tools: &Value, mcp: Option<&McpSession>) -> Vec<String> {
-    let mut probe = tools.clone();
-    if let Some(mcp) = mcp {
-        mcp.extend_tools(&mut probe, ToolDeferral::Client);
-    }
-    extract_tool_names(&probe)
+fn advertised_tool_names(tools: &RequestTools, mcp: Option<&McpSession>) -> Vec<String> {
+    extract_tool_names(&tools.wire(mcp, ToolDeferral::Client))
 }
 
 pub struct InteractiveParams {
@@ -738,7 +734,7 @@ pub async fn spawn_interactive(params: InteractiveParams) -> (InteractiveHandle,
         .mcp_handle
         .clone()
         .map(|h| McpSession::new(h, &params.resumed.history));
-    let tool_names = advertised_tool_names(initial.tools.definitions(), mcp.as_ref());
+    let tool_names = advertised_tool_names(&initial.tools, mcp.as_ref());
 
     let (guard, events) = event_stream();
     let base_tx = guard.sender(0);
@@ -2198,7 +2194,12 @@ mod tests {
 
     #[test]
     fn advertised_names_show_tool_search_not_deferred_tools() {
-        let base = serde_json::json!([{"name": "read"}]);
+        let model = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
+        let base = RequestTools::assembled(
+            serde_json::json!([{"name": "read"}]),
+            &AgentConfig::default(),
+            &model,
+        );
         let mcp =
             crate::mcp::test_support::stub_session(&[("srv.fetch_issue", "Fetch a GitHub issue")]);
         let names = advertised_tool_names(&base, Some(&mcp));
@@ -2208,8 +2209,8 @@ mod tests {
             "clients must see the search tool, not deferred definitions"
         );
         assert_eq!(
-            base,
-            serde_json::json!([{"name": "read"}]),
+            base.definitions(),
+            &serde_json::json!([{"name": "read"}]),
             "probing must not bake MCP entries into the base tools"
         );
         assert_eq!(advertised_tool_names(&base, None), vec!["read"]);

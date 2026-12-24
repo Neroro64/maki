@@ -182,6 +182,11 @@ impl AgentHook for SlotHook {
         self.layered.layers_surface(slot.name())
     }
 
+    fn custom_compaction(&self) -> bool {
+        self.layered
+            .has_custom_layer(AgentSlot::Compact.name(), "compaction")
+    }
+
     fn answer_grace(&self) -> Duration {
         ANSWER_GRACE
     }

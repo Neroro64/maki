@@ -193,7 +193,11 @@ pub(crate) fn fingerprint(context: &RunContext, mcp: Option<&McpSession>, model:
     hasher.update(model.provider.as_bytes());
     hasher.update([0]);
     hasher.update(format!("{:?}", model.family));
-    if mcp.is_some() {
+    for tool in context.tools.deferred.iter() {
+        hasher.update([0]);
+        hasher.update(tool.definition().to_string());
+    }
+    if mcp.is_some() || !context.tools.deferred.is_empty() {
         hasher.update([0]);
         hasher.update(format!("{:?}", ToolDeferral::for_model(model)));
     }
@@ -218,10 +222,7 @@ pub(crate) struct LiveFrame {
 
 impl LiveFrame {
     pub(crate) fn build(tools: RequestTools, mcp: Option<&McpSession>, model: &Model) -> Self {
-        let mut wire = tools.definitions().clone();
-        if let Some(mcp) = mcp {
-            mcp.extend_tools(&mut wire, ToolDeferral::for_model(model));
-        }
+        let wire = tools.wire(mcp, ToolDeferral::for_model(model));
         Self {
             tools,
             wire: Arc::new(wire),
@@ -327,6 +328,9 @@ pub(crate) fn fit_frame(
                 .unwrap_or_default();
             let mut frame = build_frame(context, fingerprint, mcp, model);
             frame.stored.inherited = inherited;
+            if stored.is_some() {
+                frame.stored.last_prefix_change = Some("tools, prompt or provider changed".into());
+            }
             history.unbind_thinking();
             history.set_frame(frame);
             if stored.is_some() {
@@ -361,12 +365,25 @@ fn build_frame(
     model: &Model,
 ) -> NewFrame {
     let live = LiveFrame::build(context.tools, mcp, model);
-    let stored = StoredFrame::new(
+    let mut stored = StoredFrame::new(
         context.system,
         fingerprint,
         context.facts,
         live.mcp_tools().to_vec(),
     );
+    stored.base_tool_bytes = live
+        .tools
+        .definitions()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|definition| {
+            Some((
+                definition["name"].as_str()?.to_owned(),
+                definition.to_string().len(),
+            ))
+        })
+        .collect();
     NewFrame { stored, live }
 }
 

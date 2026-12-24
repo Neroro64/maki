@@ -57,6 +57,8 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 50 * 1024;
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 2000;
 pub const DEFAULT_SPILL_THRESHOLD_BYTES: usize = 12 * 1024;
 pub const DEFAULT_SPILL_THRESHOLD_LINES: usize = 250;
+pub const DEFAULT_SPILL_THRESHOLD_TOKENS: usize = 0;
+pub const DEFAULT_SPILL_REMAINING_CONTEXT_PERCENT: u32 = 0;
 pub const DEFAULT_SPILL_PREVIEW_BYTES: usize = 1536;
 pub const DEFAULT_SPILL_EXCLUDE_TOOLS: &[&str] = &[
     "read",
@@ -125,6 +127,7 @@ pub const MIN_MAX_CONTINUATION_TURNS: u32 = 1;
 pub const MIN_COMPACTION_BUFFER: u32 = 1_000;
 pub const MIN_MAX_TURN_OUTPUT: u32 = 1_024;
 const MAX_COMPACTION_PERCENT: u8 = 99;
+const MAX_SPILL_CONTEXT_PERCENT: u32 = 100;
 const COMPACTION_BUFFER_EXPECTED: &str =
     r#"a token count (e.g. 12000) or a percent of the context window (e.g. "20%")"#;
 pub const MIN_MOUSE_SCROLL_LINES: u32 = 1;
@@ -147,10 +150,12 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "completion",
     "computer",
     "context_notes",
+    "coordination",
     "deepseek",
     "design",
     "edit",
     "glob",
+    "goal",
     "grep",
     "index",
     "languages",
@@ -221,6 +226,7 @@ pub const FILE_WRITE_TOOLS: &[&str] = &[
     // --- fork ---
     "design_note",
     "design_viewports",
+    "task_board",
 ];
 
 const WILDCARD_LABEL: &str = "*.";
@@ -520,6 +526,8 @@ pub enum ConfigError {
         value: u64,
         min: u64,
     },
+    #[error("invalid config: agent.spill_remaining_context_percent = {0} exceeds maximum (100)")]
+    SpillContextPercent(u32),
     #[error("invalid config: always_thinking: {0}")]
     Thinking(#[from] ThinkingParseError),
     #[error(
@@ -901,6 +909,8 @@ pub struct AgentFileConfig {
     pub max_turn_output: Option<u32>,
     pub compaction_buffer: Option<CompactionBuffer>,
     pub compaction_strategy: Option<CompactionStrategy>,
+    pub progressive_compaction: Option<bool>,
+    pub defer_builtin_tools: Option<bool>,
     pub compaction_instructions: Option<String>,
     pub post_compaction_instructions: Option<String>,
     pub stale_read_check: Option<bool>,
@@ -910,6 +920,8 @@ pub struct AgentFileConfig {
     pub cache_keepalive_secs: Option<u64>,
     pub spill_threshold_bytes: Option<usize>,
     pub spill_threshold_lines: Option<usize>,
+    pub spill_threshold_tokens: Option<usize>,
+    pub spill_remaining_context_percent: Option<u32>,
     pub spill_preview_bytes: Option<usize>,
     pub spill_exclude_tools: Option<Vec<String>>,
     pub shell: Option<ShellPreference>,
@@ -1562,6 +1574,18 @@ pub struct AgentConfig {
     pub compaction_strategy: CompactionStrategy,
 
     #[config(
+        default = false,
+        desc = "Try deterministic tool-output reduction at the automatic compaction boundary before summarizing"
+    )]
+    pub progressive_compaction: bool,
+
+    #[config(
+        default = true,
+        desc = "Defer specialized built-in tools for discovery with tool_search"
+    )]
+    pub defer_builtin_tools: bool,
+
+    #[config(
         ty = "String",
         default = "None",
         desc = "Extra instructions appended to the compaction summary prompt"
@@ -1616,6 +1640,18 @@ pub struct AgentConfig {
         desc = "Tool output with more lines than this is stored on disk like oversized output (0 to disable the line threshold)"
     )]
     pub spill_threshold_lines: usize,
+
+    #[config(
+        default = DEFAULT_SPILL_THRESHOLD_TOKENS,
+        desc = "Store tool output above this estimated token count (0 disables this threshold)"
+    )]
+    pub spill_threshold_tokens: usize,
+
+    #[config(
+        default = DEFAULT_SPILL_REMAINING_CONTEXT_PERCENT,
+        desc = "Store tool output exceeding this percent of remaining context tokens, when known (0 disables this threshold; max 100)"
+    )]
+    pub spill_remaining_context_percent: u32,
 
     #[config(
         default = DEFAULT_SPILL_PREVIEW_BYTES,
@@ -1690,6 +1726,8 @@ impl AgentConfig {
             max_turn_output: file.max_turn_output.unwrap_or(DEFAULT_MAX_TURN_OUTPUT),
             compaction_buffer: file.compaction_buffer.unwrap_or(DEFAULT_COMPACTION_BUFFER),
             compaction_strategy: file.compaction_strategy.unwrap_or_default(),
+            progressive_compaction: file.progressive_compaction.unwrap_or(false),
+            defer_builtin_tools: file.defer_builtin_tools.unwrap_or(true),
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             stale_read_check: file.stale_read_check.unwrap_or(true),
@@ -1705,6 +1743,12 @@ impl AgentConfig {
             spill_threshold_lines: file
                 .spill_threshold_lines
                 .unwrap_or(DEFAULT_SPILL_THRESHOLD_LINES),
+            spill_threshold_tokens: file
+                .spill_threshold_tokens
+                .unwrap_or(DEFAULT_SPILL_THRESHOLD_TOKENS),
+            spill_remaining_context_percent: file
+                .spill_remaining_context_percent
+                .unwrap_or(DEFAULT_SPILL_REMAINING_CONTEXT_PERCENT),
             spill_preview_bytes: file
                 .spill_preview_bytes
                 .unwrap_or(DEFAULT_SPILL_PREVIEW_BYTES),
@@ -2408,6 +2452,11 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.ui.validate()?;
         self.agent.validate()?;
+        if self.agent.spill_remaining_context_percent > MAX_SPILL_CONTEXT_PERCENT {
+            return Err(ConfigError::SpillContextPercent(
+                self.agent.spill_remaining_context_percent,
+            ));
+        }
         self.provider.validate()?;
         self.storage.validate()?;
         Ok(())
@@ -3908,6 +3957,16 @@ mod tests {
         let config = RawConfig::default().into_config(&[]).unwrap().agent;
         assert_eq!(config.spill_threshold_bytes, DEFAULT_SPILL_THRESHOLD_BYTES);
         assert_eq!(config.spill_threshold_lines, DEFAULT_SPILL_THRESHOLD_LINES);
+        assert_eq!(
+            config.spill_threshold_tokens,
+            DEFAULT_SPILL_THRESHOLD_TOKENS
+        );
+        assert_eq!(
+            config.spill_remaining_context_percent,
+            DEFAULT_SPILL_REMAINING_CONTEXT_PERCENT
+        );
+        assert!(!config.progressive_compaction);
+        assert!(config.defer_builtin_tools);
         assert_eq!(config.spill_preview_bytes, DEFAULT_SPILL_PREVIEW_BYTES);
         assert_eq!(
             config.spill_exclude_tools,
@@ -3926,6 +3985,33 @@ mod tests {
             ..AgentConfig::default()
         };
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn spill_and_discovery_options_parse_and_merge() {
+        const SETTINGS: &str = "[agent]\nprogressive_compaction = true\ndefer_builtin_tools = false\nspill_threshold_tokens = 123\nspill_remaining_context_percent = 25\n";
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(SETTINGS).unwrap());
+        let config = raw.into_config(&[]).unwrap();
+        assert!(config.agent.progressive_compaction);
+        assert!(!config.agent.defer_builtin_tools);
+        assert_eq!(config.agent.spill_threshold_tokens, 123);
+        assert_eq!(config.agent.spill_remaining_context_percent, 25);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test_case(100, true ; "maximum")]
+    #[test_case(101, false ; "above_maximum")]
+    fn spill_context_percent_validation(percent: u32, valid: bool) {
+        let raw = RawConfig {
+            agent: AgentFileConfig {
+                spill_remaining_context_percent: Some(percent),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let result = raw.into_config(&[]).unwrap().validate();
+        assert_eq!(result.is_ok(), valid);
     }
 
     #[test]

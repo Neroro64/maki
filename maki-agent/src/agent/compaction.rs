@@ -38,7 +38,9 @@ use super::streaming::{
 };
 use super::transcript::resolve_given;
 use crate::mcp::McpSession;
-use crate::output_store::format_compaction_manifest;
+use crate::output_store::{
+    MAX_COMPACTION_MANIFEST_BYTES, archive_tool_result, format_compaction_manifest,
+};
 use crate::tools::hook::Verdict;
 use crate::tools::registry::BoxFuture;
 use crate::tools::truncate_bytes;
@@ -81,6 +83,19 @@ const PREPARE_TEXT_MAX: usize = 4 * 1024;
 /// Overflow pruning and the empty and cut summary retries share this budget.
 const MAX_SUMMARY_ATTEMPTS: u32 = 3;
 const SHORTER_SUMMARY: &str = "\n\nYour last summary ran past its output limit. Write a shorter one and keep where the work stands now.";
+const PROGRESSIVE_SUMMARY: &str =
+    "Archived older tool outputs without summarizing the conversation.";
+const PROGRESSIVE_PREVIEW_BYTES: usize = 1024;
+const PROGRESSIVE_STUB_BOUND_BYTES: usize = 4096;
+const PROGRESSIVE_MIN_OUTPUT_BYTES: usize = 4096;
+const PROGRESSIVE_MAX_LINE_BYTES: usize = 4096;
+const PROGRESSIVE_MAX_ARCHIVES: usize = 32;
+const PROGRESSIVE_ROOM_PERCENT: u32 = 20;
+const PROGRESSIVE_CONTEXT_PERCENT: u32 = 100 - PROGRESSIVE_ROOM_PERCENT;
+const PROGRESSIVE_ESTIMATE_MULTIPLIER: u32 = 2;
+const PROGRESSIVE_OUTPUT_SEARCH: &str = "output_search";
+const PROGRESSIVE_RESUME: &str =
+    "Continue from the preserved conversation and the tool results above.";
 
 pub(super) const FIELD_SKIP: &str = "skip";
 const FIELD_REASON: &str = "reason";
@@ -370,6 +385,7 @@ pub(super) struct Compacted {
     /// `history[..summarized]` is what the result replaces.
     summarized: usize,
     duration: Duration,
+    progressive: bool,
 }
 
 /// What follows a landing, which decides the message the transcript ends on.
@@ -457,6 +473,37 @@ pub(super) async fn compact_history(
     let transcript = Arc::clone(&history.snapshot().messages);
     let summarized = transcript.len().saturating_sub(carry_len);
     let usable = usable(session_model, config);
+    let outputs_dir = summarizer
+        .hooks
+        .session_id
+        .filter(|_| config.progressive_compaction)
+        .and_then(|id| live_outputs_dir(id.id()));
+    let replaced = Replaced {
+        history,
+        summarized,
+        reason: steer.reason,
+        snap_frames: snapcompact::strategy_enabled(config, session_model)
+            .then(|| snapcompact::frame_budget(usable, session_model.max_images())),
+    };
+    if let Some(chosen) = try_progressive(
+        summarizer,
+        &replaced,
+        steer,
+        carry_len,
+        frame,
+        config,
+        outputs_dir,
+    )
+    .await?
+    {
+        info!(model = %summarizer.model.id, summarized, "progressive compaction produced");
+        return Ok(Compacted {
+            chosen,
+            summarized,
+            duration: started.elapsed(),
+            progressive: true,
+        });
+    }
     let (link, calls) = CompactLink::new();
     let job = CompactJob {
         reason: steer.reason,
@@ -471,13 +518,6 @@ pub(super) async fn compact_history(
         transcript,
         summarized,
         link,
-    };
-    let replaced = Replaced {
-        history,
-        summarized,
-        reason: steer.reason,
-        snap_frames: snapcompact::strategy_enabled(config, session_model)
-            .then(|| snapcompact::frame_budget(usable, session_model.max_images())),
     };
     let chosen = summarizer.produce(job, calls, &replaced).await?;
     let duration = started.elapsed();
@@ -494,7 +534,209 @@ pub(super) async fn compact_history(
         chosen,
         summarized,
         duration,
+        progressive: false,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_progressive(
+    summarizer: &Summarizer<'_>,
+    replaced: &Replaced<'_>,
+    steer: &CompactSteer,
+    carry_len: usize,
+    frame: &NewFrame,
+    config: &AgentConfig,
+    outputs_dir: Option<PathBuf>,
+) -> Result<Option<Chosen>, AgentError> {
+    if !config.progressive_compaction
+        || steer.reason != CompactReason::Auto
+        || steer.instructions.is_some()
+        || summarizer
+            .hooks
+            .registry
+            .agent_hook()
+            .is_some_and(|hook| hook.custom_compaction())
+        || summarizer.hooks.wraps(AgentSlot::CompactPrepare)
+        || !frame.live.tools.filter().matches(PROGRESSIVE_OUTPUT_SEARCH)
+        || !frame.live.wire.as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool.get("name").and_then(Value::as_str) == Some(PROGRESSIVE_OUTPUT_SEARCH)
+            })
+        })
+    {
+        return Ok(None);
+    }
+    let Some(outputs_dir) = outputs_dir else {
+        return Ok(None);
+    };
+    let inputs = SummaryInputs {
+        mode: SummaryMode::Fork,
+        ..SummaryInputs::default()
+    };
+    let fork = fork_messages(
+        &replaced.history.as_slice()[..replaced.summarized],
+        &summary_prompt(&inputs),
+    );
+    if summarizer.fork_prefix(replaced, &inputs, &fork).is_some() {
+        return Ok(None);
+    }
+    progressive_compact(
+        summarizer,
+        replaced.history,
+        steer,
+        carry_len,
+        frame,
+        config,
+        outputs_dir,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn progressive_compact(
+    summarizer: &Summarizer<'_>,
+    history: &History,
+    steer: &CompactSteer,
+    carry_len: usize,
+    frame: &NewFrame,
+    config: &AgentConfig,
+    outputs_dir: PathBuf,
+) -> Result<Option<Chosen>, AgentError> {
+    if summarizer.hooks.cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    let messages = history.as_slice().to_vec();
+    let summarized = messages.len().saturating_sub(carry_len);
+    let context_before = summarizer.hooks.context_size;
+    let continue_text = steer.continue_text.clone();
+    let post = config.post_compaction_instructions.clone();
+    let notes = if config.context_notes {
+        summarizer
+            .hooks
+            .session_id
+            .and_then(|id| crate::AgentSeed::live(id.id()))
+            .and_then(|seed| seed.notes())
+            .filter(|text| !text.is_empty())
+            .map(|text| Message::synthetic(format!("{}\n{text}", super::notes::INJECTED)))
+    } else {
+        None
+    };
+    let usable = usable(summarizer.hooks.model, config);
+    let system = frame.stored.prefix().unwrap_or_default().to_owned();
+    let tools = Arc::clone(&frame.live.wire);
+    let work = spawn_blocking(move || {
+        let mut messages = messages;
+        let positions = tool_result_positions(&messages[..summarized]);
+        let collapse = default_collapse(&messages, &positions, RECENT_TOOL_RESULT_BUDGET);
+        let mut selected = Vec::new();
+        let mut measured = messages.clone();
+        for (position, collapse) in positions.into_iter().zip(collapse) {
+            if !collapse {
+                continue;
+            }
+            let ContentBlock::ToolResult {
+                content,
+                loaded_tools,
+                ..
+            } = &mut measured[position.0].content[position.1]
+            else {
+                continue;
+            };
+            if !loaded_tools.is_empty()
+                || content.len() <= PROGRESSIVE_MIN_OUTPUT_BYTES
+                || content
+                    .lines()
+                    .any(|line| line.len() > PROGRESSIVE_MAX_LINE_BYTES)
+            {
+                continue;
+            }
+            *content = "x".repeat(PROGRESSIVE_STUB_BOUND_BYTES);
+            selected.push(position);
+        }
+        if selected.is_empty() || selected.len() > PROGRESSIVE_MAX_ARCHIVES {
+            return None;
+        }
+        measured.retain(|message| !message.is_context_update());
+        let mut paired = measured.clone();
+        pair_tool_calls(&mut paired);
+        if paired != measured {
+            return None;
+        }
+        measured.extend(normalize(post.as_deref()).map(|text| Message::synthetic(text.to_owned())));
+        measured.push(Message::synthetic(continue_message(
+            PROGRESSIVE_RESUME,
+            continue_text.as_deref(),
+        )));
+        measured.extend(notes);
+        measured.push(Message::synthetic(
+            "x".repeat(MAX_COMPACTION_MANIFEST_BYTES),
+        ));
+        let estimate = estimate_prompt_tokens(&measured, &system, &tools);
+        let limit = percent_of(usable, PROGRESSIVE_CONTEXT_PERCENT);
+        let conservative = estimate.saturating_mul(PROGRESSIVE_ESTIMATE_MULTIPLIER);
+        if conservative >= limit || (context_before > 0 && conservative >= context_before) {
+            return None;
+        }
+        for position in selected {
+            let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                ..
+            } = &mut messages[position.0].content[position.1]
+            else {
+                return None;
+            };
+            let stored = match archive_tool_result(
+                &outputs_dir,
+                tool_use_id,
+                content,
+                PROGRESSIVE_PREVIEW_BYTES,
+            ) {
+                Ok(stored) => stored,
+                Err(error) => {
+                    warn!(%error, "cannot archive progressive compaction output");
+                    return None;
+                }
+            };
+            if stored.stub.len() > PROGRESSIVE_STUB_BOUND_BYTES
+                || stored.stub.len() >= content.len()
+            {
+                return None;
+            }
+            *content = stored.stub;
+        }
+        format_compaction_manifest(&outputs_dir)?;
+        Some(messages)
+    });
+    let messages = summarizer
+        .hooks
+        .cancel
+        .race(work)
+        .await
+        .map_err(|_| AgentError::Cancelled)?;
+    let messages = match messages {
+        Ok(Some(messages)) => messages,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            warn!(%error, "progressive compaction worker failed");
+            return Ok(None);
+        }
+    };
+    if summarizer.hooks.cancel.is_cancelled() {
+        return Err(AgentError::Cancelled);
+    }
+    Ok(Some(Chosen {
+        answer: CompactAnswer {
+            result: CompactResult {
+                messages,
+                summary: PROGRESSIVE_SUMMARY.into(),
+                resume: None,
+            },
+            plugin: None,
+            author: None,
+        },
+        input_tokens: None,
+    }))
 }
 
 /// Tokens a result may take and still leave the next prompt, `frame` with
@@ -547,17 +789,35 @@ pub(super) fn land(
             },
         summarized,
         duration,
+        progressive,
     } = compacted;
-    let (mut messages, lead) = rebuild_history(
-        result.messages,
-        history.as_slice(),
-        summarized,
-        config.post_compaction_instructions.as_deref(),
-        author.as_deref(),
-    );
+    let (mut messages, lead) = if progressive {
+        let mut messages = result.messages;
+        let lead = messages[..summarized]
+            .iter()
+            .filter(|message| !message.is_context_update())
+            .count();
+        messages.retain(|message| !message.is_context_update());
+        if let Some(text) = normalize(config.post_compaction_instructions.as_deref()) {
+            messages.push(stamp_new(Message::synthetic(text.to_owned())));
+        }
+        (messages, lead)
+    } else {
+        rebuild_history(
+            result.messages,
+            history.as_slice(),
+            summarized,
+            config.post_compaction_instructions.as_deref(),
+            author.as_deref(),
+        )
+    };
     // An unanswered prompt says what to do next better than the generic
     // nudge, so it stands in for it. A layer's own words still go in.
     let tail = match after {
+        After::Run if progressive => Some(continue_message(
+            PROGRESSIVE_RESUME,
+            continue_text.as_deref(),
+        )),
         After::Run if messages.len() == lead => Some(continue_message(
             result.resume.as_deref().unwrap_or(FALLBACK_RESUME),
             continue_text.as_deref(),
@@ -1635,18 +1895,21 @@ pub(super) fn auto_compact_enabled() -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use crate::output_store::{OutputQuery, query_outputs};
     use std::fs;
     use std::future::{pending, ready};
     use std::iter;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use maki_config::CompactionBuffer;
     use maki_providers::model::FastSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
         ContentBlock, FastPricing, Message, Model, ModelInfo, ModelPricing, ProviderEvent,
         RequestOptions, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
     };
+    use maki_storage::StateDir;
     use serde_json::Value;
     use test_case::test_case;
     use tokio::sync::mpsc::UnboundedSender;
@@ -1659,9 +1922,9 @@ pub(super) mod tests {
     use crate::agent::hook::testing::{script, script_compact};
     use crate::agent::testing::{default_model as upstream_default_model, text_response};
     use crate::cancel::CancelToken;
+    use crate::tools::test_support::stub_seed;
     use crate::tools::{RequestTools, ToolRegistry};
     use crate::{AgentConfig, RunTotals};
-    use maki_config::CompactionBuffer;
 
     #[test]
     fn rebuild_history_keeps_timestamps_monotonic_at_the_join() {
@@ -1988,6 +2251,384 @@ pub(super) mod tests {
             panic!("{:?}", landed.done);
         };
         Ok(plugin)
+    }
+
+    const PROGRESSIVE_TEST_ID: &str = "progressive_test_call";
+    const PROGRESSIVE_TEST_RESULT: &str = "original diagnostic output\n";
+    const PROGRESSIVE_TEST_OTHER: &str = "later small result";
+    const PROGRESSIVE_TEST_PAYLOAD_REPEATS: usize = 6_000;
+
+    fn progressive_test_frame(model: &Model, config: &AgentConfig, search: bool) -> NewFrame {
+        let definitions = if search {
+            json!([{ "name": PROGRESSIVE_OUTPUT_SEARCH }])
+        } else {
+            json!([])
+        };
+        let tools = RequestTools::assembled(definitions, config, model);
+        new_frame(RunContext::fixed(NO_SYSTEM.into(), tools), None, model)
+    }
+
+    fn progressive_test_history() -> (History, String) {
+        let payload = PROGRESSIVE_TEST_RESULT.repeat(PROGRESSIVE_TEST_PAYLOAD_REPEATS);
+        let mut history = History::new(vec![
+            Message::user(KEPT_TEXT.into()),
+            tool_use(PROGRESSIVE_TEST_ID),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    PROGRESSIVE_TEST_ID,
+                    payload.clone(),
+                    true,
+                )],
+                ..Default::default()
+            },
+            tool_use(CUT_ID),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::tool_result(
+                    CUT_ID,
+                    PROGRESSIVE_TEST_OTHER,
+                    false,
+                )],
+                ..Default::default()
+            },
+            Message::user(CARRIED.into()),
+        ]);
+        let model = default_model();
+        history.set_frame(progressive_test_frame(
+            &model,
+            &AgentConfig::default(),
+            true,
+        ));
+        history.note_sent(
+            RequestOptions::default(),
+            LIVE_OUTPUT_BUDGET,
+            Instant::now().into_std(),
+        );
+        (history, payload)
+    }
+
+    #[tokio::test]
+    async fn progressive_archives_output_and_restarts_without_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, payload) = progressive_test_history();
+        let original = history.as_slice().to_vec();
+        let model = default_model();
+        let registry = ToolRegistry::new();
+        let cancel = CancelToken::none();
+        let session = SessionRef::generate();
+        let mailbox = SessionMailbox::register(session.id());
+        let mut seed = stub_seed(session.id());
+        seed.state_dir = Some(StateDir::from_path(dir.path().into()));
+        let _seed = mailbox.publish_seed(seed);
+        let outputs = session_outputs_dir(dir.path(), session.id());
+        let hooks = test_hooks(&registry, Some(&session), &model, &cancel);
+        let provider = MockProvider::new(Vec::new());
+        let (raw_tx, _rx) = unbounded_channel();
+        let event_tx = EventSender::new(raw_tx, 0);
+        let ledger = RunLedger::default();
+        let summarizer = Summarizer {
+            provider: &provider,
+            model: &model,
+            session_provider: &provider,
+            event_tx: &event_tx,
+            hooks: &hooks,
+            retry: RetryPolicy::default(),
+            ledger: &ledger,
+        };
+        let config = AgentConfig {
+            progressive_compaction: true,
+            post_compaction_instructions: Some(POST.into()),
+            ..Default::default()
+        };
+        let frame = progressive_test_frame(&model, &config, true);
+        let steer = CompactSteer {
+            reason: CompactReason::Auto,
+            ..CompactSteer::manual()
+        };
+        let compacted = compact_history(&summarizer, &history, &steer, 1, &frame, &config)
+            .await
+            .unwrap();
+        assert!(compacted.progressive);
+        assert_eq!(history.as_slice(), original);
+        assert!(history.sent_prefix(&model).is_some());
+        let reduced = &compacted.chosen.answer.result.messages;
+        assert_eq!(reduced.len(), original.len());
+        assert_eq!(&reduced[3..], &original[3..]);
+        assert_tool_results_have_calls(reduced);
+        let ContentBlock::ToolResult {
+            content, is_error, ..
+        } = &reduced[2].content[0]
+        else {
+            panic!("expected archived tool result");
+        };
+        assert!(*is_error);
+        assert!(content.contains("out_01"));
+        let stored = fs::read_to_string(outputs.join("out_01.txt")).unwrap();
+        assert_eq!(stored, payload);
+        let retrieved = query_outputs(
+            &outputs,
+            &OutputQuery {
+                target: Some("out_01".into()),
+                offset: Some(3),
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(retrieved.contains(PROGRESSIVE_TEST_RESULT.trim_end()));
+        let retry = compact_history(&summarizer, &history, &steer, 1, &frame, &config)
+            .await
+            .unwrap();
+        assert!(retry.progressive);
+        assert_eq!(
+            fs::read_to_string(outputs.join(MANIFEST_FILE))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let mut gauge = ContextGauge::default();
+        let landed = land(
+            &mut history,
+            &mut gauge,
+            frame,
+            compacted,
+            None,
+            After::Run,
+            None,
+            &config,
+            &model,
+        );
+        assert_eq!(landed.lead, original.len() - 1);
+        assert!(history.sent_prefix(&model).is_none());
+        assert_tool_results_have_calls(history.as_slice());
+        assert_eq!(history.as_slice()[5], original[5]);
+        assert_eq!(history.as_slice()[6].first_text_content(), Some(POST));
+        assert_eq!(
+            history.as_slice()[7].first_text_content(),
+            Some(PROGRESSIVE_RESUME)
+        );
+        assert!(provider.requests.lock().unwrap().is_empty());
+        assert!(gauge.size() < usable(&model, &config));
+    }
+
+    #[test_case(CompactReason::Manual, true, true, true, false ; "manual")]
+    #[test_case(CompactReason::Overflow, true, true, true, false ; "overflow")]
+    #[test_case(CompactReason::Requested, true, true, true, false ; "requested")]
+    #[test_case(CompactReason::Auto, false, true, true, false ; "disabled")]
+    #[test_case(CompactReason::Auto, true, false, true, false ; "search_unavailable")]
+    #[test_case(CompactReason::Auto, true, true, false, false ; "no_archive")]
+    #[test_case(CompactReason::Auto, true, true, true, true ; "compact_layer")]
+    #[tokio::test]
+    async fn progressive_gates_leave_compaction_hooks_and_requests_untouched(
+        reason: CompactReason,
+        enabled: bool,
+        search: bool,
+        archive: bool,
+        layer: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (history, _) = progressive_test_history();
+        let original = history.as_slice().to_vec();
+        let model = default_model();
+        let registry = ToolRegistry::new();
+        if layer {
+            script_compact(&registry, |_| Box::pin(ready(Some(layer_answer()))));
+        }
+        let cancel = CancelToken::none();
+        let hooks = test_hooks(&registry, None, &model, &cancel);
+        let provider = MockProvider::new(Vec::new());
+        let (raw_tx, _rx) = unbounded_channel();
+        let event_tx = EventSender::new(raw_tx, 0);
+        let ledger = RunLedger::default();
+        let summarizer = Summarizer {
+            provider: &provider,
+            model: &model,
+            session_provider: &provider,
+            event_tx: &event_tx,
+            hooks: &hooks,
+            retry: RetryPolicy::default(),
+            ledger: &ledger,
+        };
+        let config = AgentConfig {
+            progressive_compaction: enabled,
+            ..Default::default()
+        };
+        let frame = progressive_test_frame(&model, &config, search);
+        let steer = CompactSteer {
+            reason,
+            ..CompactSteer::manual()
+        };
+        let replaced = Replaced {
+            history: &history,
+            summarized: history.len() - 1,
+            reason,
+            snap_frames: None,
+        };
+        let result = try_progressive(
+            &summarizer,
+            &replaced,
+            &steer,
+            1,
+            &frame,
+            &config,
+            archive.then(|| dir.path().into()),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(history.as_slice(), original);
+        assert!(history.sent_prefix(&model).is_some());
+        assert!(!dir.path().join(MANIFEST_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn progressive_rejects_insufficient_room_then_falls_back_to_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, _) = progressive_test_history();
+        let original = history.as_slice().to_vec();
+        let model = small_context_model(4096);
+        let registry = ToolRegistry::new();
+        let cancel = CancelToken::none();
+        let session = SessionRef::generate();
+        let mailbox = SessionMailbox::register(session.id());
+        let mut seed = stub_seed(session.id());
+        seed.state_dir = Some(StateDir::from_path(dir.path().into()));
+        let _seed = mailbox.publish_seed(seed);
+        let hooks = test_hooks(&registry, Some(&session), &model, &cancel);
+        let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+        let (raw_tx, _rx) = unbounded_channel();
+        let event_tx = EventSender::new(raw_tx, 0);
+        let ledger = RunLedger::default();
+        let summarizer = Summarizer {
+            provider: &provider,
+            model: &model,
+            session_provider: &provider,
+            event_tx: &event_tx,
+            hooks: &hooks,
+            retry: RetryPolicy::default(),
+            ledger: &ledger,
+        };
+        let config = AgentConfig {
+            progressive_compaction: true,
+            ..Default::default()
+        };
+        let frame = progressive_test_frame(&model, &config, true);
+        let steer = CompactSteer {
+            reason: CompactReason::Auto,
+            ..CompactSteer::manual()
+        };
+        let compacted = compact_history(&summarizer, &history, &steer, 1, &frame, &config)
+            .await
+            .unwrap();
+        assert_eq!(history.as_slice(), original);
+        assert!(
+            !session_outputs_dir(dir.path(), session.id())
+                .join(MANIFEST_FILE)
+                .exists()
+        );
+        assert!(!compacted.progressive);
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+        land(
+            &mut history,
+            &mut ContextGauge::default(),
+            frame,
+            compacted,
+            None,
+            After::Run,
+            None,
+            &config,
+            &model,
+        );
+        assert_eq!(
+            history.as_slice().last().unwrap().first_text_content(),
+            Some(CARRIED)
+        );
+    }
+
+    #[tokio::test]
+    async fn progressive_keeps_warm_discounted_fork_and_sent_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut history, _) = progressive_test_history();
+        let original = history.as_slice().to_vec();
+        let model = default_model();
+        let registry = ToolRegistry::new();
+        let cancel = CancelToken::none();
+        let hooks = test_hooks(&registry, None, &model, &cancel);
+        let summary = MockProvider::new(Vec::new());
+        let session = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]).warm();
+        let (raw_tx, _rx) = unbounded_channel();
+        let event_tx = EventSender::new(raw_tx, 0);
+        let ledger = RunLedger::default();
+        let summarizer = Summarizer {
+            provider: &summary,
+            model: &model,
+            session_provider: &session,
+            event_tx: &event_tx,
+            hooks: &hooks,
+            retry: RetryPolicy::default(),
+            ledger: &ledger,
+        };
+        let config = AgentConfig {
+            progressive_compaction: true,
+            ..Default::default()
+        };
+        let frame = progressive_test_frame(&model, &config, true);
+        let steer = CompactSteer {
+            reason: CompactReason::Auto,
+            ..CompactSteer::manual()
+        };
+        let replaced = Replaced {
+            history: &history,
+            summarized: history.len(),
+            reason: steer.reason,
+            snap_frames: None,
+        };
+        let inputs = fork_inputs();
+        let messages = fork_messages(history.as_slice(), &summary_prompt(&inputs));
+        assert!(
+            summarizer
+                .fork_prefix(&replaced, &inputs, &messages)
+                .is_some()
+        );
+        assert!(
+            try_progressive(
+                &summarizer,
+                &replaced,
+                &steer,
+                0,
+                &frame,
+                &config,
+                Some(dir.path().into()),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(!dir.path().join(MANIFEST_FILE).exists());
+        script_compact(&registry, serve_then_pass(fork_inputs));
+        let compacted = compact_history(&summarizer, &history, &steer, 0, &frame, &config)
+            .await
+            .unwrap();
+        assert!(!compacted.progressive);
+        let requests = session.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(&requests[0][..original.len()], &original);
+        drop(requests);
+        land(
+            &mut history,
+            &mut ContextGauge::default(),
+            frame,
+            compacted,
+            None,
+            After::Run,
+            None,
+            &config,
+            &model,
+        );
+        assert!(history.sent_prefix(&model).is_none());
+        assert!(!dir.path().join(MANIFEST_FILE).exists());
     }
 
     #[tokio::test]

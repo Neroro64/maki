@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
+use maki_providers::ContextBreakdown;
 use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
 
@@ -429,7 +430,7 @@ impl App {
     fn cmd_context(&mut self, args: &str) -> Vec<Action> {
         let mut parts = args.split_whitespace();
         let Some(first) = parts.next() else {
-            self.flash(self.context_status());
+            self.open_alert(self.context_report());
             return vec![];
         };
         let second = parts.next();
@@ -479,6 +480,61 @@ impl App {
             None => format!("context window for {spec} follows discovery again"),
         });
         vec![Action::RebuildModel]
+    }
+
+    pub(super) fn context_report(&self) -> String {
+        let snapshot = self
+            .shared_history
+            .as_ref()
+            .map(|history| history.load_full());
+        let messages = snapshot.as_ref().map_or_else(
+            || self.state.session.messages(),
+            |history| history.messages.as_slice(),
+        );
+        let frame = match &snapshot {
+            Some(history) => history.frame.as_ref(),
+            None => self.state.session.frame(),
+        };
+        let live_tools = snapshot
+            .as_ref()
+            .and_then(|history| history.tools.as_ref())
+            .map(|tools| tools.wire.as_ref());
+        let stored_tools = frame.map(|frame| serde_json::Value::Array(frame.mcp_tools.clone()));
+        let mut breakdown = ContextBreakdown::new(
+            messages,
+            frame.and_then(|frame| frame.prefix()),
+            live_tools.or(stored_tools.as_ref()),
+        );
+        if live_tools.is_none()
+            && let Some(frame) = frame
+        {
+            breakdown.add_base_tool_bytes(&frame.base_tool_bytes);
+        }
+        let usage = self.state.token_usage;
+        let scope = if live_tools.is_some() {
+            "live tool definitions"
+        } else if frame.is_some() {
+            "stored tools; base may be unavailable"
+        } else {
+            "tool definitions unavailable"
+        };
+        let reset = frame
+            .and_then(|frame| frame.last_prefix_change.as_deref())
+            .map_or_else(String::new, |reason| {
+                format!("\nLast prefix change: {reason}")
+            });
+        format!(
+            "{}\nContext gauge: {} (measured plus estimates)\n{}\n{}{}\nSession usage: input {} | output {}\nCache read {} | write {}",
+            self.context_status(),
+            self.state.context_size,
+            breakdown.summary(),
+            scope,
+            reset,
+            usage.input,
+            usage.output,
+            usage.cache_read,
+            usage.cache_creation
+        )
     }
 
     fn context_status(&self) -> String {

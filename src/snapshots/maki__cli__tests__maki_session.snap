@@ -7,11 +7,15 @@ Manage sessions
 Usage: maki session <COMMAND>
 
 Commands:
-  list    List sessions
-  delete  Delete a session
-  export  Write a session as a portable JSON transcript to stdout
-  import  Store a JSON transcript as a new session in this directory and print its ID
-  help    Print this message or the help of the given subcommand(s)
+  list      List sessions
+  stats     Show context estimates, cache usage and per-tool costs
+  tree      Show session fork lineage
+  diff      Compare two sessions
+  compress  Compress sealed history windows for a session
+  delete    Delete a session
+  export    Write a session as a portable JSON transcript to stdout
+  import    Store a JSON transcript as a new session in this directory and print its ID
+  help      Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help

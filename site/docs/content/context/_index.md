@@ -25,7 +25,9 @@ The left column is the fixed overhead of every single request, so Maki keeps it 
 
 ## One prompt per session
 
-Maki builds the system prompt and tool definitions once per session and sends the same bytes on every request. Providers cache by prefix, so an edit near the front makes the next request pay for the whole conversation again. On Claude models it also drops earlier thinking.
+Maki keeps the system prompt and initial tool definitions stable across requests. Providers cache by prefix, so an edit near the front makes the next request pay for the whole conversation again. On Claude models it also drops earlier thinking.
+
+`tool_search` lists specialized built-ins such as `browser`, `review_diff` and `task_board` alongside [deferred MCP tools](/docs/mcp/#tool-search). With native deferral the provider loads matches by reference. Otherwise Maki appends matching definitions on the next request. A search inside `code_execution` returns matches to the script without changing the next request. Set `agent.defer_builtin_tools = false` to send all enabled built-ins up front.
 
 When something changes mid-session (the date, the model, plan mode, the directory after `/cd`, a new memory tag), Maki appends a short update before your next message.
 
@@ -62,6 +64,22 @@ Use a blocking batch when you need every result before continuing.
 Workers sharing a worktree leave builds, tests, and formatters to the assigned
 verification owner after edits settle. These are agent instructions, not a
 runtime scheduler or filesystem lock.
+
+For dependent edits the manager can use `task_board` to keep `board.json` next to the ledger. Each change names the current revision. A worker can claim a task once its dependencies finish. A task needs a passing result for each declared check before completion. The manager supplies the command again at verification and Maki checks that it matches the declaration. Scope overlaps produce warnings. They do not prevent writes or start workers.
+
+Set `retain = true` on `task` to keep a successful worker for an explicit follow-up with `resume` and a new `prompt`. Only the main agent in that chat can reuse it. Retention requires an unchanged Git workspace and cannot be combined with `output_schema`. Maki checks the index, tracked files and non-ignored untracked files. Start a fresh task if the check fails. Each session keeps up to eight workers in a 4 MiB file.
+
+## Bounded goals
+
+Start a goal in an idle chat with an empty queue:
+
+```text
+/goal --turns 12 --rounds 2 --usd 3 Fix the failing parser tests
+```
+
+`--turns` limits model turns (default 12, maximum 100). `--rounds` limits automatic continuations (default and maximum 3). `--usd` is optional. The request that crosses the budget can finish. An unpriced model cannot enforce a dollar limit.
+
+Use `/goal status`, `/goal pause` or `/goal cancel`. Pausing stops automatic continuations, not the current request. To require a check, pause the goal, run `/goal verify bash cargo test -p parser` or use `pwsh` instead of `bash`, then `/goal resume`. Send a message to continue. The model calls `goal_finish` alone after its last changes. The check runs through normal tool permissions. Without a check the model reports completion itself.
 
 ## Command result captures
 
@@ -319,11 +337,17 @@ The [compaction tier](/docs/providers/) model writes the summary when one is set
 
 A plugin can also let the model compact on its own: wrap [`maki.session.request_compact`](/docs/lua-api/#maki-session-request_compact) in a `compact` tool, and Maki compacts before the next request.
 
+With `agent.progressive_compaction = true`, automatic compaction can replace older, large tool results with previews and `output_search` references. Maki estimates the reduced prompt before starting a fresh window. If it still needs space, it uses the usual compaction strategy. Manual compaction, custom summary layers and eligible warm-cache summary requests keep their normal behavior.
+
+To store large outputs earlier, set `agent.spill_threshold_tokens` or `agent.spill_remaining_context_percent`. Both default to zero (off). The estimates use output bytes and the available context at dispatch. Concurrent calls can see the same remaining space. Tool exclusions and the global spill switch still apply.
+
 ### Archives
 
 Compaction replaces the older turns in the session's on-disk log with the summary. Before the rewrite, Maki parks the previous log at `sessions/archive/<session-id>/<n>.jsonl` in the [state directory](/docs/configuration/#directory-layout), with its subagent transcripts and tool output. Archives stay until you delete the session. The highest number is the newest.
 
-An archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki, put it in place of the live log. Move the live log out of the way first:
+`maki session compress <session-id>` compresses closed windows to `.jsonl.zst` and verifies each copy before removing the original. It leaves the active log alone. Older builds cannot see compressed windows and may reuse their numbers. Decompress them with `zstd -d` before downgrading or following the manual recovery steps below.
+
+An uncompressed archive is a complete session file, so `jq` or an editor reads it as it is. To open one in Maki, put it in place of the live log. Move the live log out of the way first:
 
 ```sh
 cd ~/.local/state/maki/sessions
@@ -334,7 +358,7 @@ maki -r <session-id>
 
 ### Window size
 
-`/context` shows the window the session uses. A smaller window compacts sooner, which keeps each request cheaper.
+`/context` shows the window, estimated contributions from the prompt, tools and messages, and recorded cache usage. Estimates can differ from provider token counts. A smaller window compacts sooner, which keeps each request cheaper.
 
 - `/context 50000` caps this session. The cap survives resume and model switches, and a new session starts without it. `/context default` clears it.
 - `/context model 256000` sets the window of the current model in `providers.toml`. `/context model default` removes it.

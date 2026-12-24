@@ -254,6 +254,8 @@ jobs:
       - run: just build
       # Lives here, off the Test critical path, to reuse the warm dev target dir.
       - run: just gen-docs-check
+      - name: Report model-facing prompt and schema costs
+        run: python3 scripts/prompt_costs.py target/debug/maki >> "$GITHUB_STEP_SUMMARY"
       - name: Stamp used artifacts
         if: env.SAVE_CACHE == 'true' && steps.cache.outputs.cache-hit != 'true'
         shell: bash

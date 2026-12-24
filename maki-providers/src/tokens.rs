@@ -4,6 +4,10 @@
 //! returns with a response. [`ContextGauge`] carries one session's running
 //! total, so a measurement is never re-derived from an estimate.
 
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write;
+
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::types::{ContentBlock, Message, is_deferred_tool};
@@ -72,6 +76,229 @@ fn json_len(value: &Value) -> usize {
     match serde_json::to_writer(&mut counter, value) {
         Ok(()) => counter.0,
         Err(_) => 0,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolDefinitionSize {
+    pub name: String,
+    pub estimated_tokens: u32,
+    pub deferred: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextContributor {
+    pub label: String,
+    pub estimated_tokens: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextBreakdown {
+    pub system_tokens: Option<u32>,
+    pub tool_tokens: Option<u32>,
+    pub message_tokens: u32,
+    pub known_total_tokens: u32,
+    pub message_categories: BTreeMap<String, u32>,
+    pub tool_results: BTreeMap<String, u32>,
+    pub tool_definitions: Vec<ToolDefinitionSize>,
+    pub largest: Vec<ContextContributor>,
+    pub last_compaction_plugin: Option<String>,
+    #[serde(skip)]
+    system_bytes: usize,
+    #[serde(skip)]
+    tool_bytes: usize,
+}
+
+impl ContextBreakdown {
+    pub fn new(messages: &[Message], system: Option<&str>, tools: Option<&Value>) -> Self {
+        let names: HashMap<&str, &str> = messages
+            .iter()
+            .flat_map(|message| {
+                message.content.iter().filter_map(|block| match block {
+                    ContentBlock::ToolUse { id, name, .. } => Some((id.as_str(), name.as_str())),
+                    _ => None,
+                })
+            })
+            .collect();
+        let mut categories: BTreeMap<String, usize> = BTreeMap::new();
+        let mut results: BTreeMap<String, usize> = BTreeMap::new();
+        let mut images = 0u32;
+        let mut largest = Vec::new();
+        for (index, message) in messages.iter().enumerate() {
+            for block in &message.content {
+                let (kind, bytes) = match block {
+                    ContentBlock::Text { text } => ("text", text.len()),
+                    ContentBlock::Thinking { thinking, .. } => ("reasoning", thinking.len()),
+                    ContentBlock::ToolUse { input, .. } => ("tool_calls", json_len(input)),
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => {
+                        let name = names
+                            .get(tool_use_id.as_str())
+                            .copied()
+                            .unwrap_or("unknown");
+                        *results.entry(name.to_string()).or_default() += content.len();
+                        ("tool_results", content.len())
+                    }
+                    ContentBlock::Image { .. } => {
+                        images = images.saturating_add(1);
+                        ("images", 0)
+                    }
+                    ContentBlock::RedactedThinking { .. } | ContentBlock::Unknown(_) => continue,
+                };
+                *categories.entry(kind.to_string()).or_default() += bytes;
+                let estimated_tokens = if kind == "images" {
+                    TOKENS_PER_IMAGE
+                } else {
+                    (bytes / CHARS_PER_TOKEN) as u32
+                };
+                if estimated_tokens > 0 {
+                    largest.push(ContextContributor {
+                        label: format!("message {}: {kind}", index + 1),
+                        estimated_tokens,
+                    });
+                }
+            }
+        }
+        let mut message_categories: BTreeMap<String, u32> = categories
+            .into_iter()
+            .map(|(name, bytes)| (name, (bytes / CHARS_PER_TOKEN) as u32))
+            .collect();
+        if images > 0 {
+            message_categories.insert("images".into(), images.saturating_mul(TOKENS_PER_IMAGE));
+        }
+        let tool_results = results
+            .into_iter()
+            .map(|(name, bytes)| (name, (bytes / CHARS_PER_TOKEN) as u32))
+            .collect();
+        let mut tool_definitions = Vec::new();
+        let mut tools_bytes = 0usize;
+        if let Some(tools) = tools {
+            if let Some(definitions) = tools.as_array() {
+                for definition in definitions {
+                    let bytes = json_len(definition);
+                    let deferred = is_deferred_tool(definition);
+                    if !deferred {
+                        tools_bytes += bytes;
+                    }
+                    tool_definitions.push(ToolDefinitionSize {
+                        name: definition
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_string(),
+                        estimated_tokens: (bytes / CHARS_PER_TOKEN) as u32,
+                        deferred,
+                    });
+                }
+            } else {
+                tools_bytes = json_len(tools);
+            }
+        }
+        tool_definitions.sort_by(|a, b| {
+            b.estimated_tokens
+                .cmp(&a.estimated_tokens)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        for definition in &tool_definitions {
+            if !definition.deferred {
+                largest.push(ContextContributor {
+                    label: format!("tool: {}", definition.name),
+                    estimated_tokens: definition.estimated_tokens,
+                });
+            }
+        }
+        let system_tokens = system.map(|text| (text.len() / CHARS_PER_TOKEN) as u32);
+        if let Some(tokens) = system_tokens {
+            largest.push(ContextContributor {
+                label: "system".into(),
+                estimated_tokens: tokens,
+            });
+        }
+        largest.sort_by(|a, b| {
+            b.estimated_tokens
+                .cmp(&a.estimated_tokens)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        let message_tokens = estimate_message_tokens(messages);
+        let overhead = (system.map_or(0, str::len) + tools_bytes) / CHARS_PER_TOKEN;
+        Self {
+            system_tokens,
+            tool_tokens: tools.map(|_| (tools_bytes / CHARS_PER_TOKEN) as u32),
+            message_tokens,
+            known_total_tokens: message_tokens.saturating_add(overhead as u32),
+            message_categories,
+            tool_results,
+            tool_definitions,
+            largest,
+            last_compaction_plugin: messages
+                .iter()
+                .rev()
+                .find_map(|message| message.compaction.as_ref())
+                .and_then(|mark| mark.plugin.clone()),
+            system_bytes: system.map_or(0, str::len),
+            tool_bytes: tools_bytes,
+        }
+    }
+
+    pub fn add_base_tool_bytes(&mut self, definitions: &BTreeMap<String, usize>) {
+        for (name, bytes) in definitions {
+            self.tool_bytes = self.tool_bytes.saturating_add(*bytes);
+            let estimated_tokens = (*bytes / CHARS_PER_TOKEN) as u32;
+            self.tool_definitions.push(ToolDefinitionSize {
+                name: name.clone(),
+                estimated_tokens,
+                deferred: false,
+            });
+            self.largest.push(ContextContributor {
+                label: format!("tool: {name}"),
+                estimated_tokens,
+            });
+        }
+        self.tool_tokens = Some((self.tool_bytes / CHARS_PER_TOKEN) as u32);
+        self.known_total_tokens = self
+            .message_tokens
+            .saturating_add(((self.system_bytes + self.tool_bytes) / CHARS_PER_TOKEN) as u32);
+        self.tool_definitions.sort_by(|a, b| {
+            b.estimated_tokens
+                .cmp(&a.estimated_tokens)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        self.largest.sort_by(|a, b| {
+            b.estimated_tokens
+                .cmp(&a.estimated_tokens)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+    }
+
+    pub fn summary(&self) -> String {
+        let mut text = format!(
+            "Estimated known prompt: {} tokens\nSystem: {} | Tools: {} | Messages: {}",
+            self.known_total_tokens,
+            self.system_tokens
+                .map_or_else(|| "unavailable".into(), |n| n.to_string()),
+            self.tool_tokens
+                .map_or_else(|| "unavailable".into(), |n| n.to_string()),
+            self.message_tokens
+        );
+        for (category, tokens) in &self.message_categories {
+            let _ = write!(text, "\n  {category}: {tokens}");
+        }
+        let mut results: Vec<_> = self.tool_results.iter().collect();
+        results.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        for (name, tokens) in results.into_iter().take(3) {
+            let _ = write!(text, "\n  result {name}: {tokens}");
+        }
+        for item in self.largest.iter().take(3) {
+            let _ = write!(
+                text,
+                "\n  largest {}: {}",
+                item.label, item.estimated_tokens
+            );
+        }
+        text
     }
 }
 
@@ -186,6 +413,90 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn breakdown_accounts_for_content_and_deferred_definitions() {
+        let messages = vec![
+            Message {
+                content: vec![
+                    ContentBlock::tool_use("call", "read", json!({"path":"test"})),
+                    ContentBlock::Thinking {
+                        thinking: "reasoning".repeat(10),
+                        signature: None,
+                        reasoning_id: None,
+                        progress_update: false,
+                        reasoning_opaque: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            Message {
+                content: vec![
+                    ContentBlock::tool_result("call", "output".repeat(20), false),
+                    ContentBlock::tool_result("missing", "lost".repeat(4), false),
+                    ContentBlock::Image {
+                        source: ImageSource::new(ImageMediaType::Png, "blob".into()),
+                    },
+                ],
+                ..Default::default()
+            },
+        ];
+        let tools = json!([{ "name": "read", "description": "x".repeat(100) }, { "name": "later", "defer_loading": true, "description": "x".repeat(1000) }]);
+        let breakdown = ContextBreakdown::new(&messages, Some("system"), Some(&tools));
+        assert_eq!(
+            breakdown.known_total_tokens,
+            estimate_prompt_tokens(&messages, "system", &tools)
+        );
+        assert_eq!(breakdown.message_tokens, estimate_message_tokens(&messages));
+        assert_eq!(breakdown.message_categories["images"], TOKENS_PER_IMAGE);
+        assert_eq!(breakdown.message_categories["reasoning"], 22);
+        assert_eq!(breakdown.tool_results["read"], 30);
+        assert_eq!(breakdown.tool_results["unknown"], 4);
+        assert!(
+            breakdown
+                .tool_definitions
+                .iter()
+                .any(|definition| definition.name == "later" && definition.deferred)
+        );
+        assert!(
+            !breakdown
+                .largest
+                .iter()
+                .any(|item| item.label == "tool: later")
+        );
+    }
+
+    #[test]
+    fn breakdown_marks_missing_prefix_and_matches_empty_message_estimate() {
+        let breakdown = ContextBreakdown::new(&[], None, None);
+        assert_eq!(breakdown.system_tokens, None);
+        assert_eq!(breakdown.tool_tokens, None);
+        assert_eq!(breakdown.known_total_tokens, 0);
+        let messages = vec![Message::default()];
+        let breakdown = ContextBreakdown::new(&messages, Some("a"), Some(&json!([])));
+        assert_eq!(
+            breakdown.known_total_tokens,
+            estimate_prompt_tokens(&messages, "a", &json!([]))
+        );
+    }
+
+    #[test]
+    fn stored_base_sizes_keep_aggregate_rounding() {
+        let tools = json!([{ "name": "mcp" }]);
+        let definitions = BTreeMap::from([("base".to_string(), 101usize)]);
+        let mut breakdown = ContextBreakdown::new(&[], Some("xy"), Some(&tools));
+        breakdown.add_base_tool_bytes(&definitions);
+        assert_eq!(
+            breakdown.known_total_tokens,
+            ((2 + json_len(&tools[0]) + 101) / CHARS_PER_TOKEN) as u32
+        );
+        assert!(
+            breakdown
+                .tool_definitions
+                .iter()
+                .any(|tool| tool.name == "base")
+        );
     }
 
     #[test]

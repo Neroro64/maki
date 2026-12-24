@@ -4,7 +4,10 @@
 
 mod common;
 
+use std::fs;
 use std::iter;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,6 +16,8 @@ use common::{
     Chat, Parked, WAIT, call_ctx, done_text, exec, next_event, next_task_done, poll_until,
     request_move, wait_live_buf, wait_movable,
 };
+use maki_agent::agent::SessionExport;
+use maki_agent::session::StoredSession;
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{READ_TOOL_NAME, ToolContext, ToolRegistry};
 use maki_agent::{
@@ -20,13 +25,14 @@ use maki_agent::{
     ToolDoneEvent, ToolOutput,
 };
 use maki_lua::test_support::{BundledLoad, FINISHED_MARK, load_source_as_bundled, runtime};
-use maki_lua::{MoveOutcome, PluginError, PluginHost};
+use maki_lua::{MoveOutcome, PluginError, PluginHost, UiAction};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
     StopReason, StreamResponse, TokenUsage,
 };
 use maki_storage::id::SessionRef;
+use maki_storage::paths::{session_data_dir, state_dir};
 use serde_json::{Deserializer, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -87,6 +93,20 @@ const TASK_DEFAULT_MAX_CONCURRENT: u64 = 8;
 
 const FIRST_CALL_ID: &str = "toolu_first";
 const SECOND_CALL_ID: &str = "toolu_second";
+const RETAINED_FILE: &str = "workers.json";
+const RETAINED_TRACKED: &str = "tracked.txt";
+const RETAINED_INITIAL: &str = "initial workspace";
+const RETAINED_CHANGED: &str = "changed workspace";
+const RETAINED_PREFIX: &str = "Retained worker ";
+const RETAINED_STALE: &str = "Retained worker workspace changed; start a fresh task instead.";
+const RETAINED_BUSY: &str = "Retained worker is already being resumed.";
+const RETAINED_STRUCTURED_ERROR: &str = "Structured output cannot be combined with retain; run a separate unstructured task to retain a worker.";
+const RETAINED_RECHECK: &str = "The retained worker's previous workspace observations may be stale. Re-read files and verify current state before relying on them.";
+const FOREIGN_TASK: &str = "foreign_worker";
+const THIRD_CALL_ID: &str = "toolu_third";
+const FOURTH_CALL_ID: &str = "toolu_fourth";
+const FIFTH_CALL_ID: &str = "toolu_fifth";
+
 const MOVED_RECEIPT: &str = "Subagent parked";
 const WAITING_FOR_SLOT: &str = "○ waiting for a free subagent slot";
 /// Mirrors the task plugin's `FOREGROUND_NOTE` wording.
@@ -1345,6 +1365,220 @@ fn ledger_in_first_request(ledger: &str, read_enabled: bool, file_count: usize) 
                 .ends_with(&format!("research_sub:{path}"))
         );
     }
+}
+
+struct SessionData(PathBuf);
+
+impl Drop for SessionData {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test_case::test_case(false ; "foreground")]
+#[test_case::test_case(true ; "background")]
+fn retained_worker_resumes_from_disk_and_rejects_stale_workspace(background: bool) {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(repo.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init"]);
+    git(&["config", "user.name", "maki test"]);
+    git(&["config", "user.email", "maki-test@example.invalid"]);
+    fs::write(repo.path().join(RETAINED_TRACKED), RETAINED_INITIAL).unwrap();
+    git(&["add", RETAINED_TRACKED]);
+    git(&[
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        RETAINED_INITIAL,
+    ]);
+
+    let (reg, mut host) = load_live_host();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let chat = Chat::live();
+    let session_data = SessionData(session_data_dir(&state_dir().unwrap(), chat.id));
+    let retained_path = session_data.0.join(TASK_PLUGIN).join(RETAINED_FILE);
+    let cwd = repo.path().to_str().unwrap().to_owned();
+    let (ui_tx, mut forwarded) = tokio::sync::mpsc::unbounded_channel();
+    thread::spawn(move || {
+        while let Some(action) = ui.blocking_recv() {
+            match action {
+                UiAction::ExportSession { id, reply_tx } => {
+                    let mut session = StoredSession::new("", &cwd);
+                    session.id = id;
+                    let _ = reply_tx.send(Ok(SessionExport::stored(session)));
+                }
+                other => {
+                    let _ = ui_tx.send(other);
+                }
+            }
+        }
+    });
+    let (_trigger, run) = CancelToken::new();
+    let (captured_tx, captured_rx) = sync_channel(2);
+    let script = Arc::new(Scripted(Mutex::new(vec![
+        Turn::Call(peek_call()),
+        Turn::Answer(LIVE_ANSWER),
+        Turn::Capture(captured_tx.clone()),
+        Turn::Capture(captured_tx),
+    ])));
+    let (mut first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
+    first.provider = script.clone();
+    let mut structured = task_input(LIVE_NAME, Some(answer_schema()));
+    structured["retain"] = json!(true);
+    let rejected = exec(&reg, TASK_TOOL, structured, &first);
+    assert!(
+        rejected.is_error
+            && rejected
+                .output
+                .as_text()
+                .contains(RETAINED_STRUCTURED_ERROR)
+    );
+    assert!(!retained_path.exists());
+
+    let mut input = task_input(LIVE_NAME, None);
+    input["retain"] = json!(true);
+    input["background"] = json!(background);
+    let mut finish = |done: ToolDoneEvent| {
+        if !background {
+            return done;
+        }
+        assert!(done.backgrounded);
+        loop {
+            let result = next_task_done(&mut forwarded);
+            if result.id == done.id {
+                return result;
+            }
+        }
+    };
+    let first_reply = reply_text(finish(exec(&reg, TASK_TOOL, input, &first)));
+    let saved: Value = serde_json::from_slice(&fs::read(&retained_path).unwrap()).unwrap();
+    let entries = saved["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    let id = entries[0]["id"].as_str().unwrap().to_owned();
+    assert!(
+        first_reply.contains(&format!(
+            "{RETAINED_PREFIX}{id}; resume it with task resume=\"{id}\"."
+        )),
+        "{first_reply}"
+    );
+    assert!(first_reply.contains(LIVE_ANSWER));
+    let initial_checkpoint = entries[0]["checkpoint"].as_str().unwrap().to_owned();
+
+    host.unload(TASK_PLUGIN).unwrap();
+    load_source_as_bundled(
+        &host,
+        TASK_PLUGIN,
+        &live_task_source(),
+        BundledLoad::default(),
+    )
+    .unwrap();
+    let mut resume = json!({"resume": id, "description": "resume task", "prompt": RESUME_PROMPT});
+    resume["background"] = json!(background);
+    let other = Chat::live();
+    let (mut foreign, _events) = call_ctx(&reg, other.id, &run, SECOND_CALL_ID);
+    foreign.provider = script.clone();
+    let refused = exec(&reg, TASK_TOOL, resume.clone(), &foreign);
+    assert!(refused.is_error && refused.output.as_text().contains(NO_CHECKPOINT));
+    let (mut wrong_owner, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    wrong_owner.task_id = Some(Arc::from(FOREIGN_TASK));
+    wrong_owner.provider = script.clone();
+    let refused = exec(&reg, TASK_TOOL, resume.clone(), &wrong_owner);
+    assert!(refused.is_error && refused.output.as_text().contains(NO_CHECKPOINT));
+
+    let (mut second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
+    second.provider = script.clone();
+    let resumed_reply = reply_text(finish(exec(&reg, TASK_TOOL, resume.clone(), &second)));
+    assert!(
+        resumed_reply.contains(&format!("{RETAINED_PREFIX}{id}")),
+        "{resumed_reply}"
+    );
+    let messages = captured_rx.recv_timeout(WAIT).unwrap();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.first_text_content() == Some(TASK_PROMPT))
+    );
+    let result = ContentBlock::tool_result(SUB_CALL_ID, PEEK_RESULT, false);
+    assert!(messages.iter().any(|m| m.content.contains(&result)));
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.first_text_content() == Some(LIVE_ANSWER))
+    );
+    let prompt = messages
+        .last()
+        .and_then(Message::first_text_content)
+        .unwrap();
+    assert!(
+        prompt.contains(RETAINED_RECHECK) && prompt.ends_with(RESUME_PROMPT),
+        "{prompt}"
+    );
+    let replaced: Value = serde_json::from_slice(&fs::read(&retained_path).unwrap()).unwrap();
+    assert_eq!(replaced["entries"][0]["id"], id);
+    assert_ne!(replaced["entries"][0]["checkpoint"], initial_checkpoint);
+
+    let (mut third, _events) = call_ctx(&reg, chat.id, &run, THIRD_CALL_ID);
+    third.provider = script.clone();
+    let reply = reply_text(finish(exec(&reg, TASK_TOOL, resume.clone(), &third)));
+    assert!(reply.contains(&format!("{RETAINED_PREFIX}{id}")), "{reply}");
+    let messages = captured_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .filter_map(Message::first_text_content)
+            .filter(|text| text.contains(RETAINED_RECHECK) && text.ends_with(RESUME_PROMPT))
+            .count(),
+        2
+    );
+    let before_stale = fs::read(&retained_path).unwrap();
+    let parked = Parked::new(LIVE_ANSWER);
+    let (cancel, cancelled_run) = CancelToken::new();
+    let mut pending = resume.clone();
+    pending["background"] = json!(false);
+    let call = ModelCall::start_shaped(
+        &reg,
+        &chat,
+        &cancelled_run,
+        FOURTH_CALL_ID,
+        pending,
+        |ctx| ctx.provider = parked.provider.clone(),
+    );
+    parked.wait_started();
+    let (mut probe, _events) = call_ctx(&reg, chat.id, &run, FIFTH_CALL_ID);
+    probe.provider = script.clone();
+    let refused = exec(&reg, TASK_TOOL, resume.clone(), &probe);
+    assert!(refused.is_error && refused.output.as_text().contains(RETAINED_BUSY));
+    cancel.cancel();
+    assert!(call.finish().is_error);
+    assert_eq!(fs::read(&retained_path).unwrap(), before_stale);
+
+    fs::write(repo.path().join(RETAINED_TRACKED), RETAINED_CHANGED).unwrap();
+    let refused = poll_until("cancelled resume releases its reservation", || {
+        let done = exec(&reg, TASK_TOOL, resume.clone(), &probe);
+        if done.output.as_text().contains(RETAINED_BUSY) {
+            None
+        } else {
+            Some(done)
+        }
+    });
+    assert!(refused.is_error && refused.output.as_text().contains(RETAINED_STALE));
+    assert_eq!(fs::read(&retained_path).unwrap(), before_stale);
+    assert!(captured_rx.try_recv().is_err());
+    assert!(script.0.lock().unwrap().is_empty());
 }
 
 #[test_case::test_case(false, None ; "foreground_with_id_only")]

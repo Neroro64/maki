@@ -21,7 +21,7 @@ use crate::mcp::transport::ToolReply;
 use crate::mcp::{
     McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, UNKNOWN_MCP, internal_tool_name, is_wire_name,
 };
-use crate::output_store::{SpillPolicy, should_spill, store_output};
+use crate::output_store::{SpillLimits, SpillPolicy, should_spill_with_limits, store_output};
 use crate::permissions::{LayerAnswer, PermissionCheck, PromptLayers};
 use crate::tools::hook::{
     Authority, ChainCut, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT, Verdict, bounded,
@@ -275,6 +275,17 @@ impl OutputPipeline<'_> {
         }
         self.maybe_spill(done, filtered).await;
         if self.origin.is_model() {
+            if self
+                .ctx
+                .deferred
+                .iter()
+                .any(|tool| tool.wire_name() == self.tool)
+                && !self.ctx.local_tools.contains_key(self.tool)
+                && let ToolOutput::Plain(output) | ToolOutput::Markdown(output) =
+                    Arc::make_mut(&mut done.output)
+            {
+                output.loaded_tools.push(self.tool.to_owned());
+            }
             attach_call_instructions(self.ctx, done);
         }
         if let (Some(source), Filtered::Final(took)) = (&self.source, filtered) {
@@ -350,7 +361,14 @@ pub async fn spill_final_output(
         preview_bytes: config.spill_preview_bytes,
         exclude_tools: &config.spill_exclude_tools,
     };
-    if !should_spill(tool, &text_output.text, &policy) {
+    let limits = SpillLimits {
+        threshold_tokens: config.spill_threshold_tokens,
+        remaining_context_percent: config.spill_remaining_context_percent,
+        remaining_context_tokens: (ctx.context_size > 0).then(|| {
+            super::compaction::usable(&ctx.model, config).saturating_sub(ctx.context_size) as usize
+        }),
+    };
+    if !should_spill_with_limits(tool, &text_output.text, &policy, &limits) {
         return;
     }
     let text = text_output.text.clone();
@@ -737,7 +755,7 @@ impl PromptLayers for PromptAsk<'_> {
 enum Route<'a> {
     Local(&'a LocalTool),
     Native(RegisteredTool),
-    ToolSearch(&'a McpSession),
+    ToolSearch,
     Mcp(&'a McpSession, Arc<str>),
     Unknown,
 }
@@ -750,7 +768,7 @@ impl Route<'_> {
             Self::Native(entry) => entry.source.as_log_field(),
             Self::Local(_) => Cow::Borrowed(SOURCE_LOCAL),
             Self::Mcp(..) => Cow::Borrowed(SOURCE_MCP),
-            Self::ToolSearch(_) => Cow::Borrowed(TOOL_SEARCH_TOOL_NAME),
+            Self::ToolSearch => Cow::Borrowed(TOOL_SEARCH_TOOL_NAME),
             Self::Unknown => Cow::Borrowed(SOURCE_UNKNOWN),
         }
     }
@@ -764,7 +782,7 @@ impl Route<'_> {
     fn authority(&self) -> Option<Authority> {
         match self {
             Self::Native(entry) => Some(Authority::from(entry.tool.reach())),
-            Self::ToolSearch(_) | Self::Local(_) | Self::Mcp(..) => Some(Authority::Unbounded),
+            Self::ToolSearch | Self::Local(_) | Self::Mcp(..) => Some(Authority::Unbounded),
             // A rewrite cannot make the name exist, so firing here would hand
             // out a tool's authority without the tool.
             Self::Unknown => None,
@@ -798,10 +816,11 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
         } else {
             Route::Unknown
         }
+    } else if name == TOOL_SEARCH_TOOL_NAME && (ctx.mcp.is_some() || !ctx.deferred.is_empty()) {
+        Route::ToolSearch
     } else if let Some(mcp) = ctx.mcp.as_ref() {
         match mcp.resolve(name) {
             Some(qualified) => Route::Mcp(mcp, qualified),
-            None if name == TOOL_SEARCH_TOOL_NAME => Route::ToolSearch(mcp),
             None => Route::Unknown,
         }
     } else {
@@ -876,8 +895,12 @@ pub fn callable(ctx: &ToolContext) -> Vec<Callable> {
             Some(entry.tool.schema()),
         ));
     }
-    if let Some(mcp) = ctx.mcp.as_ref() {
-        let mut names = mcp.wire_names();
+    if ctx.mcp.is_some() || !ctx.deferred.is_empty() {
+        let mut names = ctx
+            .mcp
+            .as_ref()
+            .map(McpSession::wire_names)
+            .unwrap_or_default();
         names.push(TOOL_SEARCH_TOOL_NAME.to_owned());
         names.sort();
         for name in names {
@@ -946,7 +969,7 @@ async fn run_inner(
     hook: Option<&Hook<'_>>,
 ) -> Ran {
     let name = resolved.name;
-    if let (Some(_), Route::Local(_) | Route::ToolSearch(_)) = (ask, &resolved.route)
+    if let (Some(_), Route::Local(_) | Route::ToolSearch) = (ask, &resolved.route)
         && let Err(e) = gate_on_input(ctx, &ToolKey::native(name), &id, input, ask, None).await
     {
         return ToolDoneEvent {
@@ -962,7 +985,7 @@ async fn run_inner(
         Route::Native(entry) => {
             run_native_tool(entry, id, name, input, ctx, origin, ask, hook).await
         }
-        Route::ToolSearch(mcp) => run_tool_search(mcp, id, input, ctx, origin).into(),
+        Route::ToolSearch => run_tool_search(id, input, ctx, origin).into(),
         Route::Mcp(mcp, qualified) => {
             execute_mcp_tool(ctx, mcp, &id, qualified, input, origin, ask, hook)
                 .await
@@ -1253,7 +1276,6 @@ fn emit_raw_start(
 /// Runs without a permission gate: search only reveals names the deferred
 /// catalog already showed the model.
 fn run_tool_search(
-    mcp: &McpSession,
     id: String,
     input: &Value,
     ctx: &ToolContext,
@@ -1263,7 +1285,13 @@ fn run_tool_search(
     let view = RoutedView::tool_search(input);
     emit_raw_start(ctx, origin, &id, &tool_id, view.summary.clone(), input);
     let deferral = ToolDeferral::for_model(&ctx.model);
-    let (output, is_error) = match mcp.search_tools(search_query(input), origin, deferral) {
+    let (output, is_error) = match McpSession::search_catalog(
+        ctx.mcp.as_ref(),
+        &ctx.deferred,
+        search_query(input),
+        origin,
+        deferral,
+    ) {
         Ok(found) => (found, false),
         Err(e) => (e.into(), true),
     };
@@ -3228,6 +3256,98 @@ mod tests {
         assert_eq!(start.tool.as_ref(), "local_echo");
         assert_eq!(start.summary, "local_echo");
         assert_eq!(start.raw_input, Some(input));
+    }
+
+    #[tokio::test]
+    async fn explicit_allowlist_keeps_specialized_tools_eager() {
+        const NAME: &str = "browser";
+        let mut ctx = mcp_ctx(&stub_mcp(&[]));
+        ctx.config.allowed_tools = vec![NAME.into()];
+        let tools = RequestTools::build(
+            &registry_with(&[NAME]),
+            &Vars::new(),
+            &ctx.model,
+            &ctx.config,
+            &[],
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(tool_names(&tools.wire(None, ToolDeferral::Client)), [NAME]);
+        assert!(tools.deferred.is_empty());
+    }
+
+    #[test_case(true ; "deferred")]
+    #[test_case(false ; "eager")]
+    #[tokio::test]
+    async fn builtin_search_shares_mcp_catalog_and_respects_filters(defer: bool) {
+        const NAME: &str = "browser";
+        const DISABLED: &str = "computer";
+        let mcp = stub_mcp(&[PROBE_QUALIFIED]);
+        let mut ctx = mcp_ctx(&mcp);
+        ctx.config.defer_builtin_tools = defer;
+        ctx.registry = registry_with(&[NAME, DISABLED]);
+        let tools = RequestTools::build(
+            &ctx.registry,
+            &Vars::new(),
+            &ctx.model,
+            &ctx.config,
+            &[DISABLED],
+            false,
+            true,
+        )
+        .await;
+        ctx.deferred = Arc::clone(&tools.deferred);
+        ctx.tool_filter = Arc::clone(tools.filter());
+        let mut wire = tools.definitions().clone();
+        McpSession::extend_catalog(Some(&mcp), &mut wire, ToolDeferral::Client, &ctx.deferred);
+        let names = tool_names(&wire);
+        assert_eq!(names.contains(&NAME), !defer);
+        assert!(!names.contains(&DISABLED));
+        assert_eq!(
+            names
+                .iter()
+                .filter(|&&name| name == TOOL_SEARCH_TOOL_NAME)
+                .count(),
+            1
+        );
+        let query = json!({"query": NAME});
+        let nested = dispatch_nested(&ctx, TOOL_SEARCH_TOOL_NAME, &query).await;
+        assert!(nested.output.loaded_tools().is_empty());
+        if defer {
+            let schema = &ctx.deferred[0].definition()["input_schema"];
+            assert!(nested.output.as_text().contains(&schema.to_string()));
+            let direct = dispatch(&ctx, NAME, &json!({})).await;
+            assert_eq!(direct.output.loaded_tools(), [NAME]);
+            assert!(
+                dispatch_nested(&ctx, NAME, &json!({}))
+                    .await
+                    .output
+                    .loaded_tools()
+                    .is_empty()
+            );
+        }
+        let found = dispatch(&ctx, TOOL_SEARCH_TOOL_NAME, &query).await;
+        assert_eq!(
+            found.output.loaded_tools().iter().any(|name| name == NAME),
+            defer
+        );
+        assert!(
+            dispatch(&ctx, TOOL_SEARCH_TOOL_NAME, &json!({"query": DISABLED}))
+                .await
+                .output
+                .loaded_tools()
+                .is_empty()
+        );
+        assert!(dispatch_nested(&ctx, DISABLED, &json!({})).await.is_error);
+        assert!(
+            dispatch(&ctx, TOOL_SEARCH_TOOL_NAME, &json!({"query": PROBE_WIRE}))
+                .await
+                .output
+                .loaded_tools()
+                .iter()
+                .any(|name| name == PROBE_WIRE)
+        );
     }
 
     #[tokio::test]

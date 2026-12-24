@@ -1,0 +1,21 @@
+---
+source: src/cli.rs
+expression: command.render_long_help()
+---
+Compare two sessions
+
+Usage: maki session diff [OPTIONS] <LEFT> <RIGHT>
+
+Arguments:
+  <LEFT>
+          First session ID
+
+  <RIGHT>
+          Second session ID
+
+Options:
+      --json
+          Print the comparison as JSON
+
+  -h, --help
+          Print help

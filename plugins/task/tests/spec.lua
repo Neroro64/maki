@@ -1,3 +1,4 @@
+local Checkpoints = require("checkpoints")
 local Jobs = require("jobs")
 local Rows = require("picker_rows")
 local Runner = require("runner")
@@ -436,6 +437,102 @@ case("a_task_without_live_paints_nothing", function()
   local prompts = prompts_of(nil, false)
   eq(#prompts, 1)
   eq(prompts[1], false, "no options, so the host draws no card")
+end)
+
+case("retained_workers_are_owner_scoped_and_evicted_oldest_first", function()
+  local data = Checkpoints.empty()
+  for i = 1, 9 do
+    Checkpoints.put(data, { id = tostring(i), owner = "parent", checkpoint = "history" })
+  end
+  eq(#data.entries, 8)
+  eq(Checkpoints.get(data, "1", "parent"), nil)
+  eq(Checkpoints.get(data, "2", "other"), nil)
+  eq(Checkpoints.get(data, "2", "parent").checkpoint, "history")
+  Checkpoints.put(data, { id = "2", owner = "parent", checkpoint = "updated" })
+  eq(#data.entries, 8)
+  eq(data.entries[#data.entries].checkpoint, "updated")
+end)
+
+case("retained_worker_rejects_stale_workspace_or_another_parent", function()
+  local data = Checkpoints.empty()
+  local entry = { id = "worker", owner = "parent", workspace = "first", checkpoint = "history" }
+  Checkpoints.put(data, entry)
+  local found, err = Checkpoints.check(data, "worker", "parent", "first")
+  eq(found, entry)
+  eq(err, nil)
+  local stale, stale_err = Checkpoints.check(data, "worker", "parent", "second")
+  eq(stale, nil)
+  eq(stale_err, "stale")
+  local missing, missing_err = Checkpoints.check(data, "worker", "other", "first")
+  eq(missing, nil)
+  eq(missing_err, "missing")
+end)
+
+case("checkpoint_storage_survives_reload_and_honors_cancel", function()
+  local original = {
+    data_dir = maki.session.data_dir,
+    metadata = maki.fs.metadata,
+    read = maki.fs.read,
+    joinpath = maki.fs.joinpath,
+    write_lock = maki.fs.write_lock,
+    mkdir = maki.fs.mkdir,
+    atomic_write = maki.fs.atomic_write,
+  }
+  local file, released = nil, 0
+  maki.session.data_dir = function()
+    return "state"
+  end
+  maki.fs.joinpath = function(dir, name)
+    return dir .. "/" .. name
+  end
+  maki.fs.metadata = function()
+    return file and { is_file = true, size = #file } or nil
+  end
+  maki.fs.read = function()
+    return file
+  end
+  maki.fs.write_lock = function()
+    return {
+      release = function()
+        released = released + 1
+      end,
+    }
+  end
+  maki.fs.mkdir = function()
+    return true
+  end
+  maki.fs.atomic_write = function(_, raw)
+    file = raw
+    return true
+  end
+  local ok, err = pcall(function()
+    local entry =
+      { id = "worker", owner = "main", workspace = "first", checkpoint = "history", input = { prompt = "go" } }
+    local saved = Checkpoints.save("session", entry, function()
+      return false
+    end)
+    eq(saved, true)
+    local loaded = Checkpoints.load("session")
+    eq(Checkpoints.get(loaded, "worker", "main").checkpoint, "history")
+    local before = file
+    entry.checkpoint = "changed"
+    local cancelled, reason = Checkpoints.save("session", entry, function()
+      return true
+    end)
+    eq(cancelled, nil)
+    eq(reason, "cancelled")
+    eq(file, before)
+    eq(released, 2)
+  end)
+  maki.session.data_dir, maki.fs.metadata, maki.fs.read = original.data_dir, original.metadata, original.read
+  maki.fs.joinpath, maki.fs.write_lock, maki.fs.mkdir = original.joinpath, original.write_lock, original.mkdir
+  maki.fs.atomic_write = original.atomic_write
+  assert(ok, err)
+end)
+
+case("retain_is_explicit_in_task_schema", function()
+  eq(Runner.schema.properties.retain.type, "boolean")
+  eq(Runner.schema.properties.resume.type, "string")
 end)
 
 th.report()

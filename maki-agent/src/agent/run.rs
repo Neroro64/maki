@@ -72,6 +72,8 @@ const PARENT_INTERRUPT_NOTE: &str = "Your parent agent or a plugin sent this whi
 /// a row, and the count starts over whenever the user speaks.
 const MAX_STOP_CONTINUATIONS: u32 = 3;
 const FIELD_TEXT: &str = "text";
+const FIELD_MAX_TURNS: &str = "max_turns";
+const FIELD_MAX_BUDGET: &str = "max_budget_usd";
 const STOP_FINISHED: &str = "finished";
 const STOP_MAX_TOKENS: &str = "max_tokens";
 const STOP_BLOCKED: &str = "Completion blocked by agent.stop: ";
@@ -939,7 +941,7 @@ impl<'h> Agent<'h> {
     /// would be asked to answer a transcript with nothing new in it. Blank
     /// text comes back empty, since providers refuse a whitespace-only block.
     async fn filter_user_message(
-        &self,
+        &mut self,
         message: &str,
         images: usize,
         source: InputSource,
@@ -958,6 +960,26 @@ impl<'h> Agent<'h> {
         // A layer that redacts must not be skipped by pressing Esc on it.
         if self.cancel.is_cancelled() && hooks.wraps(AgentSlot::UserMessage) {
             return Err(AgentError::Cancelled);
+        }
+        if let Verdict::Replaced(value) = &verdict {
+            if let Some(limit) = value
+                .get(FIELD_MAX_TURNS)
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+            {
+                self.config.max_turns = Some(
+                    self.config
+                        .max_turns
+                        .map_or(limit, |current| current.min(limit)),
+                );
+            }
+            if let Some(limit) = value
+                .get(FIELD_MAX_BUDGET)
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite() && *n > 0.0)
+            {
+                self.ledger = RunLedger::with_limit(&self.ledger, limit);
+            }
         }
         let dropped = |reason: String| {
             info!(source = source.as_str(), %reason, "agent.user_message dropped the message");
@@ -1009,11 +1031,26 @@ impl<'h> Agent<'h> {
                     .filter(|m| matches!(m.role, Role::Assistant))
                     .and_then(Message::first_text_content)
                     .unwrap_or_default();
-                json!({
+                let mut stop = json!({
                     "reason": reason,
                     "last_message": last_message,
                     "num_turns": self.num_turns,
-                })
+                });
+                if let Some(message) = self
+                    .history
+                    .as_slice()
+                    .iter()
+                    .rev()
+                    .find(|message| message.tool_uses().next().is_some())
+                {
+                    let mut calls = message.tool_uses();
+                    if let Some((id, _, _)) = calls.next()
+                        && calls.next().is_none()
+                    {
+                        stop["last_single_tool_id"] = json!(id);
+                    }
+                }
+                stop
             })
             .await;
         if self.cancel.is_cancelled() {
@@ -1303,6 +1340,11 @@ impl<'h> Agent<'h> {
             deadline: Deadline::default(),
             config: self.config.clone(),
             tool_filter,
+            deferred: self
+                .history
+                .live_frame()
+                .map(|live| Arc::clone(&live.tools.deferred))
+                .unwrap_or_default(),
             tool_output_lines: self.tool_output_lines,
             output_mode: ToolOutputMode::Compact,
             permissions: Arc::clone(&self.permissions),
@@ -1633,6 +1675,8 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    mod replay;
+
     use std::borrow::Cow;
     use std::collections::{BTreeMap, VecDeque};
     use std::future::{pending, ready};
@@ -1674,12 +1718,13 @@ mod tests {
         CompactAnswer, CompactJob, CompactResult, SummaryInputs, SummaryMode,
     };
     use crate::mcp::test_support::stub_session;
-    use crate::mcp::tool_names;
+    use crate::mcp::{TOOL_SEARCH_TOOL_NAME, tool_names};
     use crate::output_store::{COMPACTION_MANIFEST_HEADER, store_output};
     use crate::prompt::{PromptId, Slot, SlotEntry};
     use crate::session::StoredSession;
     use crate::template::Vars;
     use crate::tools::RequestTools;
+    use crate::tools::test_support::mock_tool;
     use crate::tools::{
         DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError, Tool,
         ToolExecResult, ToolInvocation, ToolRegistry, ToolSource,
@@ -2624,6 +2669,71 @@ mod tests {
         }
     }
 
+    #[test_case("openai/gpt-5", false ; "client_appends_once")]
+    #[test_case("anthropic/claude-sonnet-4-5", true ; "native_keeps_prefix")]
+    #[tokio::test]
+    async fn builtin_discovery_survives_resume(spec: &str, native: bool) {
+        const NAME: &str = "browser";
+        let _home = isolated_home();
+        let model = Model::from_spec(spec).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        registry
+            .register(
+                mock_tool(NAME, ToolAudience::all()),
+                ToolSource {
+                    plugin: NAME.into(),
+                },
+            )
+            .unwrap();
+        let definitions = RequestTools::build(
+            &registry,
+            &Vars::new(),
+            &model,
+            &AgentConfig::default(),
+            &[],
+            false,
+            false,
+        )
+        .await;
+        let context =
+            sync_builder(move |_, _| RunContext::fixed(CUSTOM_SYSTEM.into(), definitions.clone()));
+        let mock = MockProvider::new(vec![
+            tool_use_response(TOOL_SEARCH_TOOL_NAME, json!({"query": NAME})),
+            text_response(StopReason::EndTurn),
+            text_response(StopReason::EndTurn),
+        ]);
+        let requests = Arc::clone(&mock.requests);
+        let provider: Arc<dyn Provider> = Arc::new(mock);
+        let mut history = History::new(Vec::new());
+        for _ in 0..2 {
+            let (mut agent, _rx) =
+                make_agent_with(Arc::clone(&provider), model.clone(), &mut history);
+            agent.registry = Arc::clone(&registry);
+            agent.context = Arc::clone(&context);
+            agent.run(default_input()).await.unwrap();
+            drop(agent);
+            history =
+                History::restored(history.as_slice().to_vec()).with_frame(history.frame().cloned());
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_append_only(&requests[0], &requests[1]);
+        assert_append_only(&requests[1], &requests[2]);
+        let first = &requests[0].tools;
+        assert!(tool_names(first).contains(&TOOL_SEARCH_TOOL_NAME));
+        assert_eq!(tool_names(first).contains(&NAME), native);
+        assert_eq!(first == &requests[1].tools, native);
+        assert_eq!(requests[1].tools, requests[2].tools);
+        assert_eq!(
+            tool_names(&requests[1].tools)
+                .iter()
+                .filter(|&&n| n == NAME)
+                .count(),
+            1
+        );
+        assert!(history.as_slice().iter().flat_map(|m| &m.content).any(|block| matches!(block, ContentBlock::ToolResult { loaded_tools, .. } if loaded_tools == &[NAME])));
+    }
+
     async fn search_turn(model: Model) -> (Vec<Value>, ContentBlock) {
         let provider = MockProvider::new(vec![
             tool_use_response(
@@ -2871,6 +2981,27 @@ mod tests {
                 _ => None,
             });
         assert_eq!(done, Some((1, DoneReason::MaxBudget)));
+    }
+
+    #[test_case(None, 1, 1 ; "plugin_limit")]
+    #[test_case(Some(1), 5, 1 ; "cannot_relax_host_limit")]
+    #[tokio::test]
+    async fn input_hook_tightens_turn_limit(host: Option<u32>, requested: u32, expected: u32) {
+        let mut history = History::new(Vec::new());
+        let (mut agent, _events) = make_agent(
+            MockProvider::new(vec![tool_call_response("glob", "call")]),
+            &mut history,
+        );
+        agent.config.max_turns = host;
+        script(
+            &agent.registry,
+            answer_only(AgentSlot::UserMessage, json!({FIELD_MAX_TURNS: requested})),
+        );
+        assert_eq!(
+            agent.run(default_input()).await.unwrap(),
+            DoneReason::MaxTurns
+        );
+        assert_eq!(agent.num_turns, expected);
     }
 
     #[test_case(Some(true),  true,  true  ; "after_tool_use_turn")]

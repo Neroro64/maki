@@ -3,6 +3,8 @@
 
 #[path = "agent_fork.rs"]
 mod agent_fork;
+#[path = "agent_workspace.rs"]
+mod agent_workspace;
 
 use std::collections::{HashMap, HashSet};
 use std::future::ready;
@@ -38,6 +40,7 @@ use maki_providers::{
     AgentError, ContentBlock, ContextGauge, Message, Model, RequestOptions, Role, ThinkingConfig,
     add_cost,
 };
+use maki_storage::frame::StoredFrame;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::now_epoch;
 use maki_storage::sessions::StoredThinking;
@@ -67,6 +70,7 @@ use agent_fork::{
     edit_snapshot__doc, edit_snapshot__register, lock_symbols__doc, lock_symbols__register,
     rewind_trajectory__doc, rewind_trajectory__register,
 };
+use agent_workspace::{workspace_fingerprint__doc, workspace_fingerprint__register};
 
 const INTERRUPT_OPT: &str = "interrupt";
 const SPILL_OPT: &str = "spill";
@@ -84,6 +88,8 @@ pub const UNDECLARED_REACH: &str = "declare no permission and need";
 const MCP_ENTRY: &str = "mcp = true";
 pub const MCP_HINT: &str = "pass mcp = false";
 const GRANT_HINT: &str = "or grant the permissions in plugin.toml";
+const MAX_SERIALIZED_CHECKPOINT: usize = 4 * 1024 * 1024;
+const CHECKPOINT_SIZE_ERR: &str = "serialized checkpoint exceeds size limit";
 const TASK_REQUIRED_ERR: &str = "maki.agent.session({ session = id }) and its prompts must run \
      in a task: maki.async.spawn, an autocmd callback or a tool handler";
 
@@ -1101,8 +1107,9 @@ async fn dispatch_child(
 ///     session has ended.
 ///   `scope` (string?) - only without a ctx: `"task"` (default) or
 ///     `"session"`, see above.
-///   `checkpoint` (userdata?) - continue the conversation saved by `Session:checkpoint()`.
-///     Requires `session_read`. Tools and permissions still come from the new session.
+///   `checkpoint` (userdata|string?) - continue the conversation saved by
+///     `Session:checkpoint()` or `Session:checkpoint_data()`. Requires `session_read`.
+///     Tools and permissions still come from the new session.
 ///   `model_spec` (string?) - model spec string to use instead of the parent model.
 ///   `system` (string?) - system prompt. Defaults to empty.
 ///   `tools` (table?) - tool definitions array (from `maki.agent.tools()`).
@@ -1165,10 +1172,24 @@ async fn session(
             (agent_ctx, opts, Some((session, task, cancel)))
         }
     };
-    let history = match opts.opt::<UserDataRef<SessionCheckpoint>>("checkpoint")? {
-        Some(saved) => {
+    let history = match opts.opt::<LuaValue>("checkpoint")? {
+        Some(LuaValue::UserData(saved)) => {
             require(&lua, &perms, Permission::SessionRead)?;
+            let saved = saved.borrow::<SessionCheckpoint>()?;
             History::restored(saved.0.messages.as_ref().clone()).with_frame(saved.0.frame.clone())
+        }
+        Some(LuaValue::String(saved)) => {
+            require(&lua, &perms, Permission::SessionRead)?;
+            if saved.as_bytes().len() > MAX_SERIALIZED_CHECKPOINT {
+                return Ok(err_pair(CHECKPOINT_SIZE_ERR));
+            }
+            let saved: StoredCheckpoint = try_pair!(serde_json::from_slice(&saved.as_bytes()));
+            History::restored(saved.messages).with_frame(saved.frame.map(Arc::new))
+        }
+        Some(_) => {
+            return Ok(err_pair(
+                "checkpoint must be a checkpoint handle or serialized checkpoint",
+            ));
         }
         None => History::new(Vec::new()),
     };
@@ -1627,7 +1648,7 @@ lua_table! {
     /// ```
     "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, guards: &PluginPermissions, perms: PluginPermissions), DOCS [
         resolve_model, system_prompt, tools, callable_tools, call_tool,
-        lock_symbols(guards), edit_snapshot(guards), rewind_trajectory(guards), session(plugin, perms), list,
+        lock_symbols(guards), edit_snapshot(guards), rewind_trajectory(guards), workspace_fingerprint(guards), session(plugin, perms), list,
     ]
 }
 
@@ -2376,6 +2397,12 @@ fn send(
 
 struct SessionCheckpoint(Arc<HistorySnapshot>);
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredCheckpoint {
+    messages: Vec<Message>,
+    frame: Option<StoredFrame>,
+}
+
 impl UserData for SessionCheckpoint {}
 
 /// Keep an in-memory copy of the conversation to continue after `:close()`.
@@ -2391,6 +2418,23 @@ fn checkpoint(_lua: &Lua, this: &LuaSession) -> LuaResult<Option<SessionCheckpoi
         && control.activity() == Activity::Idle
         && !history.messages.is_empty())
     .then_some(SessionCheckpoint(history)))
+}
+
+/// Serialize an idle checkpoint for storage in session-private data.
+/// @return (string?, string?) Serialized checkpoint, or nil and an error.
+#[lua_fn]
+fn checkpoint_data(_lua: &Lua, this: &LuaSession) -> LuaResult<Pair<String>> {
+    let Some(checkpoint) = checkpoint(_lua, this)? else {
+        return Ok(err_pair("session is active, empty, or ended"));
+    };
+    let serialized = try_pair!(serde_json::to_string(&StoredCheckpoint {
+        messages: checkpoint.0.messages.as_ref().clone(),
+        frame: checkpoint.0.frame.as_deref().cloned(),
+    }));
+    if serialized.len() > MAX_SERIALIZED_CHECKPOINT {
+        return Ok(err_pair(CHECKPOINT_SIZE_ERR));
+    }
+    Ok((Some(serialized), None))
 }
 
 /// Close the session and flush its history back to the parent agent. Calling
@@ -2477,7 +2521,7 @@ lua_class! {
     /// Always call `:close()` when you are done, on error paths too. The
     /// garbage collector is a fallback that may never run while the VM sits
     /// idle, so a session you only drop can stay open for the rest of the run.
-    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, click_view, checkpoint, close, id]
+    "maki.agent.Session" => LuaSession, SESSION_DOCS [prompt, send, click_view, checkpoint, checkpoint_data, close, id]
 }
 
 /// Weak Lua ref avoids a reference cycle when the session is stored in userdata.
@@ -2525,6 +2569,23 @@ mod tests {
     use crate::api::task::create_task_table;
     use crate::background::{NO_RUNNING_SUBAGENT, NONE_RUNNING};
     use crate::runtime::{TaskCell, TaskScope};
+
+    #[test]
+    fn stored_checkpoint_preserves_messages_and_frame() {
+        let saved = StoredCheckpoint {
+            messages: vec![Message::user(SESSION_PROMPT.into())],
+            frame: Some(StoredFrame::new(
+                "system".into(),
+                "fingerprint".into(),
+                None,
+                Vec::new(),
+            )),
+        };
+        let encoded = serde_json::to_string(&saved).unwrap();
+        let restored: StoredCheckpoint = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.messages, saved.messages);
+        assert_eq!(restored.frame, saved.frame);
+    }
 
     const PLUGIN: &str = "monitor";
     const SESSION_PROMPT: &str = "work until closed";

@@ -7,7 +7,7 @@ group = "Reference"
 
 # Tools
 
-Maki ships with 36 built-in tools in this reference (35 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
+Maki ships with 38 built-in tools in this reference (37 on by default, 1 opt-in via plugin options). Tools marked **opt-in** are off until you enable them under `plugins` in [Configuration](/docs/configuration/).
 
 **Permission** is the [plugin permission](/docs/lua-api/#plugin-permissions) a tool declares. A plugin must hold it to [hook](/docs/hooks/#rules) the tool or to give the tool to a `maki.agent` session. A tool marked none reaches nothing past the conversation. A tool marked undeclared may reach anything, so it costs every permission except `agent` and `input`.
 
@@ -278,7 +278,8 @@ Launch an autonomous subagent to perform tasks independently. Best combined with
 | `ledger` | string | no | Path to a self-contained task brief, usually .maki/orchestrate/&lt;run&gt;/tasks/&lt;id&gt;.md. Include ownership, dependencies, findings and acceptance checks there. |
 | `output_schema` | object | no | JSON Schema (object) the subagent's final result must match. When set, the result is returned as a validated JSON string. |
 | `prompt` | string | yes | Detailed task prompt for the agent, or new instructions on resume. |
-| `resume` | string | no | Failed task id. Reuses the original input and tool results. |
+| `resume` | string | no | Failed or retained task id. Reuses the original input and tool results. |
+| `retain` | boolean | no | Keep a successful worker for explicit resume by this chat's main agent. Cannot be combined with output_schema. |
 | `subagent_type` | string | no | Subagent type: "research" (read-only, default) or "general" (can modify files) |
 | `thinking` | any | no | Thinking: off\|adaptive\|minimal\|low\|medium\|high\|xhigh\|max\|int budget. Omit to inherit parent; capped at parent. |
 | `wake_on_finish` | boolean | no | With background=true in a batch, wake the parent as soon as this task unblocks dependent work. Omit for independent results. |
@@ -305,6 +306,37 @@ The call needs both id and message. Set interrupt only when it must act now: it 
 | `id` | string | yes | Task id, the &lt;id&gt; of the '(task &lt;id&gt;)' tag shown when the task moved to the background. A batch's id reaches every subagent in it |
 | `interrupt` | boolean | no | Cut the current step short |
 | `message` | string | yes | What the subagent should know or do |
+
+### `task_board` {#task_board}
+
+Maintain a revision-fenced task board alongside the human orchestration ledger in .maki/orchestrate/<run>/. Set path to .maki/orchestrate/<run>/board.json. One board per run. Use the read tool on the board file if it already exists, then use action read; every mutation requires the current revision. Add tasks only after dependencies exist; declare owner, relative literal scopes and at least one named bash or pwsh verification check. Claim only ready tasks. Verify by explicitly supplying the exact declared tool and command: it runs through normal tool permissions, never from stored state alone. Complete only after all checks pass. Scope overlaps are advisory, not locks. An interrupted verification remains running; inspect it and explicitly recover after confirming it stopped. The board does not replace plan.md, notes.md or worker briefs.
+
+**Permission:** `fs_write`
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `action` | string | yes |  |
+| `check` | string | no | Declared check ID for verify |
+| `checks` | array | no | Required named command checks for add |
+| `command` | string | no | Explicit command; must match the declared check |
+| `dependencies` | array | no | Existing task IDs; replace on dependencies action |
+| `owner` | string | no | Assigned owner for add, claim, verify and complete |
+| `path` | string | yes | The .maki/orchestrate/&lt;run&gt;/board.json path |
+| `revision` | integer | no | Current board revision; required except for read |
+| `run` | string | yes | Existing human ledger run identifier, or a new run identifier |
+| `scopes` | array | no | Literal project-relative file or directory paths; advisory only |
+| `task` | string | no | Task identifier |
+| `title` | string | no | Task title for add |
+| `tool` | string | no | Must match the declared check |
+
+### `goal_finish` {#goal_finish}
+
+Finish the current explicitly started goal after completing its objective. Runs only a verifier explicitly configured by the user, through normal tool permissions.
+
+**Permission:** undeclared
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
 
 ### `todo_write` {#todo_write}
 

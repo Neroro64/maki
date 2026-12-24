@@ -299,6 +299,8 @@ the transcript marks it as rewritten. Return `nil, reason` to drop it: the model
 never sees it, the user sees `reason`, and `TurnEnd` reports `"dropped"`. A
 rewrite with no text and no images also drops it.
 
+A layer can return `max_turns` and `max_budget_usd` to tighten the current run limits. Neither field can raise an existing limit. The dollar limit applies to recorded spend, including subagents.
+
 ```lua
 maki.api.set_slot("agent.user_message", function(prev, msg, ctx)
   if msg.text:find("AKIA%u%u%u%u") then
@@ -339,7 +341,7 @@ main session. The message has the shape of a
 ### agent.stop
 
 `reason` is `"finished"` or `"max_tokens"`, and `last_message` is the text of
-the final answer.
+the final answer. `last_single_tool_id` is present when the most recent tool round contained exactly one call.
 
 Return `{ continue = text }` to send `text` as the next synthetic message and
 keep going. Add `required = true` when the run must not finish until the

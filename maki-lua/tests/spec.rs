@@ -18,8 +18,10 @@ const LANG_SPEC_DIR: &str = concat!(
 const THIS_FILE: &str = include_str!("spec.rs");
 
 #[test_case("completion", include_str!("../../plugins/completion/tests/spec.lua") ; "completion_plugin_spec")]
+#[test_case("coordination", include_str!("../../plugins/coordination/tests/spec.lua") ; "coordination_plugin_spec")]
 #[test_case("design", include_str!("../../plugins/design/tests/spec.lua") ; "design_plugin_spec")]
 #[test_case("edit", include_str!("../../plugins/edit/tests/spec.lua") ; "edit_plugin_spec")]
+#[test_case("goal", include_str!("../../plugins/goal/tests/spec.lua") ; "goal_plugin_spec")]
 #[test_case("index", include_str!("../../plugins/index/tests/spec.lua") ; "index_plugin_spec")]
 #[test_case("lib", include_str!("../../plugins/lib/tests/spec.lua") ; "lib_spec")]
 #[test_case("list", include_str!("../../plugins/list/tests/spec.lua") ; "list_plugin_spec")]

@@ -23,5 +23,8 @@ Options:
       --names
           With --tools: show only tool names, one per line
 
+      --costs
+          Report initial and deferred tool costs as JSON without connecting to MCP
+
   -h, --help
           Print help

@@ -253,6 +253,16 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
                 SessionAction::List { global, json } => session::list(global, json, &storage)?,
+                SessionAction::Stats { session_id, json } => {
+                    session::stats::stats(&session_id, json, &storage)?
+                }
+                SessionAction::Tree { json } => session::branches::tree(json, &storage)?,
+                SessionAction::Diff { left, right, json } => {
+                    session::branches::diff(&left, &right, json, &storage)?
+                }
+                SessionAction::Compress { session_id } => {
+                    session::branches::compress(&session_id, &storage)?
+                }
                 SessionAction::Delete { session_id, force } => {
                     session::delete(&session_id, force, &storage)?
                 }

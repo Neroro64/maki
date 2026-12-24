@@ -84,7 +84,11 @@ local schema = {
     },
     resume = {
       type = "string",
-      description = "Failed task id. Reuses the original input and tool results.",
+      description = "Failed or retained task id. Reuses the original input and tool results.",
+    },
+    retain = {
+      type = "boolean",
+      description = "Keep a successful worker for explicit resume by this chat's main agent. Cannot be combined with output_schema.",
     },
     ledger = {
       type = "string",
@@ -95,12 +99,14 @@ local schema = {
       type = "string",
       description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
     },
-    model_tier = opts.default_tier and {
-      type = "string",
-      description = "Model tier (optional, omit to use "
-        .. tier_when_omitted
-        .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
-    } or nil,
+    model_tier = opts.default_tier
+        and {
+          type = "string",
+          description = "Model tier (optional, omit to use "
+            .. tier_when_omitted
+            .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
+        }
+      or nil,
     thinking = {
       description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
     },
@@ -238,9 +244,12 @@ function Runner.prepare(input, ctx)
     files = run and { run .. "/plan.md", run .. "/notes.md", input.ledger } or { input.ledger }
     local handoff = subagent_type == "research" and "Return your handoff to the manager without writing files."
       or "Record your handoff in this brief only."
-    message = "Task brief: " .. input.ledger
+    message = "Task brief: "
+      .. input.ledger
       .. "\nUse attached files if present. Read missing or truncated sections of the brief. Consult the run's plan.md or notes.md if referenced or needed. "
-      .. handoff .. "\n\n" .. message
+      .. handoff
+      .. "\n\n"
+      .. message
   end
 
   return {

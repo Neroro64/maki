@@ -117,12 +117,20 @@ One spec per line, warnings on stderr. Built-in and script providers are listed 
 maki session list            # sessions for the current directory
 maki session list --global   # sessions from all projects
 maki session list --json     # machine-readable JSON array
+maki session stats <id>      # estimated context and recorded usage
+maki session tree            # fork lineage across projects
+maki session diff <a> <b>    # messages after the common prefix
+maki session compress <id>   # compress sealed history windows
 maki session delete <id>     # asks first, -f skips
 maki session export <id>     # JSON transcript to stdout
 maki session import [FILE|-] # store a transcript, print the new id
 ```
 
 Prints stored sessions as a table (id, title, project directory with `$HOME` collapsed to `~`, last update as a relative age), newest first. `--json` prints one JSON array of the same summaries instead, for scripts. A listed id works with `maki -r <id>` to resume it. `delete` removes the session log along with its archives and index entries, and asks for confirmation first unless you pass `-f` / `--force`. Without a terminal to ask on, it refuses outright. A maki that already has the session open will not notice the delete and will lose the rest of that conversation, so close it first. Inside the TUI the same data lives behind `/sessions` (`Ctrl+P`), where `Ctrl+D` deletes.
+
+`stats`, `tree` and `diff` accept `--json`. `stats` separates provider usage from estimates for the current window. Older sessions can lack the sizes of the base tool definitions. `tree` shows the parent ID and inherited message count for new forks. Export and import do not preserve this link. `diff` prints the full differing messages, which can include code and tool output.
+
+`compress` requires a closed session. See [Archives](/docs/context/#archives) for the file format and downgrade precautions.
 
 #### Export and import
 
@@ -231,10 +239,13 @@ maki prompt general
 maki prompt --plan           # system prompt + plan-mode reminder (system only)
 maki prompt --tools          # tool definitions as JSON
 maki prompt --tools --names  # tool names only, one per line
+maki prompt --tools --costs  # compare initial and eager definitions as JSON
 maki --append-system-prompt "..." prompt   # preview with appended text
 ```
 
 Debug helper for inspecting the prompt and tool surface the agent sees. `--plan` works only on the system variant. The system prompt flags also need the system variant, without `--tools`.
+
+`--costs` compares compact JSON bytes for client-side discovery and eager loading, without connecting to MCP. The report also estimates tokens. Providers with native deferral receive the deferred schemas on the wire, so the initial byte count does not predict network traffic or billing.
 
 ### `maki migrate`
 

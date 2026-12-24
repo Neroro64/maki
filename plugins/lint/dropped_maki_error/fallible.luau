@@ -11,6 +11,7 @@ return {
   ["maki.agent.session"] = true,
   ["maki.agent.system_prompt"] = true,
   ["maki.agent.tools"] = true,
+  ["maki.agent.workspace_fingerprint"] = true,
   ["maki.api.run_command"] = true,
   ["maki.base64.decode"] = true,
   ["maki.browser.click"] = true,

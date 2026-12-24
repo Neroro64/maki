@@ -161,7 +161,7 @@ impl SlotStore {
     /// layer a reload took away, or misses one it just added.
     fn publish(&self) {
         let mut stages = StageSets::default();
-        let mut surfaces = HashSet::new();
+        let mut surfaces = HashMap::new();
         for (name, entry) in &self.slots {
             if entry.layers.is_empty() {
                 continue;
@@ -173,7 +173,11 @@ impl SlotStore {
                 || name.starts_with(AGENT_PREFIX)
                 || name.starts_with(PERMISSION_PREFIX)
             {
-                surfaces.insert(Arc::from(name.as_str()));
+                let sole_layer = match entry.layers.as_slice() {
+                    [layer] => Some(Arc::clone(&layer.plugin)),
+                    _ => None,
+                };
+                surfaces.insert(Arc::from(name.as_str()), sole_layer);
             }
         }
         self.layered.stages.store(Arc::new(stages));
@@ -182,6 +186,7 @@ impl SlotStore {
 }
 
 type StageSets = [HashSet<Arc<str>>; HookStage::ALL.len()];
+type SurfaceOwners = HashMap<Arc<str>, Option<Arc<str>>>;
 
 /// Which tools have a layer on which stage, keyed by tool rather than by slot
 /// name so the check every tool call makes costs one atomic load and one
@@ -198,7 +203,7 @@ pub struct LayeredTools {
     /// its built-in surface in the same frame instead of waiting on a
     /// roundtrip. The agent loop reads it too, so it never leaves its thread for
     /// a slot nobody wrapped.
-    surfaces: ArcSwap<HashSet<Arc<str>>>,
+    surfaces: ArcSwap<SurfaceOwners>,
 }
 
 impl LayeredTools {
@@ -209,7 +214,14 @@ impl LayeredTools {
 
     /// Whether any plugin is layering the host surface {slot}.
     pub fn layers_surface(&self, slot: &str) -> bool {
-        self.surfaces.load().contains(slot)
+        self.surfaces.load().contains_key(slot)
+    }
+
+    pub(crate) fn has_custom_layer(&self, slot: &str, builtin: &str) -> bool {
+        self.surfaces
+            .load()
+            .get(slot)
+            .is_some_and(|owner| owner.as_deref() != Some(builtin))
     }
 
     /// Stands in for a plugin host with {slots} layered, for tests that drive
@@ -217,8 +229,9 @@ impl LayeredTools {
     #[doc(hidden)]
     pub fn with_surfaces(slots: &[&str]) -> Self {
         let this = Self::default();
-        this.surfaces
-            .store(Arc::new(slots.iter().map(|s| Arc::from(*s)).collect()));
+        this.surfaces.store(Arc::new(
+            slots.iter().map(|s| (Arc::from(*s), None)).collect(),
+        ));
         this
     }
 }

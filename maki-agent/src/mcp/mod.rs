@@ -65,7 +65,7 @@ const NAME_HIT_SCORE: usize = 2;
 const DESCRIPTION_HIT_SCORE: usize = 1;
 /// Overflow names shown to the model so it can re-search by exact name.
 const MAX_OVERFLOW_NAMES: usize = 20;
-const SEARCH_NO_MATCH: &str = "No deferred MCP tools matched";
+const SEARCH_NO_MATCH: &str = "No deferred tools matched";
 const SEARCH_OVERFLOW_PREFIX: &str = "Also matched but not loaded: ";
 /// A nested search loads nothing, so it must not promise a next request that
 /// carries the matches.
@@ -220,14 +220,26 @@ struct ToolIndex {
 /// One published MCP tool. Wire name and search text are derived from
 /// `definition` on demand: searches are model-paced and rare, so nothing
 /// to cache.
-struct ToolDescriptor {
+pub struct ToolDescriptor {
     qualified_name: Arc<str>,
     always_load: bool,
     definition: Value,
 }
 
 impl ToolDescriptor {
-    fn wire_name(&self) -> &str {
+    pub(crate) fn builtin(definition: Value) -> Self {
+        Self {
+            qualified_name: definition["name"].as_str().unwrap_or_default().into(),
+            always_load: false,
+            definition,
+        }
+    }
+
+    pub(crate) fn definition(&self) -> &Value {
+        &self.definition
+    }
+
+    pub(crate) fn wire_name(&self) -> &str {
         self.definition["name"].as_str().unwrap_or_default()
     }
 }
@@ -466,14 +478,30 @@ impl McpSession {
     /// deferred behind one `tool_search` catalog of names. Names already in
     /// the array are skipped.
     pub fn extend_tools(&self, tools: &mut Value, deferral: ToolDeferral) {
-        self.add_missing(tools, deferral, Arrival::WithFrame);
+        self.add_missing(tools, deferral, Arrival::WithFrame, &[]);
     }
 
     /// Adds published tools the frame's array lacks, after everything it has,
     /// so every request stays a prefix of the next. Nothing is ever removed,
     /// and a tool whose server went away fails at dispatch.
     pub fn append_late_tools(&self, tools: &mut Value, deferral: ToolDeferral) {
-        self.add_missing(tools, deferral, Arrival::Late);
+        self.add_missing(tools, deferral, Arrival::Late, &[]);
+    }
+
+    pub(crate) fn extend_catalog(
+        mcp: Option<&Self>,
+        tools: &mut Value,
+        deferral: ToolDeferral,
+        builtins: &[ToolDescriptor],
+    ) {
+        if let Some(mcp) = mcp {
+            mcp.add_missing(tools, deferral, Arrival::WithFrame, builtins);
+        } else if !builtins.is_empty()
+            && let Some(arr) = tools.as_array_mut()
+        {
+            add_builtins(arr, deferral, builtins);
+            arr.push(tool_search_definition(&builtins.iter().collect::<Vec<_>>()));
+        }
     }
 
     /// The one place MCP definitions enter a tool array, so a frame grows by
@@ -487,7 +515,13 @@ impl McpSession {
     /// as deferred entries, the only addition that keeps the cache and the
     /// thinking bound to the prefix. A late `always_load` tool joins that way
     /// too: in full it would cost both.
-    fn add_missing(&self, tools: &mut Value, deferral: ToolDeferral, arrival: Arrival) {
+    fn add_missing(
+        &self,
+        tools: &mut Value,
+        deferral: ToolDeferral,
+        arrival: Arrival,
+        builtins: &[ToolDescriptor],
+    ) {
         let Some(arr) = tools.as_array_mut() else {
             debug_assert!(false, "tools must be a JSON array");
             return;
@@ -497,7 +531,8 @@ impl McpSession {
         let idx = self.handle.index.load();
         let defer = self.deferring(&idx, deferral);
         let loaded = self.lock_loaded();
-        let mut cataloged: Vec<&ToolDescriptor> = Vec::new();
+        add_builtins(arr, deferral, builtins);
+        let mut cataloged: Vec<&ToolDescriptor> = builtins.iter().collect();
         for d in idx
             .descriptors
             .iter()
@@ -521,7 +556,7 @@ impl McpSession {
             }
         }
         drop(loaded);
-        let wants_search = defer && (!cataloged.is_empty() || deferral == ToolDeferral::Native);
+        let wants_search = !cataloged.is_empty() || deferral == ToolDeferral::Native;
         match (wants_search, searchable, arrival) {
             (true, false, _) => arr.push(tool_search_definition(&cataloged)),
             (true, true, Arrival::WithFrame) => warn!(
@@ -544,17 +579,21 @@ impl McpSession {
     /// loading from one would leave a resumed session with a different
     /// tool array than the live one.
     fn load<'d>(
-        &self,
+        mcp: Option<&Self>,
         hits: impl IntoIterator<Item = &'d ToolDescriptor>,
         origin: CallOrigin,
     ) -> Vec<String> {
         if !origin.is_model() {
             return Vec::new();
         }
-        let mut loaded = self.lock_loaded();
+        let mut loaded = mcp.map(Self::lock_loaded);
         hits.into_iter()
             .map(|d| {
-                loaded.insert(Arc::clone(&d.qualified_name));
+                if is_wire_name(d.wire_name())
+                    && let Some(loaded) = &mut loaded
+                {
+                    loaded.insert(Arc::clone(&d.qualified_name));
+                }
                 d.wire_name().to_owned()
             })
             .collect()
@@ -570,6 +609,16 @@ impl McpSession {
         origin: CallOrigin,
         deferral: ToolDeferral,
     ) -> Result<TextOutput, String> {
+        Self::search_catalog(Some(self), &[], query, origin, deferral)
+    }
+
+    pub(crate) fn search_catalog(
+        mcp: Option<&Self>,
+        builtins: &[ToolDescriptor],
+        query: &str,
+        origin: CallOrigin,
+        deferral: ToolDeferral,
+    ) -> Result<TextOutput, String> {
         let q = query.trim().to_lowercase();
         let tokens: Vec<&str> = q
             .split(|c: char| !c.is_alphanumeric())
@@ -578,11 +627,12 @@ impl McpSession {
         if tokens.is_empty() {
             return Err(SEARCH_EMPTY_QUERY.into());
         }
-        let idx = self.handle.index.load();
+        let idx = mcp.map(|session| session.handle.index.load());
         let mut matches: Vec<(bool, usize, &ToolDescriptor)> = idx
-            .descriptors
             .iter()
+            .flat_map(|idx| idx.descriptors.iter())
             .filter(|d| loadable(d, deferral))
+            .chain(builtins)
             .filter_map(|d| {
                 let name = d.wire_name().to_lowercase();
                 let haystack = build_haystack(&d.definition);
@@ -613,13 +663,13 @@ impl McpSession {
                 .then_with(|| a.2.wire_name().cmp(b.2.wire_name()))
         });
         let (hits, overflow) = matches.split_at(matches.len().min(MAX_SEARCH_LOADS));
-        let loaded_tools = self.load(hits.iter().map(|(_, _, d)| *d), origin);
+        let loaded_tools = Self::load(mcp, hits.iter().map(|(_, _, d)| *d), origin);
         info!(
             query = %q,
             hits = hits.len(),
             overflow = overflow.len(),
             origin = ?origin,
-            "MCP tool search"
+            "tool search"
         );
         if hits.is_empty() {
             return Ok(format!(
@@ -636,6 +686,10 @@ impl McpSession {
         let mut out = format!("{verb} {} {plural}{tail}", hits.len());
         for (_, _, d) in hits {
             out.push_str(&format!("\n- `{}`", d.wire_name()));
+            if !origin.is_model() && !is_wire_name(d.wire_name()) {
+                out.push_str(": ");
+                out.push_str(&d.definition["input_schema"].to_string());
+            }
         }
         if !overflow.is_empty() {
             let shown = overflow.len().min(MAX_OVERFLOW_NAMES);
@@ -685,7 +739,7 @@ impl McpSession {
             .descriptors
             .iter()
             .find(|d| loadable(d, deferral) && &*d.qualified_name == qualified_name);
-        self.load(hit, origin)
+        Self::load(Some(self), hit, origin)
     }
 
     fn lock_loaded(&self) -> std::sync::MutexGuard<'_, HashSet<Arc<str>>> {
@@ -1398,6 +1452,12 @@ fn wire_names(tools: &[Value]) -> HashSet<String> {
         .collect()
 }
 
+fn add_builtins(arr: &mut Vec<Value>, deferral: ToolDeferral, builtins: &[ToolDescriptor]) {
+    if deferral == ToolDeferral::Native {
+        arr.extend(builtins.iter().map(natively_deferred));
+    }
+}
+
 fn natively_deferred(d: &ToolDescriptor) -> Value {
     let mut definition = d.definition.clone();
     definition[DEFER_LOADING_KEY] = json!(true);
@@ -1428,7 +1488,7 @@ fn tool_search_definition(deferred: &[&ToolDescriptor]) -> Value {
         let (server, raw) = d
             .qualified_name
             .split_once(SEPARATOR)
-            .unwrap_or((UNKNOWN_MCP, &d.qualified_name));
+            .unwrap_or(("built-in", &d.qualified_name));
         if server == current_server {
             catalog.push_str(", ");
         } else {
@@ -1447,7 +1507,7 @@ fn tool_search_definition(deferred: &[&ToolDescriptor]) -> Value {
     json!({
         "name": TOOL_SEARCH_TOOL_NAME,
         "description": format!(
-            "Search and load deferred MCP tools; they are not callable until \
+            "Search and load deferred tools; they are not callable until \
              loaded, from your next message on. Keywords match tool names, \
              descriptions, and parameter names; an exact tool name always wins. \
              Search also finds tools from servers that connect after this list \

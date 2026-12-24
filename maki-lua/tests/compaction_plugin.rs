@@ -208,6 +208,16 @@ enum Outer {
     Fixture(&'static str),
 }
 
+#[test]
+fn only_the_stock_prompt_layer_allows_progressive_compaction() {
+    let (reg, host) = builtins();
+    let hook = reg.agent_hook().unwrap();
+    assert!(hook.wraps(AgentSlot::Compact));
+    assert!(!hook.custom_compaction());
+    load_outer(&host, Outer::Source(EXTENDS_PROMPT), USER_PLUGIN);
+    assert!(hook.custom_compaction());
+}
+
 fn layered(outer: Outer) -> (Arc<ToolRegistry>, PluginHost) {
     let (reg, host) = builtins();
     load_outer(&host, outer, USER_PLUGIN);

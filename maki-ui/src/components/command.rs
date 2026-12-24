@@ -179,7 +179,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     },
     BuiltinCommand {
         name: "/context",
-        description: "Show or cap the context window (N: this session, model N: this model, default: clear)",
+        description: "Show context breakdown or cap the window (N: this session, model N: this model, default: clear)",
         max_args: 2,
         bang: false,
         plugin_access: CHANGES_SETTINGS,

@@ -5563,6 +5563,23 @@ fn a_submit_after_cd_saves_history_to_the_new_project() {
 }
 
 #[test]
+fn context_opens_breakdown_without_changing_window() {
+    let mut app = test_app();
+    let window = app.state.context_window;
+    app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(vec![
+        Message::user("live message".into()),
+    ]))));
+    app.state.token_usage.cache_read = 25;
+    let report = app.context_report();
+    assert!(report.contains("Messages: 3"));
+    assert!(report.contains("Cache read 25"));
+    let actions = app.execute_command(cmd("/context"), 0);
+    assert!(actions.is_empty());
+    assert!(app.alert_modal.is_open());
+    assert_eq!(app.state.context_window, window);
+}
+
+#[test]
 fn typed_slash_command_executes() {
     let mut app = test_app();
     let actions = type_and_submit(&mut app, "/help");

@@ -45,7 +45,7 @@ use crate::agent::{CallInstructions, LoadedInstructions, default_instruction_fil
 use crate::call_scope::CallScope;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::live_session::SessionMailbox;
-use crate::mcp::McpSession;
+use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, ToolDeferral, ToolDescriptor};
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedPrompts;
 use crate::{AgentConfig, AgentMode, EventSender, RunLedger, SharedBuf};
@@ -64,12 +64,29 @@ const COMPACT_DURATION_UNITS: [char; 3] = ['h', 'm', 's'];
 const TIMEOUT_SUFFIX: &str = " timeout";
 /// What `maki.task` calls the session's own chat.
 pub const MAIN_TASK_ID: &str = "main";
+const DEFERRED_BUILTINS: &[&str] = &[
+    "browser",
+    "computer",
+    "design_preview",
+    "design_preview_stop",
+    "design_note",
+    "design_viewports",
+    "lsp_speculate",
+    "review_diff",
+    "task_board",
+    "goal_finish",
+    "session_index",
+    "session_read",
+];
+const RENAMED_PLUGINS: &[&str] = &["coordination", "goal"];
 const ADDITIONAL_BUILTIN_TOOLS: &[&str] = &[
     "design_preview",
     "design_preview_stop",
     "design_viewports",
     "design_note",
     "session_read",
+    "goal_finish",
+    "task_board",
     "task_message",
     "task_stop",
 ];
@@ -200,6 +217,7 @@ impl ToolFilter {
 pub struct RequestTools {
     definitions: Value,
     filter: Arc<ToolFilter>,
+    pub(crate) deferred: Arc<[ToolDescriptor]>,
 }
 
 impl Default for RequestTools {
@@ -207,6 +225,7 @@ impl Default for RequestTools {
         Self {
             definitions: Value::Array(Vec::new()),
             filter: Arc::default(),
+            deferred: Arc::default(),
         }
     }
 }
@@ -243,18 +262,47 @@ impl RequestTools {
         background: bool,
     ) -> Self {
         let filter = ToolFilter::from_config(config, model, excluded);
+        let defer = config.defer_builtin_tools
+            && filter.matches(TOOL_SEARCH_TOOL_NAME)
+            && !registry.has(TOOL_SEARCH_TOOL_NAME);
+        let hidden = if defer { DEFERRED_BUILTINS } else { &[] };
+        let eager = filter.clone().excluding(hidden);
         let ctx = DescriptionContext {
-            filter: &filter,
+            filter: &eager,
             audience: ToolAudience::MAIN,
             workflow,
             mcp,
         };
+        let examples = model.supports_tool_examples();
         let definitions = registry
-            .described_definitions(vars, &ctx, model.supports_tool_examples(), background)
+            .described_definitions(vars, &ctx, examples, background)
             .await;
+        let deferred = if defer {
+            let names = hidden
+                .iter()
+                .filter(|name| filter.matches(name))
+                .map(|name| (*name).to_owned())
+                .collect();
+            let ctx = DescriptionContext {
+                filter: &ToolFilter::Only(names),
+                ..ctx
+            };
+            let mut catalog = registry
+                .described_definitions(vars, &ctx, examples, background)
+                .await;
+            catalog
+                .as_array_mut()
+                .into_iter()
+                .flat_map(|defs| defs.drain(..))
+                .map(ToolDescriptor::builtin)
+                .collect()
+        } else {
+            Arc::default()
+        };
         Self {
             definitions,
             filter: Arc::new(filter),
+            deferred,
         }
     }
 
@@ -283,7 +331,14 @@ impl RequestTools {
         Self {
             definitions,
             filter: Arc::new(filter),
+            deferred: Arc::default(),
         }
+    }
+
+    pub fn wire(&self, mcp: Option<&McpSession>, deferral: ToolDeferral) -> Value {
+        let mut wire = self.definitions.clone();
+        McpSession::extend_catalog(mcp, &mut wire, deferral, &self.deferred);
+        wire
     }
 
     pub fn definitions(&self) -> &Value {
@@ -419,6 +474,7 @@ pub struct ToolContext {
     pub deadline: Deadline,
     pub config: AgentConfig,
     pub tool_filter: Arc<ToolFilter>,
+    pub deferred: Arc<[ToolDescriptor]>,
     pub tool_output_lines: ToolOutputLines,
     pub output_mode: ToolOutputMode,
     pub permissions: Arc<PermissionManager>,
@@ -621,6 +677,7 @@ fn registers_a_tool(name: &str) -> bool {
     maki_config::DEFAULT_BUILTINS.contains(&name)
         && !maki_config::PROVIDER_BUILTINS.contains(&name)
         && !maki_config::NON_TOOL_BUILTINS.contains(&name)
+        && !RENAMED_PLUGINS.contains(&name)
 }
 
 pub fn is_builtin_tool(name: &str) -> bool {
@@ -699,6 +756,7 @@ pub fn interpreter_ctx(
         deadline: Deadline::default(),
         config: AgentConfig::default(),
         tool_filter: Arc::default(),
+        deferred: Arc::default(),
         tool_output_lines: ToolOutputLines::default(),
         output_mode: ToolOutputMode::Full,
         permissions,

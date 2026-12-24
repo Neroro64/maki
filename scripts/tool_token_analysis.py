@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Analyze tool token usage from ~/.maki/sessions to identify optimization targets."""
 
+import argparse
 import json
 import sys
 from collections import defaultdict
@@ -8,7 +9,8 @@ from pathlib import Path
 from typing import Any
 
 SESSION_DIR = Path.home() / ".maki" / "sessions"
-CHARS_PER_TOKEN = 4  # rough estimate for token counting from char length
+CHARS_PER_TOKEN = 4
+SUPPORTED_LOG_VERSIONS = {2, 3}
 
 
 def estimate_tokens(text):
@@ -27,6 +29,8 @@ def extract_tool_calls(session):
     pending_tools = {}
 
     for msg in messages:
+        if not isinstance(msg, dict):
+            continue
         content = msg.get("content", [])
         if not isinstance(content, list):
             continue
@@ -37,9 +41,11 @@ def extract_tool_calls(session):
 
             if block.get("type") == "tool_use":
                 tool_id = block.get("id", "")
-                name = block.get("name", "unknown")
+                name = block.get("name") or "unknown"
+                if not isinstance(tool_id, str) or not isinstance(name, str):
+                    continue
                 inp = block.get("input", {})
-                input_str = json.dumps(inp)
+                input_str = json.dumps(inp, ensure_ascii=False, separators=(",", ":"))
                 pending_tools[tool_id] = {
                     "name": name,
                     "input": inp,
@@ -49,6 +55,8 @@ def extract_tool_calls(session):
 
             elif block.get("type") == "tool_result":
                 tool_id = block.get("tool_use_id", "")
+                if not isinstance(tool_id, str):
+                    continue
                 result_content = block.get("content", "")
                 output_chars = len(result_content) if isinstance(result_content, str) else len(json.dumps(result_content))
 
@@ -70,16 +78,31 @@ def extract_batch_subtool_calls(session):
     tool_outputs = session.get("tool_outputs", {})
     sub_calls = []
 
-    for val in tool_outputs.values():
-        if not isinstance(val, dict) or "Batch" not in val:
+    batch_ids = {
+        block.get("id")
+        for message in session.get("messages", [])
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for block in message["content"]
+        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "batch"
+        and isinstance(block.get("id"), str)
+    }
+    for tool_id, val in tool_outputs.items():
+        if tool_id not in batch_ids or not isinstance(val, dict):
             continue
-        batch = val["Batch"]
-        for entry in batch.get("entries", []):
-            tool_name = entry.get("tool", "unknown")
-            output = entry.get("output", {})
-            output_str = json.dumps(output)
+        payload = val.get("Plain", {})
+        state = payload.get("state", {}) if isinstance(payload, dict) else {}
+        entries = state.get("children", []) if isinstance(state, dict) else []
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            output = entry.get("output")
+            if output is None:
+                continue
+            output_str = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
             sub_calls.append({
-                "name": tool_name,
+                "name": entry.get("tool") if isinstance(entry.get("tool"), str) else "unknown",
                 "output_chars": len(output_str),
                 "output_tokens_est": len(output_str) // CHARS_PER_TOKEN,
                 "from_batch": True,
@@ -88,16 +111,44 @@ def extract_batch_subtool_calls(session):
     return sub_calls
 
 
-def load_sessions():
+def load_session(path):
+    session = {"messages": [], "tool_outputs": {}, "token_usage": {}}
+    header_seen = False
+    with path.open(encoding="utf-8") as source:
+        for number, line in enumerate(source, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                print(f"{path}:{number}: skipped invalid JSON: {error}", file=sys.stderr)
+                continue
+            if not isinstance(record, dict):
+                print(f"{path}:{number}: skipped non-object record", file=sys.stderr)
+                continue
+            tag = record.get("t")
+            if tag == "header":
+                if record.get("v") not in SUPPORTED_LOG_VERSIONS:
+                    raise ValueError(f"{path}:{number}: unsupported log version {record.get('v')!r}")
+                header_seen = True
+            elif tag == "msg" and isinstance(record.get("d"), dict):
+                session["messages"].append(record["d"])
+            elif tag == "out" and isinstance(record.get("id"), str):
+                session["tool_outputs"][record["id"]] = record.get("d")
+            elif tag == "meta" and isinstance(record.get("token_usage"), dict):
+                session["token_usage"] = record["token_usage"]
+    if not header_seen:
+        raise ValueError(f"{path}: missing supported header")
+    return session
+
+
+def load_sessions(directory=SESSION_DIR):
     sessions = []
-    for f in SESSION_DIR.glob("*.json"):
+    for path in sorted(directory.glob("*.jsonl")):
         try:
-            with open(f) as fh:
-                data = json.load(fh)
-                if data.get("messages"):
-                    sessions.append(data)
-        except (json.JSONDecodeError, OSError):
-            continue
+            sessions.append(load_session(path))
+        except (OSError, UnicodeError, ValueError) as error:
+            print(f"{path}: {error}", file=sys.stderr)
     return sessions
 
 
@@ -290,37 +341,17 @@ def print_top_expensive_calls(all_calls, n=15):
         name = call["name"]
         out_tok = call.get("output_tokens_est", 0)
         in_tok = call.get("input_tokens_est", 0)
-        inp = call.get("input", {})
-
-        if name == "bash":
-            detail = str(inp.get("command", ""))[:60]
-        elif name == "read" or name in ("edit", "multiedit") or name == "write":
-            detail = str(inp.get("path", ""))[:60]
-        elif name == "grep":
-            detail = str(inp.get("pattern", ""))[:60]
-        elif name == "task":
-            detail = str(inp.get("description", ""))[:60]
-        elif name == "batch":
-            tools = inp.get("tool_calls", [])
-            detail = f"{len(tools)} calls: " + ",".join(t.get("tool", "?") for t in tools[:5])
-            detail = detail[:60]
-        elif name == "code_execution":
-            detail = str(inp.get("code", ""))[:60].replace("\n", "\\n")
-        else:
-            detail = str(inp)[:60]
-
         rows.append((
             name,
             fmt_num(out_tok),
             fmt_num(in_tok),
-            detail,
         ))
 
     print_table(
         f"Top {n} Most Expensive Individual Tool Calls (by output tokens)",
-        ["Tool", "Out Tok", "In Tok", "Detail"],
+        ["Tool", "Out Tok", "In Tok"],
         rows,
-        ["<", ">", ">", "<"],
+        ["<", ">", ">"],
     )
 
 
@@ -358,7 +389,7 @@ def print_batch_subtool_analysis(batch_sub_calls):
 
 def print_session_summary(sessions, all_calls):
     total_sessions = len(sessions)
-    sessions_with_tools = sum(1 for s in sessions if s.get("messages"))
+    sessions_with_tools = sum(1 for s in sessions if extract_tool_calls(s))
     total_calls = len(all_calls)
     total_input_tok = sum(c.get("input_tokens_est", 0) for c in all_calls)
     total_output_tok = sum(c.get("output_tokens_est", 0) for c in all_calls)
@@ -367,7 +398,8 @@ def print_session_summary(sessions, all_calls):
     for s in sessions:
         u = s.get("token_usage", {})
         for k, v in u.items():
-            agg_usage[k] += v
+            if isinstance(v, (int, float)):
+                agg_usage[k] += v
 
     print("\n" + "═" * 70)
     print("  MAKI SESSION TOOL TOKEN ANALYSIS")
@@ -388,9 +420,12 @@ def print_session_summary(sessions, all_calls):
 
 
 def main():
-    sessions = load_sessions()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sessions-dir", type=Path, default=SESSION_DIR)
+    args = parser.parse_args()
+    sessions = load_sessions(args.sessions_dir)
     if not sessions:
-        print("No sessions found in", SESSION_DIR, file=sys.stderr)
+        print("No supported JSONL sessions found in", args.sessions_dir, file=sys.stderr)
         sys.exit(1)
 
     all_calls = []

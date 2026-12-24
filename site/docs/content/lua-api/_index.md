@@ -1874,6 +1874,25 @@ local failed, err = maki.agent.rewind_trajectory({ session = sid })
 
 ---
 
+### `maki.agent.workspace_fingerprint()` {#maki-agent-workspace_fingerprint}
+
+```lua
+maki.agent.workspace_fingerprint({ctx})
+```
+
+Fingerprint the current Git workspace, including tracked and non-ignored untracked files.
+Returns an error if it cannot be checked within the fixed size limit.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{ctx}` (`LuaCtx`) Agent context.
+
+**Returns:** (`string?`, `string?`) Fingerprint or an error.
+
+---
+
 ### `maki.agent.session()` {#maki-agent-session}
 
 ```lua
@@ -1948,8 +1967,9 @@ session, so opening one fails with "session not live". The
     session has ended.
   - `scope` (`string?`) only without a ctx: `"task"` (default) or
     `"session"`, see above.
-  - `checkpoint` (`userdata?`) continue the conversation saved by `Session:checkpoint()`.
-    Requires `session_read`. Tools and permissions still come from the new session.
+  - `checkpoint` (`userdata|string?`) continue the conversation saved by
+    `Session:checkpoint()` or `Session:checkpoint_data()`. Requires `session_read`.
+    Tools and permissions still come from the new session.
   - `model_spec` (`string?`) model spec string to use instead of the parent model.
   - `system` (`string?`) system prompt. Defaults to empty.
   - `tools` (`table?`) tool definitions array (from `maki.agent.tools()`).
@@ -2216,6 +2236,18 @@ Pass the handle as `checkpoint` to `maki.agent.session`. It holds the
 messages and their request prefix, not the running agent or its tools.
 
 **Returns:** (`userdata?`) A checkpoint, or nil for an empty, active or ended session.
+
+---
+
+### `Session:checkpoint_data()` {#Session-checkpoint_data}
+
+```lua
+Session:checkpoint_data()
+```
+
+Serialize an idle checkpoint for storage in session-private data.
+
+**Returns:** (`string?`, `string?`) Serialized checkpoint, or nil and an error.
 
 ---
 

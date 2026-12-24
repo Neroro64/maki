@@ -137,7 +137,7 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `index` | 0 | index |
 | `grep` | 3 | glob, grep |
 | `read` | 0 | list, read |
-| `write` | 5 | design_note, design_viewports, edit, edit_lines, insert_lines, memory, multiedit, write |
+| `write` | 5 | design_note, design_viewports, edit, edit_lines, insert_lines, memory, multiedit, task_board, write |
 | `web` | 3 | webfetch, websearch |
 | `other` | 3 | Every other tool, MCP tools included |
 
@@ -151,6 +151,8 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `max_turn_output` | u32 | `32768` | 1024 | Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit |
 | `compaction_buffer` | u32 \| string | `20%` | - | Context reserved for compaction: token count or percent of the context window (e.g. "20%") |
 | `compaction_strategy` | string | `auto` | - | Compaction strategy: `auto` (snapcompact bitmap frames on vision models, LLM summary otherwise), `summarize`, or `snapcompact` |
+| `progressive_compaction` | bool | `false` | - | Try deterministic tool-output reduction at the automatic compaction boundary before summarizing |
+| `defer_builtin_tools` | bool | `true` | - | Defer specialized built-in tools for discovery with tool_search |
 | `compaction_instructions` | String | `none` | - | Extra instructions appended to the compaction summary prompt |
 | `post_compaction_instructions` | String | `none` | - | Extra instructions the agent receives after any compaction (e.g. re-read plan.md) |
 | `stale_read_check` | bool | `true` | - | Require re-reading a file that changed on disk before editing it |
@@ -160,6 +162,8 @@ With 0 you see only the header. The read, index and list tools default to 0, bec
 | `cache_keepalive_secs` | u64 | `240` | - | Seconds between lightweight prompt-cache keepalive pings while waiting on non-sleep tools or background tasks (0 to disable) |
 | `spill_threshold_bytes` | usize | `12288` | - | Tool output larger than this many bytes is stored on disk and the model gets a preview plus an `output_search` reference (0 to disable spilling) |
 | `spill_threshold_lines` | usize | `250` | - | Tool output with more lines than this is stored on disk like oversized output (0 to disable the line threshold) |
+| `spill_threshold_tokens` | usize | `0` | - | Store tool output above this estimated token count (0 disables this threshold) |
+| `spill_remaining_context_percent` | u32 | `0` | - | Store tool output exceeding this percent of remaining context tokens, when known (0 disables this threshold; max 100) |
 | `spill_preview_bytes` | usize | `1536` | 256 | Bytes of a spilled tool output kept inline as its preview |
 | `spill_exclude_tools` | string[] | `read, index, edit, multiedit, write, todo_write, question, output_search, batch` | - | Tools whose output is never stored on disk |
 | `shell` | string | `auto` | - | Shell for string commands on Windows (`jobstart`, UI `!`): `auto` (Git Bash if installed, else `cmd.exe`), `cmd`, or a path to an executable |

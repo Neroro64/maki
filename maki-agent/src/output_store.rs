@@ -28,6 +28,9 @@ const MAX_HEADING_LEVEL: usize = 6;
 const OUTLINE_HEADINGS: usize = 40;
 const PLAIN_HEAD_LINES: usize = 15;
 const PLAIN_TAIL_LINES: usize = 15;
+const DIAGNOSTIC_LINES: usize = 10;
+const BYTES_PER_ESTIMATED_TOKEN: usize = 4;
+const PERCENT_SCALE: u128 = 100;
 const CHUNK_TARGET_LINES: usize = 40;
 const CHUNK_TOLERANCE_LINES: usize = 10;
 const CONTEXT_LINES: usize = 2;
@@ -40,6 +43,7 @@ const MIB: usize = KIB * KIB;
 const MANIFEST_FILE: &str = "manifest.jsonl";
 const ID_PREFIX: &str = "out_";
 const ARTIFACT_EXT: &str = "txt";
+const ARCHIVED_RESULT: &str = "progressive_compaction";
 const FULL_OUTPUT_MARKER: &str = "Full output: ";
 const FULL_OUTPUT_SCAN_LINES: usize = 4;
 const LIST_TARGET: &str = "list";
@@ -97,6 +101,13 @@ pub struct SpillPolicy<'a> {
     pub threshold_lines: usize,
     pub preview_bytes: usize,
     pub exclude_tools: &'a [String],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SpillLimits {
+    pub threshold_tokens: usize,
+    pub remaining_context_percent: u32,
+    pub remaining_context_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +170,41 @@ pub fn should_spill(tool: &str, text: &str, policy: &SpillPolicy<'_>) -> bool {
         || (policy.threshold_lines > 0 && text.lines().nth(policy.threshold_lines).is_some())
 }
 
+pub fn should_spill_with_limits(
+    tool: &str,
+    text: &str,
+    policy: &SpillPolicy<'_>,
+    limits: &SpillLimits,
+) -> bool {
+    if policy.threshold_bytes == 0 || policy.exclude_tools.iter().any(|excluded| excluded == tool) {
+        return false;
+    }
+    let estimated_tokens = text.len().div_ceil(BYTES_PER_ESTIMATED_TOKEN);
+    should_spill(tool, text, policy)
+        || (limits.threshold_tokens > 0 && estimated_tokens > limits.threshold_tokens)
+        || (limits.remaining_context_percent > 0
+            && limits.remaining_context_tokens.is_some_and(|remaining| {
+                estimated_tokens as u128 * PERCENT_SCALE
+                    > remaining as u128 * u128::from(limits.remaining_context_percent)
+            }))
+}
+
+pub(crate) fn archive_tool_result(
+    outputs_dir: &Path,
+    call_id: &str,
+    text: &str,
+    preview_bytes: usize,
+) -> Result<SpillResult, OutputStoreError> {
+    store_output(
+        outputs_dir,
+        ARCHIVED_RESULT,
+        call_id,
+        text,
+        false,
+        preview_bytes,
+    )
+}
+
 pub fn store_output(
     outputs_dir: &Path,
     tool: &str,
@@ -172,18 +218,46 @@ pub fn store_output(
     fs::create_dir_all(outputs_dir).map_err(|source| io_error(outputs_dir, source))?;
     let manifest_path = outputs_dir.join(MANIFEST_FILE);
     let entries = read_manifest(&manifest_path)?;
-    let (kind, value) = detect_kind(text, is_markdown);
-
-    if let Some(entry) =
-        existing_output_ref(text).and_then(|id| entries.iter().find(|entry| entry.id == id))
+    let archive = tool == ARCHIVED_RESULT;
+    let (kind, value) = if archive {
+        (OutputKind::Plain, None)
+    } else {
+        detect_kind(text, is_markdown)
+    };
+    if archive
+        && let Some(entry) = entries.iter().rev().find(|entry| {
+            entry.tool == tool
+                && entry.call_id == call_id
+                && entry.bytes == text.len()
+                && entry.path == format!("{}.{ARTIFACT_EXT}", entry.id)
+                && Path::new(&entry.path).components().count() == 1
+        })
+    {
+        let path = outputs_dir.join(&entry.path);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file())
+            && fs::read(&path).is_ok_and(|saved| saved == text.as_bytes())
+        {
+            return Ok(spill_result(
+                outputs_dir,
+                entry,
+                &plain_preview(text, preview_bytes),
+            ));
+        }
+    }
+    if !archive
+        && let Some(entry) =
+            existing_output_ref(text).and_then(|id| entries.iter().find(|entry| entry.id == id))
     {
         let preview = build_preview(kind, value.as_ref(), text, preview_bytes);
         return Ok(spill_result(outputs_dir, entry, &preview));
     }
 
     let id = next_id(&entries);
-    let linked =
-        linked_output(text).and_then(|path| file_stats(&path).ok().map(|stats| (path, stats)));
+    let linked = if archive {
+        None
+    } else {
+        linked_output(text).and_then(|path| file_stats(&path).ok().map(|stats| (path, stats)))
+    };
     let (artifact, bytes, lines, content) = match linked {
         Some((path, (bytes, lines))) => (
             path.to_string_lossy().into_owned(),
@@ -703,7 +777,28 @@ fn plain_preview(content: &str, budget: usize) -> String {
         return prefix_within(content, budget).to_owned();
     }
     let room = budget - separator.len();
-    let head_budget = room / 2;
+    let diagnostics: Vec<&str> = content
+        .lines()
+        .rev()
+        .skip(PLAIN_TAIL_LINES)
+        .take(omitted)
+        .filter(|line| is_diagnostic(line))
+        .take(DIAGNOSTIC_LINES)
+        .collect();
+    let diagnostic_header = "[diagnostics]\n";
+    let diagnostic_overhead = diagnostic_header.len() + 1;
+    let diagnostic_budget = if diagnostics.is_empty() || room <= diagnostic_overhead {
+        0
+    } else {
+        (room - diagnostic_overhead) / 2
+    };
+    let reserved = if diagnostic_budget == 0 {
+        0
+    } else {
+        diagnostic_overhead + diagnostic_budget
+    };
+    let head_budget = (room - reserved) / 2;
+    let tail_budget = room - reserved - head_budget;
     let head_text = content
         .lines()
         .take(PLAIN_HEAD_LINES)
@@ -714,13 +809,27 @@ fn plain_preview(content: &str, budget: usize) -> String {
         .lines()
         .rev()
         .take(PLAIN_TAIL_LINES)
-        .map(|line| suffix_within(line, room - head_budget))
+        .map(|line| suffix_within(line, tail_budget))
         .collect::<Vec<_>>();
     tail_lines.reverse();
     let tail_text = tail_lines.join("\n");
     let head = prefix_within(&head_text, head_budget);
-    let tail = suffix_within(&tail_text, room - head_budget);
-    format!("{head}{separator}{tail}")
+    let tail = suffix_within(&tail_text, tail_budget);
+    if diagnostic_budget == 0 {
+        return format!("{head}{separator}{tail}");
+    }
+    let diagnostic_text = diagnostics.into_iter().rev().collect::<Vec<_>>().join("\n");
+    let diagnostic_text = prefix_within(&diagnostic_text, diagnostic_budget);
+    format!("{head}{separator}{diagnostic_header}{diagnostic_text}\n{tail}")
+}
+
+fn is_diagnostic(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error:")
+        || lower.contains("error[")
+        || lower.contains("failed")
+        || lower.starts_with("failures:")
+        || lower.starts_with("test result:")
 }
 
 struct Chunk {
@@ -1434,6 +1543,9 @@ mod tests {
     const OUT_04: &str = "out_04";
     const STORED_OUTPUTS: usize = 3;
     const TINY_CACHE_BYTES: usize = 0;
+    const SPILL_TEST_TEXT: &str = "abcdefghijklmnopq";
+    const DIAGNOSTIC_ERROR: &str = "error[E0308]: mismatched types";
+    const DIAGNOSTIC_FAILURE: &str = "test widget::works ... FAILED";
 
     fn store(outputs_dir: &Path, text: &str) -> SpillResult {
         store_output(outputs_dir, TOOL, CALL, text, false, PREVIEW_BYTES).unwrap()
@@ -1476,6 +1588,40 @@ mod tests {
             exclude_tools: &exclude,
         };
         assert_eq!(should_spill(tool, text, &policy), expected);
+    }
+
+    #[test_case(5, 0, None, TOOL, 1000, false ; "token_boundary")]
+    #[test_case(4, 0, None, TOOL, 1000, true ; "token_limit")]
+    #[test_case(0, 25, Some(20), TOOL, 1000, false ; "remaining_boundary")]
+    #[test_case(0, 24, Some(20), TOOL, 1000, true ; "remaining_fraction")]
+    #[test_case(0, 1, None, TOOL, 1000, false ; "unknown_context")]
+    #[test_case(0, 1, Some(0), TOOL, 1000, true ; "exhausted_context")]
+    #[test_case(1, 1, Some(0), EXCLUDED_TOOL, 1000, false ; "excluded")]
+    #[test_case(1, 1, Some(0), TOOL, 0, false ; "spilling_disabled")]
+    fn token_and_context_limits_preserve_policy(
+        threshold_tokens: usize,
+        remaining_context_percent: u32,
+        remaining_context_tokens: Option<usize>,
+        tool: &str,
+        threshold_bytes: usize,
+        expected: bool,
+    ) {
+        let exclude = vec![EXCLUDED_TOOL.to_string()];
+        let policy = SpillPolicy {
+            threshold_bytes,
+            threshold_lines: 0,
+            preview_bytes: PREVIEW_BYTES,
+            exclude_tools: &exclude,
+        };
+        let limits = SpillLimits {
+            threshold_tokens,
+            remaining_context_percent,
+            remaining_context_tokens,
+        };
+        assert_eq!(
+            should_spill_with_limits(tool, SPILL_TEST_TEXT, &policy, &limits),
+            expected
+        );
     }
 
     #[test]
@@ -1579,6 +1725,33 @@ mod tests {
         let preview = build_preview(OutputKind::Plain, None, &text, SMALL_PREVIEW_BYTES);
         assert!(preview.contains("(70 lines omitted)"));
         assert!(preview.len() <= SMALL_PREVIEW_BYTES);
+    }
+
+    #[test_case(DIAGNOSTIC_ERROR ; "build_error")]
+    #[test_case(DIAGNOSTIC_FAILURE ; "failed_test")]
+    fn preview_preserves_middle_diagnostics_and_full_output_is_retrievable(diagnostic: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let outputs = dir.path().join("outputs");
+        let text = format!(
+            "{}\n{diagnostic}\n{}",
+            "build output\n".repeat(40),
+            "progress\n".repeat(40)
+        );
+        let stored = store_output(&outputs, TOOL, CALL, &text, false, PREVIEW_BYTES).unwrap();
+        assert!(stored.stub.contains(diagnostic));
+        let retrieved = query_text(
+            &outputs,
+            OutputQuery {
+                target: Some(stored.id),
+                offset: Some(41),
+                limit: Some(2),
+                ..Default::default()
+            },
+        );
+        assert!(retrieved.contains(diagnostic));
+        for budget in 0..SMALL_PREVIEW_BYTES {
+            assert!(plain_preview(&text, budget).len() <= budget);
+        }
     }
 
     #[test]

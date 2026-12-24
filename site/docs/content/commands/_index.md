@@ -28,7 +28,7 @@ Type `/` in the input box to open the command palette.
 | `/btw` | Ask a quick question (no tools, no history pollution) |
 | `/yolo` | Toggle YOLO mode (skip all permission prompts) |
 | `/fast` | Toggle fast mode (Anthropic Opus or Codex subscription models) |
-| `/context` | Show or cap the context window (N: this session, model N: this model, default: clear) |
+| `/context` | Show context breakdown or cap the window (N: this session, model N: this model, default: clear) |
 | `/workflow` | Toggle workflow mode (task callable inside code_execution) |
 | `/exit` | Exit the application |
 | `/reload` | Reload plugins and config (! stops background tasks) |
@@ -42,6 +42,7 @@ Type `/` in the input box to open the command palette.
 | `/design` | Toggle the native UI/UX design workflow. Accepts on, off or toggle. |
 | `/design-note` | Append human design feedback and notify the current session. |
 | `/design-view` | Show the preview URL, saved screenshots, viewport matrix, notes and dev-server log. |
+| `/goal` | Start or inspect a bounded goal; pause, resume, cancel, or set verification |
 | `/memory` | View, edit, and delete memory files |
 | `/reflect` | Learn one concise project rule or edit guard from recent mistakes and fixes. Optionally include a correction. |
 | `/rename` | Rename the current session |
@@ -150,6 +151,7 @@ Aliasing adds a name, so both stay in the palette. Any command works as a target
 - Needs `fs_read`, `fs_write`: `/memory`, `/skills`.
 - Needs `fs_read`, `fs_write`, `net`, `run`, `env`, `agent`, `session_read`, `session_write`, `session_settings`: `/reflect`, `/tasks`.
 - Needs `fs_read`, `fs_write`, `net`, `run`, `session_write`: `/design`, `/design-note`, `/design-view`.
+- Needs `fs_read`, `fs_write`, `agent`, `session_read`, `session_write`: `/goal`.
 - Needs `agent`: `/btw`, `/orchestrate`.
 - Needs `agent`, `session_write`: `/compact`, custom commands, MCP prompts.
 - Needs `session_read`: `/copy`.

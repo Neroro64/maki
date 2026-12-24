@@ -1431,6 +1431,15 @@ impl RunLedger {
                 .is_some_and(|parent| parent.exhausted())
     }
 
+    pub(crate) fn with_limit(parent: &Arc<Self>, limit_usd: f64) -> Arc<Self> {
+        Arc::new(Self {
+            parent: Some(Arc::clone(parent)),
+            cap: Some(limit_usd),
+            totals: Mutex::new(parent.totals()),
+            ..Self::default()
+        })
+    }
+
     pub fn child(parent: &Arc<Self>) -> Arc<Self> {
         Self::carrying(parent, RunTotals::default())
     }

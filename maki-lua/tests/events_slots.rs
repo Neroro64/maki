@@ -23,13 +23,15 @@ use maki_lua::test_support::{
 };
 use maki_lua::{
     Permission, PlanActionOutcome, PlanFormRow, PlanMenu, PlanRowAction, PluginHost,
-    PluginPermissions, SessionEndReason, UiAction,
+    PluginPermissions, SessionEndReason, SessionRequest, UiAction,
 };
+use maki_providers::test_support::isolated_home;
 use maki_providers::{
     CompactionMark, ContentBlock, ImageMediaType, ImageSource, Message, Role,
     estimate_message_tokens,
 };
 use maki_storage::id::MakiId;
+use serde_json::json;
 use test_case::test_case;
 use tokio::time::timeout;
 use tokio::{join, select};
@@ -2227,6 +2229,68 @@ const CONTINUE_FIELD: &str = "continue";
 const STOP_FAILED: &str = "agent.stop failed: ";
 const INNER_STOP_FAILURE: &str = "inner stop failure";
 const STOP_HITS: &str = "stop_hits";
+
+#[test]
+fn bundled_goal_arms_only_its_prompt_and_continues_within_the_budget() {
+    const OBJECTIVE: &str = "Finish the offline test";
+    const ACTIVE: &str = "Goal active";
+    let _home = isolated_home();
+    let reg = Arc::new(ToolRegistry::new());
+    let mut host = PluginHost::with_all_builtins(Arc::clone(&reg)).unwrap();
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let session = MakiId::generate().to_string();
+    let snapshot = json!({"id": session, "status": "idle", "queue": {"count": 0}});
+    let events = host.event_handle();
+    events.install_session_snapshot(Box::new(move |_| Ok(snapshot.clone())));
+    events.run_command(
+        Arc::from("goal"),
+        Arc::from("/goal"),
+        format!("--turns 4 --usd 1 {OBJECTIVE}"),
+        0,
+    );
+    let prompt = loop {
+        match wait_next(&mut ui, DISPATCH_TIMEOUT).expect(NEVER_ANSWERED) {
+            UiAction::Session {
+                req: SessionRequest::Prompt { id, text },
+                reply_tx,
+            } => {
+                assert_eq!(id.as_deref(), Some(session.as_str()));
+                reply_tx.send(Ok(json!("started"))).unwrap();
+                break text;
+            }
+            UiAction::Flash(text) => panic!("{text}"),
+            _ => {}
+        }
+    };
+    assert!(next_flash(&mut ui).contains(ACTIVE));
+    let cancel = CancelToken::none();
+    let call = AgentCall {
+        session_id: Some(&session),
+        ..agent_call(&cancel)
+    };
+    let hook = reg.agent_hook().unwrap();
+    let run = |slot, value| within(hook.run(slot, value, &call, Instant::now() + DISPATCH_TIMEOUT));
+    let verdict = run(
+        AgentSlot::UserMessage,
+        json!({"text":prompt,"source":"tui","images":0}),
+    );
+    assert!(
+        matches!(&verdict, Verdict::Replaced(value) if value["max_turns"] == 4 && value["max_budget_usd"] == 1),
+        "{verdict:?}"
+    );
+    let stop = |turns| {
+        run(
+            AgentSlot::Stop,
+            json!({"reason":"finished", "num_turns":turns, "last_message":""}),
+        )
+    };
+    let verdict = stop(1);
+    assert!(
+        matches!(&verdict, Verdict::Replaced(value) if value[CONTINUE_FIELD].as_str().unwrap().contains(OBJECTIVE)),
+        "{verdict:?}"
+    );
+    assert!(matches!(stop(4), Verdict::Unchanged));
+}
 
 fn agent_layer(slot: &str) -> String {
     format!(

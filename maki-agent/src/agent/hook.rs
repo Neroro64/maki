@@ -68,6 +68,10 @@ pub trait AgentHook: Send + Sync + 'static {
     /// value. A slot nobody wrapped then costs a single lookup.
     fn wraps(&self, slot: AgentSlot) -> bool;
 
+    fn custom_compaction(&self) -> bool {
+        self.wraps(AgentSlot::Compact)
+    }
+
     /// How long past a chain's deadline this host may still answer, see
     /// [`bounded`].
     fn answer_grace(&self) -> Duration;

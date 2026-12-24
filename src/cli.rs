@@ -474,6 +474,13 @@ pub struct PromptArgs {
     /// With --tools: show only tool names, one per line
     #[arg(long, requires = "tools")]
     pub names: bool,
+    #[arg(
+        long,
+        requires = "tools",
+        conflicts_with = "names",
+        help = "Report initial and deferred tool costs as JSON without connecting to MCP"
+    )]
+    pub costs: bool,
 }
 
 #[derive(Subcommand)]
@@ -505,6 +512,32 @@ pub enum SessionAction {
         /// Print machine-readable session summaries, one JSON array
         #[arg(long)]
         json: bool,
+    },
+    #[command(about = "Show context estimates, cache usage and per-tool costs")]
+    Stats {
+        #[arg(help = "Session ID (see `maki session list`)")]
+        session_id: String,
+        #[arg(long, help = "Print the report as JSON")]
+        json: bool,
+    },
+    #[command(about = "Show session fork lineage")]
+    Tree {
+        #[arg(long, help = "Print the tree as JSON")]
+        json: bool,
+    },
+    #[command(about = "Compare two sessions")]
+    Diff {
+        #[arg(help = "First session ID")]
+        left: String,
+        #[arg(help = "Second session ID")]
+        right: String,
+        #[arg(long, help = "Print the comparison as JSON")]
+        json: bool,
+    },
+    #[command(about = "Compress sealed history windows for a session")]
+    Compress {
+        #[arg(help = "Session ID (see `maki session list`)")]
+        session_id: String,
     },
     /// Delete a session
     Delete {

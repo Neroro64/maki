@@ -1,12 +1,13 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::path::Path;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 
-use maki_agent::HostPrompt;
 use maki_agent::mcp::{config as mcp_config, oauth as mcp_oauth};
 use maki_agent::tools::ToolRegistry;
+use maki_agent::{HostPrompt, ToolDeferral};
 use maki_config::project::{self, TrustMode};
 use maki_config::providers::{
     ProviderDef, ProvidersConfig, all_builtins, builtin_provider, resolve_api_key_env,
@@ -14,7 +15,7 @@ use maki_config::providers::{
 };
 use maki_providers::provider::{ProviderStatus, fetch_all_models};
 use maki_providers::spec::Owner;
-use maki_providers::{ProviderData, catalog_providers};
+use maki_providers::{ContextBreakdown, Model, ProviderData, catalog_providers};
 use maki_providers::{copilot_auth, openai_auth, plugin, xai_auth};
 use maki_storage::StateDir;
 use maki_storage::auth::ProviderCredentials;
@@ -24,6 +25,7 @@ use maki_storage::auth::{
 };
 use maki_storage::model::persist_model;
 use maki_storage::stdin;
+use serde_json::{Value, json};
 
 use crate::cli::{PromptArgs, PromptVariant};
 use crate::provider_scripts;
@@ -35,6 +37,7 @@ const FROM_ENV: &str = "\x1b[33m~\x1b[0m";
 const UNCONFIGURED: &str = " ";
 const CUSTOM_PROVIDER_LABEL: &str = "Custom provider...";
 const PLAN_PREVIEW_PATH: &str = "plan.md";
+const PREVIEW_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 
 pub async fn auth_login(provider: Option<&str>, storage: &StateDir) -> Result<()> {
     match provider {
@@ -736,6 +739,7 @@ pub async fn prompt(
         plan,
         tools,
         names,
+        costs,
     }: PromptArgs,
     host_prompt: HostPrompt,
     no_plugins: bool,
@@ -748,7 +752,6 @@ pub async fn prompt(
     use maki_agent::tools::{
         DescriptionContext, RequestTools, ToolAudience, ToolFilter, ToolRegistry,
     };
-    use maki_providers::Model;
 
     if plan && !matches!(variant, PromptVariant::System) {
         bail!("--plan can only be used with the 'system' prompt variant");
@@ -759,6 +762,45 @@ pub async fn prompt(
     let vars = template::env_vars();
     let reg = ToolRegistry::global_arc();
 
+    let preview_model = || {
+        Model::from_spec_or_warm_catalog(
+            config
+                .provider
+                .default_model
+                .as_deref()
+                .unwrap_or(PREVIEW_MODEL),
+        )
+    };
+    if costs {
+        let model = preview_model().await.context("invalid default model")?;
+        let tools = RequestTools::build(reg, &vars, &model, &config.agent, &[], false, false).await;
+        let initial = tools.wire(None, ToolDeferral::Client);
+        let catalog = tools.wire(None, ToolDeferral::Native);
+        let report = ContextBreakdown::new(&[], None, Some(&catalog));
+        let mut eager = config.agent.clone();
+        eager.defer_builtin_tools = false;
+        let full = RequestTools::build(reg, &vars, &model, &eager, &[], false, false).await;
+        let sizes = |defs: &Value| {
+            defs.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|def| Some((def["name"].as_str()?.to_owned(), def.to_string().len())))
+                .collect::<BTreeMap<_, _>>()
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "model": model.spec(),
+                "initial_bytes": initial.to_string().len(),
+                "eager_bytes": full.definitions().to_string().len(),
+                "initial_tokens_estimate": report.tool_tokens,
+                "initial_tool_bytes": sizes(&initial),
+                "eager_tool_bytes": sizes(full.definitions()),
+                "definitions": report.tool_definitions,
+            }))?
+        );
+        return Ok(());
+    }
     if tools {
         let ctx = DescriptionContext {
             filter: &ToolFilter::All,
@@ -788,14 +830,7 @@ pub async fn prompt(
 
     let output = match variant {
         PromptVariant::System => {
-            let model_spec = config
-                .provider
-                .default_model
-                .as_deref()
-                .unwrap_or("anthropic/claude-sonnet-4-20250514");
-            let model = Model::from_spec_or_warm_catalog(model_spec)
-                .await
-                .context("invalid default model")?;
+            let model = preview_model().await.context("invalid default model")?;
             let prompt = host_prompt
                 .context(
                     &vars,
